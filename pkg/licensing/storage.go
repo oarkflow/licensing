@@ -1473,8 +1473,7 @@ func (s *InMemoryStorage) SetActiveSigningKey(_ context.Context, keyID string) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if keyID == "" {
-		s.activeSigningKeyID = ""
-		return nil
+		return fmt.Errorf("signing key id is required")
 	}
 	if _, ok := s.signingKeys[keyID]; !ok {
 		return fmt.Errorf("signing key not found")

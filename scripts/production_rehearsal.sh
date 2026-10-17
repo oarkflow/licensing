@@ -23,6 +23,13 @@ if [[ -z "$SQLITE_DB" || -z "$BACKUP_DIR" ]]; then
   echo "usage: SQLITE_DB=/path/licensing.db BACKUP_DIR=/path/backups LICENSING_SERVER_BIN=/path/licensing-server $0"
   exit 1
 fi
+if [[ -z "$AUDIT_DB" || ! -f "$AUDIT_DB" ]]; then
+  echo "error: AUDIT_DB must point to the audit SQLite database for a complete rehearsal"
+  exit 1
+fi
+
+drill_dir="$(mktemp -d)"
+trap 'rm -rf "$drill_dir"' EXIT
 
 echo "== check-config =="
 "$BIN" check-config
@@ -40,15 +47,19 @@ if [[ -z "$backup_file" ]]; then
 fi
 
 echo "== restore verification =="
-restore_target="$(mktemp -d)/licensing-restore.db"
+restore_target="$drill_dir/licensing-restore.db"
 "$ROOT_DIR/scripts/restore_sqlite_verify.sh" "$backup_file" "$restore_target"
 
-if [[ -n "$AUDIT_DB" && -f "$AUDIT_DB" ]]; then
-  echo "== audit verification =="
-  "$BIN" audit-verify --audit-db="$AUDIT_DB"
-else
-  echo "warning: AUDIT_DB not set or file missing; skipped audit verification"
+echo "== audit backup and restore verification =="
+audit_output="$(LICENSE_SERVER_BACKUP_MARKER_FILE="$BACKUP_DIR/audit-latest.json" "$ROOT_DIR/scripts/backup_sqlite.sh" "$AUDIT_DB" "$BACKUP_DIR" 30)"
+echo "$audit_output"
+audit_backup="$(printf '%s\n' "$audit_output" | awk -F': ' '/backup created:/ {print $2}')"
+if [[ -z "$audit_backup" ]]; then
+  echo "error: audit backup script did not report a backup file"
+  exit 1
 fi
+"$ROOT_DIR/scripts/restore_sqlite_verify.sh" "$audit_backup" "$drill_dir/audit-restore.db"
+"$BIN" audit-verify --audit-db="$drill_dir/audit-restore.db"
 
 if [[ -n "$HEALTH_URL" ]]; then
   echo "== health check =="

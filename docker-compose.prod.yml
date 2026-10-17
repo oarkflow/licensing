@@ -1,6 +1,11 @@
 services:
   licensing:
-    image: licensing-server:latest
+    image: licensing-server:distribution
+    build:
+      context: .
+      args:
+        PLATFORM: linux/amd64
+        GO_BUILD_TAGS: distribution
     restart: unless-stopped
     user: "licensing"
     ports:
@@ -12,16 +17,22 @@ services:
       LICENSE_SERVER_TLS_TERMINATED_BY_PROXY: "true"
       LICENSE_SERVER_STORAGE: "sqlite"
       LICENSE_SERVER_STORAGE_SQLITE_PATH: "/data/licensing.db"
+      LICENSE_SERVER_PUBLIC_KEY_PATH: "/data/.licensing/server_public_key.pem"
+      LICENSE_SERVER_KEY_PROVIDER: "file"
+      LICENSE_SERVER_KEY_FILE: "/data/.licensing/signing.pem"
       LICENSE_SERVER_AUDIT_DB_PATH: "/data/audit.db"
       LICENSE_SERVER_BACKUP_MARKER_FILE: "/backups/latest.json"
       LICENSE_SERVER_DISTRIBUTION_CONFIG_DIR: "/data/.licensing"
       LICENSE_SERVER_DISTRIBUTION_DEVICE_KEY_FILE: "/data/.licensing/device_ed25519.pem"
+      LICENSE_SERVER_DISTRIBUTION_PRODUCT_ID: "${LICENSE_SERVER_DISTRIBUTION_PRODUCT_ID:-}"
+      LICENSE_SERVER_DISTRIBUTION_FEATURE: "${LICENSE_SERVER_DISTRIBUTION_FEATURE:-}"
+      LICENSE_SERVER_DISTRIBUTION_SERVER_URL: "${LICENSE_SERVER_DISTRIBUTION_SERVER_URL:-}"
+      LICENSE_SERVER_DISTRIBUTION_TRUSTED_SIGNING_KEY_PATH: "/data/.licensing/distribution_server_public_key.pem"
+      LICENSE_SERVER_DISTRIBUTION_CREDENTIALS_FILE: "/data/.licensing/distribution_credentials.json"
       LICENSE_SERVER_METRICS_ENABLED: "true"
       LICENSE_SERVER_AUDIT_ENABLED: "true"
       LICENSE_SERVER_ALLOW_LEGACY_ENV_KEYS_IN_PROD: "false"
-      # Strongly recommended: use file/tpm provider in production.
-      # LICENSE_SERVER_KEY_PROVIDER: "file"
-      # LICENSE_SERVER_KEY_FILE: "/certs/signing.key"
+      # Provision /data/.licensing/signing.pem on the persistent volume before startup.
       # Legacy env API keys are break-glass only. Create stored scoped API keys in the Admin UI/API.
       # LICENSE_SERVER_API_KEYS: "break-glass-key"
     volumes:

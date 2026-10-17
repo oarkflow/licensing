@@ -5,7 +5,7 @@
 ########################
 ARG PLATFORM=linux/amd64
 ARG GO_BUILD_TAGS=""
-FROM --platform=$PLATFORM golang:1.25-alpine AS backend-build
+FROM --platform=$PLATFORM golang:1.27.2-alpine AS backend-build
 ARG GO_BUILD_TAGS
 WORKDIR /src
 ENV CGO_ENABLED=0
@@ -36,4 +36,3 @@ ENV PORT=6601
 EXPOSE 6601
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD wget -qO- http://127.0.0.1:6601/health || exit 1
 CMD ["crm"]
-EXPOSE 6601

@@ -67,34 +67,39 @@ var ErrServerUnavailable = errors.New("license server unavailable")
 
 // Config controls how the licensing client persists data and contacts the server.
 type Config struct {
-	ConfigDir         string
-	DefaultDir        string
-	LicenseFile       string
-	ServerURL         string
-	AppName           string
-	AppVersion        string
-	ProductID         string // Product ID or slug to validate license against
-	HTTPTimeout       time.Duration
-	CACertPath        string
-	AllowInsecureHTTP bool
-	DeviceKeyFile     string
-	DeviceKeyProvider string // auto, tpm, os, or software
-	DeviceKeyName     string // stable OS keyring account/key label
-	TPMDevice         string
+	ConfigDir       string
+	DefaultDir      string
+	LicenseFile     string
+	ServerURL       string
+	AppName         string
+	AppVersion      string
+	ProductID       string // Product ID or slug to validate license against
+	HTTPTimeout     time.Duration
+	MaxOfflineGrace time.Duration // maximum cached use after last successful check
+	CACertPath      string
+	// TrustedSigningPublicKeysPEM is the server's RSA public key set, supplied by
+	// the application independently of the downloaded or stored license.
+	TrustedSigningPublicKeysPEM []string
+	AllowInsecureHTTP           bool
+	DeviceKeyFile               string
+	DeviceKeyProvider           string // auto, tpm, os, or software
+	DeviceKeyName               string // stable OS keyring account/key label
+	TPMDevice                   string
 }
 
 // Client manages license activation and verification for Go applications.
 type Client struct {
-	config           Config
-	configDir        string
-	licensePath      string
-	checksumPath     string
-	productID        string
-	publicKey        *rsa.PublicKey
-	httpClient       *http.Client
-	sessionKey       []byte
-	boundFingerprint string
-	boundLicenseKey  string
+	config             Config
+	configDir          string
+	licensePath        string
+	checksumPath       string
+	productID          string
+	publicKey          *rsa.PublicKey
+	trustedSigningKeys [][]byte
+	httpClient         *http.Client
+	sessionKey         []byte
+	boundFingerprint   string
+	boundLicenseKey    string
 }
 
 // ActivationRequest is sent to the licensing server.
@@ -582,13 +587,18 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 
+	trustedKeys, err := parseTrustedSigningKeys(normalized.TrustedSigningPublicKeysPEM)
+	if err != nil {
+		return nil, err
+	}
 	client := &Client{
-		config:       normalized,
-		configDir:    normalized.ConfigDir,
-		licensePath:  filepath.Join(normalized.ConfigDir, normalized.LicenseFile),
-		checksumPath: filepath.Join(normalized.ConfigDir, normalized.LicenseFile+checksumFileSuffix),
-		productID:    strings.TrimSpace(normalized.ProductID),
-		httpClient:   httpClient,
+		config:             normalized,
+		configDir:          normalized.ConfigDir,
+		licensePath:        filepath.Join(normalized.ConfigDir, normalized.LicenseFile),
+		checksumPath:       filepath.Join(normalized.ConfigDir, normalized.LicenseFile+checksumFileSuffix),
+		productID:          strings.TrimSpace(normalized.ProductID),
+		httpClient:         httpClient,
+		trustedSigningKeys: trustedKeys,
 	}
 
 	return client, nil
@@ -647,6 +657,9 @@ func normalizeConfig(cfg Config) (Config, error) {
 	if cfg.HTTPTimeout <= 0 {
 		cfg.HTTPTimeout = defaultHTTPTimeout
 	}
+	if cfg.MaxOfflineGrace <= 0 {
+		cfg.MaxOfflineGrace = 24 * time.Hour
+	}
 
 	if strings.TrimSpace(cfg.AppName) == "" {
 		cfg.AppName = defaultAppName
@@ -689,9 +702,6 @@ func buildHTTPClient(cfg Config) (*http.Client, error) {
 			return nil, fmt.Errorf("failed to parse CA certificate")
 		}
 		tlsConfig.RootCAs = pool
-	}
-	if cfg.AllowInsecureHTTP {
-		tlsConfig.InsecureSkipVerify = true
 	}
 	transport.TLSClientConfig = tlsConfig
 	return &http.Client{
@@ -1013,6 +1023,9 @@ func (lc *Client) buildStoredLicenseFromResponse(resp *ActivationResponse, finge
 	if !ok {
 		return nil, fmt.Errorf("not an RSA public key")
 	}
+	if err := lc.requireTrustedSigningKey(publicKeyBlock.Bytes); err != nil {
+		return nil, err
+	}
 	// Verify the fingerprint-bound signature format.
 	combined := append(encryptedData, []byte(strings.TrimSpace(fingerprint))...)
 	combinedHash := sha256.Sum256(combined)
@@ -1053,6 +1066,9 @@ func (lc *Client) validateStoredLicenseSignature(stored *StoredLicense) error {
 	publicKey, ok := publicKeyInterface.(*rsa.PublicKey)
 	if !ok {
 		return fmt.Errorf("invalid public key type")
+	}
+	if err := lc.requireTrustedSigningKey(stored.PublicKey); err != nil {
+		return err
 	}
 	lc.publicKey = publicKey
 	// Verify the fingerprint-bound signature format.
@@ -1148,12 +1164,18 @@ func (lc *Client) refreshLicenseFromServer(ctx context.Context, stored *StoredLi
 	if err != nil {
 		return nil, nil, err
 	}
-	fmt.Println("🔄 License refreshed from server")
-	if err := lc.writeLicenseFile(updated); err != nil {
-		return nil, nil, err
-	}
 	freshData, err := lc.decryptLicense(updated)
 	if err != nil {
+		return nil, nil, err
+	}
+	if freshData.ExpiresAt.IsZero() || !updated.ExpiresAt.Equal(freshData.ExpiresAt) {
+		return nil, nil, fmt.Errorf("refreshed license expiry does not match signed license expiry")
+	}
+	if lc.productID != "" && freshData.ProductID != lc.productID {
+		return nil, nil, fmt.Errorf("refreshed license product does not match configured product")
+	}
+	fmt.Println("🔄 License refreshed from server")
+	if err := lc.writeLicenseFile(updated); err != nil {
 		return nil, nil, err
 	}
 	return updated, freshData, nil
@@ -1200,6 +1222,13 @@ func (lc *Client) enforceRemoteSchedule(ctx context.Context, stored *StoredLicen
 	_, refreshed, err := lc.refreshLicenseFromServer(ctx, stored, license)
 	if err != nil {
 		if errors.Is(err, ErrServerUnavailable) {
+			lastCheck := license.LastCheckAt
+			if lastCheck.IsZero() || license.LastActivatedAt.After(lastCheck) {
+				lastCheck = license.LastActivatedAt
+			}
+			if lastCheck.IsZero() || now.Sub(lastCheck) > lc.config.MaxOfflineGrace {
+				return nil, fmt.Errorf("online license check required after offline grace period: %w", err)
+			}
 			fmt.Println("⚠️  License server unavailable — continuing with cached license")
 			return license, nil
 		}
@@ -1281,13 +1310,19 @@ func (lc *Client) Verify() (*LicenseData, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt license: %w", err)
 	}
+	if licenseData.ExpiresAt.IsZero() || !storedLicense.ExpiresAt.Equal(licenseData.ExpiresAt) {
+		return nil, fmt.Errorf("stored license expiry does not match signed license expiry")
+	}
+	if lc.productID != "" && licenseData.ProductID != lc.productID {
+		return nil, fmt.Errorf("license product does not match configured product")
+	}
 	licenseData, err = lc.enforceRemoteSchedule(context.Background(), storedLicense, licenseData)
 	if err != nil {
 		return nil, err
 	}
 
-	if time.Now().After(storedLicense.ExpiresAt) {
-		return nil, fmt.Errorf("license expired on %s", storedLicense.ExpiresAt.Format("2006-01-02"))
+	if !time.Now().Before(licenseData.ExpiresAt) {
+		return nil, fmt.Errorf("license expired on %s", licenseData.ExpiresAt.Format("2006-01-02"))
 	}
 	if licenseData.IsRevoked {
 		reason := licenseData.RevokeReason

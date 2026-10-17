@@ -78,6 +78,16 @@ func NewAuditLogger(config *AuditLoggerConfig) (*AuditLogger, error) {
 		cancel:         cancel,
 		enableChaining: config.EnableChaining,
 	}
+	if config.EnableChaining {
+		latest, err := config.Storage.Retrieve(context.Background(), &AuditFilter{Limit: 1})
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("load latest audit event: %w", err)
+		}
+		if len(latest) > 0 {
+			logger.lastEventHash = latest[0].Hash
+		}
+	}
 
 	if config.Async {
 		logger.startWorker()
@@ -140,11 +150,13 @@ func (l *AuditLogger) Log(ctx context.Context, event *Event) error {
 
 // processEvent processes and stores an audit event
 func (l *AuditLogger) processEvent(ctx context.Context, event *Event) error {
-	// Add event chaining if enabled
+	// Serialize the complete hash, store, and head update. The async queue can
+	// overflow into synchronous calls, so separate locks around these steps
+	// would allow a valid event to be stored out of chain order.
 	if l.enableChaining {
 		l.hashMutex.Lock()
+		defer l.hashMutex.Unlock()
 		event.PrevHash = l.lastEventHash
-		l.hashMutex.Unlock()
 	}
 
 	// Calculate event hash
@@ -163,16 +175,12 @@ func (l *AuditLogger) processEvent(ctx context.Context, event *Event) error {
 		event.Signature = signature
 	}
 
-	// Update last event hash for chaining
-	if l.enableChaining {
-		l.hashMutex.Lock()
-		l.lastEventHash = eventHash
-		l.hashMutex.Unlock()
-	}
-
 	// Store the event
 	if err := l.storage.Store(ctx, event); err != nil {
 		return fmt.Errorf("failed to store event: %w", err)
+	}
+	if l.enableChaining {
+		l.lastEventHash = eventHash
 	}
 
 	return nil

@@ -29,6 +29,9 @@ jobs:
       - name: Test
         run: go test ./...
 
+      - name: Test distribution build
+        run: go test -tags distribution ./cmd/...
+
       - name: Govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
@@ -41,3 +44,73 @@ jobs:
 
       - name: Build
         run: go build ./...
+
+      - name: Build distribution binary
+        run: go build -tags distribution -o /tmp/licensing-server ./cmd/
+
+  typescript:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npx tsc -p examples/basic/tsconfig.json --noEmit
+      - run: npm run verify-fixtures
+      - run: npm test
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx tsc -p tsconfig.app.json --noEmit
+      - run: npm run build
+
+  distribution-image:
+    runs-on: ubuntu-latest
+    needs: [go, web]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: docker build --build-arg GO_BUILD_TAGS=distribution --build-arg PLATFORM=linux/amd64 -t licensing-server:ci .
+
+  php:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/php
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          tools: composer
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer run verify-fixtures
+      - run: php scripts/test-offline.php
+
+  operations-drills:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQLite CLI
+        run: sudo apt-get update -qq && sudo apt-get install -y sqlite3
+      - name: SQLite backup and restore drill
+        run: scripts/test_sqlite_restore.sh

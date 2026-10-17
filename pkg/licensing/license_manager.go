@@ -25,7 +25,7 @@ import (
 	"crypto/ed25519"
 
 	"github.com/google/uuid"
-	phusluLog "github.com/oarkflow/log"
+	phusluLog "github.com/phuslu/log"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -217,15 +217,20 @@ func (lm *LicenseManager) savePublicKey() (string, error) {
 		Bytes: pubKeyBytes,
 	})
 
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve home directory: %w", err)
+	pubKeyPath := strings.TrimSpace(os.Getenv("LICENSE_SERVER_PUBLIC_KEY_PATH"))
+	if pubKeyPath == "" {
+		homeDir, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("failed to resolve home directory: %w", err)
+		}
+		pubKeyPath = filepath.Join(homeDir, ".licensing", "server_public_key.pem")
+	} else if !filepath.IsAbs(pubKeyPath) {
+		return "", fmt.Errorf("LICENSE_SERVER_PUBLIC_KEY_PATH must be absolute")
 	}
-	secureDir := filepath.Join(homeDir, ".licensing")
+	secureDir := filepath.Dir(pubKeyPath)
 	if err := os.MkdirAll(secureDir, 0o700); err != nil {
 		return "", fmt.Errorf("failed to create secure directory: %w", err)
 	}
-	pubKeyPath := filepath.Join(secureDir, "server_public_key.pem")
 	tmpPath := pubKeyPath + ".tmp"
 	if err := os.WriteFile(tmpPath, pubKeyPEM, 0o600); err != nil {
 		return "", fmt.Errorf("failed to write public key: %w", err)
@@ -2612,6 +2617,9 @@ func (lm *LicenseManager) DeleteDevice(ctx context.Context, licenseID, fingerpri
 
 // GenerateOfflineValidationToken creates a new offline validation token for a license
 func (lm *LicenseManager) GenerateOfflineValidationToken(ctx context.Context, licenseKey, deviceFingerprint string, maxUses int, validityDays int) (*OfflineValidationToken, string, error) {
+	if validityDays <= 0 {
+		return nil, "", fmt.Errorf("validity days must be positive")
+	}
 	// Get the license
 	license, err := lm.storage.GetLicenseByKey(ctx, licenseKey)
 	if err != nil {
@@ -2652,6 +2660,9 @@ func (lm *LicenseManager) GenerateOfflineValidationToken(ctx context.Context, li
 	// Calculate validity period
 	now := time.Now()
 	validUntil := now.AddDate(0, 0, validityDays)
+	if validUntil.After(license.ExpiresAt) {
+		validUntil = license.ExpiresAt
+	}
 
 	// Create the offline validation token
 	offlineToken := &OfflineValidationToken{

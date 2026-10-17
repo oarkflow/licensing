@@ -18,7 +18,7 @@ $activationResp = json_decode(file_get_contents($fixtureDir . '/activation_respo
 $storedLicense = json_decode(file_get_contents($fixtureDir . '/stored_license.json'), true, 512, JSON_THROW_ON_ERROR);
 $licenseData = json_decode(file_get_contents($fixtureDir . '/license_data.json'), true, 512, JSON_THROW_ON_ERROR);
 
-$result = License::decrypt($storedLicense);
+$result = License::decrypt($storedLicense, $activationReq['device_fingerprint'], [$activationResp['public_key']], true);
 if ($result['license'] !== $licenseData) {
     throw new RuntimeException('Stored license payload mismatch');
 }

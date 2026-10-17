@@ -72,13 +72,15 @@ go build -o license-cli ./client
 #### Go
 
 ```go
-import licensing "github.com/oarkflow/licensing/sdks/golang"
+import licensing "github.com/oarkflow/licensing/pkg/client"
 
-client, _ := licensing.New(licensing.Config{
-    ServerURL: "http://localhost:6601",
+client, err := licensing.New(licensing.Config{
+    ServerURL: "https://licensing.example.com",
+    TrustedSigningPublicKeysPEM: []string{trustedServerPublicKeyPEM},
 })
-client.Verify()
-license, _ := client.License()
+if err != nil { panic(err) }
+license, err := client.Verify()
+if err != nil { panic(err) }
 fmt.Println("Plan:", license.PlanSlug)
 ```
 
@@ -88,7 +90,7 @@ fmt.Println("Plan:", license.PlanSlug)
 import { loadLicenseFile, decryptStoredLicense } from '@oarkflow/licensing-client';
 
 const stored = await loadLicenseFile('~/.licensing/.license.dat');
-const { license } = decryptStoredLicense(stored);
+const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 console.log('Plan:', license.plan_slug);
 ```
 
@@ -98,7 +100,7 @@ console.log('Plan:', license.plan_slug);
 use Oarkflow\Licensing\License;
 
 $stored = json_decode(file_get_contents('~/.licensing/.license.dat'), true);
-$result = License::decrypt($stored);
+$result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 echo "Plan: " . $result['license']['plan_slug'];
 ```
 

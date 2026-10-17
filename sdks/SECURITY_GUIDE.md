@@ -1,5 +1,7 @@
 # SDK Security Guide
 
+For stored-license verification, provision the trusted server RSA public key independently of the license file. For offline bundles, provision trusted Ed25519 key IDs and keys independently, require a signed revocation manifest, and set a bounded freshness window. The Go, TypeScript, and PHP SDKs now reject missing trust keys in their local verification paths. Client-side checks remain patchable in customer-controlled binaries; enforce high-value operations server-side.
+
 This document provides comprehensive security guidance for all licensing SDK implementations (Go, PHP, TypeScript).
 
 ## Table of Contents

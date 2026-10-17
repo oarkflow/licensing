@@ -93,7 +93,7 @@ $licensePath = $_SERVER['HOME'] . '/.licensing/.license.dat';
 $stored = json_decode(file_get_contents($licensePath), true);
 
 // Decrypt and verify signature
-$result = License::decrypt($stored);
+$result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 $license = $result['license'];
 $sessionKey = $result['sessionKey'];
 
@@ -282,7 +282,7 @@ function safeLicenseCheck(): array
             return ['valid' => false, 'error' => 'LICENSE_CORRUPTED'];
         }
 
-        $result = License::decrypt($stored);
+        $result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
         return ['valid' => true, 'license' => $result['license']];
 
     } catch (RuntimeException $e) {
@@ -322,7 +322,7 @@ class LicenseServiceProvider extends ServiceProvider
             }
 
             $stored = json_decode(file_get_contents($path), true);
-            $result = License::decrypt($stored);
+            $result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 
             return $result['license'];
         });
@@ -437,7 +437,7 @@ class LicenseLoader
         }
 
         $stored = json_decode(file_get_contents($this->licensePath), true);
-        $result = License::decrypt($stored);
+        $result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 
         return new LicenseData($result['license']);
     }
@@ -475,7 +475,7 @@ class LicenseTest extends TestCase
             true
         );
 
-        $result = License::decrypt($stored);
+        $result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 
         $this->assertEquals('lic_fixture_v1', $result['license']['id']);
         $this->assertEquals('enterprise', $result['license']['plan_slug']);
@@ -494,7 +494,7 @@ class LicenseTest extends TestCase
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('signature invalid');
 
-        License::decrypt($stored);
+        License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
     }
 }
 ```

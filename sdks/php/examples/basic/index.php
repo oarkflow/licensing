@@ -32,6 +32,7 @@ function parseArgs(): array
         'server-url:',
         'product-id:',
         'config-dir:',
+        'trusted-signing-key:',
         'activate',
         'verify',
         'allow-insecure-http',
@@ -44,11 +45,24 @@ function parseArgs(): array
         'server_url' => $options['server-url'] ?? null,
         'product_id' => $options['product-id'] ?? null,
         'config_dir' => $options['config-dir'] ?? null,
+        'trusted_signing_key' => $options['trusted-signing-key'] ?? null,
         'activate' => isset($options['activate']),
         'verify' => isset($options['verify']),
         'allow_insecure_http' => isset($options['allow-insecure-http']),
         'help' => isset($options['help']) || isset($options['h']),
     ];
+}
+
+function trustedSigningKeys(?string $path): array
+{
+    if ($path === null || !is_file($path)) {
+        throw new RuntimeException('--trusted-signing-key is required for license verification');
+    }
+    $pem = file_get_contents($path);
+    if ($pem === false) {
+        throw new RuntimeException('failed to read trusted signing key');
+    }
+    return [$pem];
 }
 
 /**
@@ -67,6 +81,7 @@ Usage:
   php index.php --verify --credentials-file <path> --server-url http://localhost:6601 --allow-insecure-http
 
 Options:
+  --trusted-signing-key <path>   Trusted server RSA public key PEM
   -l, --license-file <path>      Path to stored license file (.license.dat)
   -c, --credentials-file <path>  Path to credentials JSON file
   --server-url <url>             Licensing server URL
@@ -247,7 +262,7 @@ function main(): int
                     : $client->verify($creds, ['product_id' => $args['product_id'], 'license_file' => $args['license_file'] ?? null]);
                 echo sprintf("\n✅ %s succeeded\n", $args['activate'] ? 'Activation' : 'Verification');
                 echo sprintf("Saved license: %s\n", $args['license_file'] ?? $client->licenseFile());
-                $license = License::decrypt($result['stored'], $client->deviceIdentity()['fingerprint'])['license'];
+                $license = License::decrypt($result['stored'], $client->deviceIdentity()['fingerprint'], trustedSigningKeys($args['trusted_signing_key']))['license'];
                 printLicenseInfo($license);
                 printEntitlements($license);
                 return 0;
@@ -288,7 +303,8 @@ function main(): int
             echo "🔍 Verifying signature...\n";
             echo "🔓 Decrypting license...\n";
 
-            $result = License::decrypt($stored);
+            $deviceClient = new Client(['server_url' => $args['server_url'] ?? 'https://localhost:6601', 'config_dir' => $args['config_dir'] ?? null, 'license_file' => $args['license_file'] ?? null]);
+            $result = License::decrypt($stored, $deviceClient->deviceIdentity()['fingerprint'], trustedSigningKeys($args['trusted_signing_key']));
             $license = $result['license'];
 
             echo "✅ License verified and decrypted!\n";

@@ -78,6 +78,46 @@ func TestOfflineSigningAndValidation(t *testing.T) {
 	}
 }
 
+func TestOfflineSigningKeyRotationRetainsOldBundles(t *testing.T) {
+	ctx := context.Background()
+	storage := NewInMemoryStorage()
+	lm := &LicenseManager{storage: storage, offlineSigner: &storageOfflineProvider{storage: storage}}
+	if err := storage.SaveClient(ctx, &Client{ID: "rotation-client", Email: "rotation@example.com", Status: ClientStatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SaveLicense(ctx, &License{ID: "rotation-license", ClientID: "rotation-client", LicenseKey: "LIC-ROTATE", IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(48 * time.Hour), Devices: map[string]*LicenseDevice{"rotation-device": {Fingerprint: "rotation-device"}}, MaxDevices: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, keyID := range []string{"old", "new"} {
+		pub, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.SaveSigningKey(ctx, &SigningKey{ID: keyID, PublicKey: pub, PrivateKey: priv, CreatedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := storage.SetActiveSigningKey(ctx, "old"); err != nil {
+		t.Fatal(err)
+	}
+	oldToken, oldBundle, err := lm.GenerateOfflineValidationToken(ctx, "LIC-ROTATE", "rotation-device", 10, 1)
+	if err != nil || oldToken.SigningKeyID != "old" {
+		t.Fatalf("old bundle signing failed: token=%+v error=%v", oldToken, err)
+	}
+	if err := storage.SetActiveSigningKey(ctx, "new"); err != nil {
+		t.Fatal(err)
+	}
+	newToken, newBundle, err := lm.GenerateOfflineValidationToken(ctx, "LIC-ROTATE", "rotation-device", 10, 1)
+	if err != nil || newToken.SigningKeyID != "new" {
+		t.Fatalf("new bundle signing failed: token=%+v error=%v", newToken, err)
+	}
+	for _, bundle := range []string{oldBundle, newBundle} {
+		if _, _, err := lm.ValidateOfflineToken(ctx, bundle, "rotation-device"); err != nil {
+			t.Fatalf("bundle failed after key rotation: %v", err)
+		}
+	}
+}
+
 func TestOfflineSigningWithEnvProvider(t *testing.T) {
 	storage := NewInMemoryStorage()
 	lm := &LicenseManager{storage: storage}

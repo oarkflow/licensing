@@ -171,7 +171,9 @@ func (s *SQLiteStorage) Retrieve(ctx context.Context, filter *AuditFilter) ([]*E
 		args = append(args, filter.Result)
 	}
 
-	query += " ORDER BY timestamp DESC"
+	// Chain verification and restart recovery must follow commit order. Event
+	// timestamps can be assigned before an async event reaches storage.
+	query += " ORDER BY rowid DESC"
 
 	if filter.Limit > 0 {
 		query += " LIMIT ?"

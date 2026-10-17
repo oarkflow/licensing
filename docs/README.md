@@ -7,17 +7,29 @@ A hardened license server and client that leverage pluggable signing providers (
 - **Hardware-backed signing:** every activation payload is signed by a configurable provider (software RSA for development, file-based keys, or a TPM 2.0 device). The server exports the public half to `~/.licensing/server_public_key.pem` with `0600` permissions.
 - **Per-device locking:** activations require a deterministic device fingerprint and are bounded by `max_devices` per license.
 - **Encrypted license transport:** licenses are encrypted with AES-GCM using a key derived from the device fingerprint and nonce before being stored client-side.
-- **Integrity-bound checksum:** the client seals a SHA-256 checksum of the on-disk license blob using the device fingerprint so tampering attempts are detected before parsing, and it re-validates with the server before recreating a lost checksum.
+- **Local checksum:** the client checks the on-disk license blob and re-validates with the server before recreating a lost checksum. The checksum key is derived from the device fingerprint and does not replace a trusted signing key.
 - **Session-keyed channel:** once activated, each device receives a unique transport key embedded inside the license payload, and subsequent HTTP traffic is re-encrypted with that key so no pre-shared secrets are required beyond TLS.
 - **Audit + admin APIs:** rate-limited HTTP endpoints for managing clients, issuing licenses, banning/unbanning, and revoking/reinstating licenses.
 - **Pluggable storage:** choose in-memory, SQLite, or JSON-on-disk storage via environment variables; disk snapshots are written atomically with `0600` permissions.
-- **Secure client storage:** the CLI enforces `chmod 600` on `~/.licensing/.license.dat`, verifies server signatures, and refuses to run if the payload or fingerprint diverge.
+- **Client storage:** the CLI enforces `chmod 600` on `~/.licensing/.license.dat`, verifies signatures against independently provisioned server public keys, and refuses to run if the payload or fingerprint diverge.
 - **Plan-aware entitlements:** every license carries a `plan_slug` so your application can unlock features based on the purchased plan without additional lookups.
 - **CORS support:** built-in CORS middleware for frontend integration with configurable allowed origins.
 
 ## Requirements
 
-- Go 1.21+
+- Go 1.27.2+
+
+## Trust configuration for distributed clients
+
+The Go client requires `Config.TrustedSigningPublicKeysPEM` for activation and verification. Embed the server's RSA `PUBLIC KEY` PEM in your application release or provision it through another trusted channel. Include both old and new keys during signing-key rotation. Do not load the trust key from the license file or from a mutable customer-controlled location when protecting a distributed binary.
+
+The example CLI accepts `--trusted-signing-key /path/to/server_public_key.pem`. This is suitable when the operator controls that file. For customer-distributed binaries, set the trusted keys in application code or a protected release configuration. `--allow-insecure-http` permits HTTP for local development and no longer disables certificate verification for HTTPS.
+
+The Go offline bundle client requires `TrustedSigningKeys` and a signed revocation manifest no older than 24 hours by default. Set `MaxManifestAge` for a different bounded offline window. Offline use cannot provide immediate revocation, and a locally enforced device or use count remains subject to client-side tampering. Check high-value operations on a server you control.
+
+The server writes its RSA public key to `~/.licensing/server_public_key.pem` by default. Set `LICENSE_SERVER_PUBLIC_KEY_PATH` to an absolute managed path when the service account has no writable home directory. Distribute this public key independently of license responses.
+
+For due online checks, the Go client permits cached use during a server outage for at most 24 hours since the last successful check or activation. Configure `MaxOfflineGrace` for a different limit. Licenses with the explicit `none` check policy remain usable offline until their signed expiry.
 - macOS, Linux, or Windows (server can run headless; client fingerprint helpers cover all three platforms)
 
 ## Server Setup

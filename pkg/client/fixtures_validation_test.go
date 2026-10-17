@@ -30,7 +30,7 @@ func TestCommittedFixturesRoundTrip(t *testing.T) {
 		t.Fatalf("license.dat and stored_license.json diverge")
 	}
 
-	clientCfg := Config{ConfigDir: t.TempDir(), LicenseFile: "license.dat"}
+	clientCfg := Config{ConfigDir: t.TempDir(), LicenseFile: "license.dat", TrustedSigningPublicKeysPEM: []string{activationResp.PublicKey}}
 	cli, err := New(clientCfg)
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)

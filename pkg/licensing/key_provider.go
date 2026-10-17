@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 // SigningProvider abstracts the hardware/software component responsible for
@@ -95,11 +94,10 @@ type fileKeyProvider struct {
 	mu         sync.RWMutex
 	priv       *rsa.PrivateKey
 	pub        *rsa.PublicKey
-	modTime    time.Time
 }
 
-// NewFileKeyProvider loads a PEM encoded RSA private key from disk and watches
-// for rotation by checking the file's mtime prior to each signature.
+// NewFileKeyProvider loads a PEM encoded RSA private key from disk. Rotate it
+// with a server restart so signatures and the published public key change together.
 func NewFileKeyProvider(path, passphrase string) (SigningProvider, error) {
 	cleaned := filepath.Clean(path)
 	provider := &fileKeyProvider{path: cleaned, passphrase: passphrase}
@@ -120,9 +118,6 @@ func (p *fileKeyProvider) Sign(digest []byte) ([]byte, error) {
 	if len(digest) == 0 {
 		return nil, fmt.Errorf("digest required")
 	}
-	if err := p.reloadIfRotated(); err != nil {
-		return nil, err
-	}
 	p.mu.RLock()
 	priv := p.priv
 	p.mu.RUnlock()
@@ -133,20 +128,6 @@ func (p *fileKeyProvider) Sign(digest []byte) ([]byte, error) {
 }
 
 func (p *fileKeyProvider) Close() error { return nil }
-
-func (p *fileKeyProvider) reloadIfRotated() error {
-	info, err := os.Stat(p.path)
-	if err != nil {
-		return err
-	}
-	p.mu.RLock()
-	unchanged := p.modTime.Equal(info.ModTime())
-	p.mu.RUnlock()
-	if unchanged {
-		return nil
-	}
-	return p.reload()
-}
 
 func (p *fileKeyProvider) reload() error {
 	info, err := os.Stat(p.path)
@@ -182,7 +163,6 @@ func (p *fileKeyProvider) reload() error {
 	p.mu.Lock()
 	p.priv = priv
 	p.pub = &priv.PublicKey
-	p.modTime = info.ModTime()
 	p.mu.Unlock()
 	return nil
 }

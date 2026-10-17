@@ -67,8 +67,11 @@ final class License
      * } $stored
      * @return array{sessionKey:string, license:array<string,mixed>}
      */
-    public static function decrypt(array $stored, ?string $currentFingerprint = null): array
+    public static function decrypt(array $stored, string $currentFingerprint, array $trustedSigningPublicKeysPem, bool $allowExpired = false): array
     {
+        if ($currentFingerprint === '' || $currentFingerprint !== ($stored['device_fingerprint'] ?? null)) {
+            throw new RuntimeException('device fingerprint mismatch - license is tied to different device');
+        }
         $encrypted = base64_decode($stored['encrypted_data'], true);
         $nonce = base64_decode($stored['nonce'], true);
         $signature = base64_decode($stored['signature'], true);
@@ -77,20 +80,29 @@ final class License
             throw new RuntimeException('Failed to decode stored license blobs');
         }
 
+        $trusted = false;
+        foreach ($trustedSigningPublicKeysPem as $trustedPem) {
+            $key = openssl_pkey_get_public($trustedPem);
+            if ($key === false) {
+                continue;
+            }
+            $details = openssl_pkey_get_details($key);
+            if ($details !== false && self::pemToDer($details['key']) === $publicKeyDer) {
+                $trusted = true;
+                break;
+            }
+        }
+        if (!$trusted) {
+            throw new RuntimeException('stored license signing key is not trusted');
+        }
+
         $publicKeyPem = self::derToPem($publicKeyDer, 'PUBLIC KEY');
         $combined = $encrypted . ($stored['device_fingerprint'] ?? '');
-        if (!Crypto::verifySignature($combined, $signature, $publicKeyPem) && !Crypto::verifySignature($encrypted, $signature, $publicKeyPem)) {
+        if (!Crypto::verifySignature($combined, $signature, $publicKeyPem)) {
             throw new RuntimeException('Stored license signature invalid');
         }
 
-        $fingerprint = $stored['device_fingerprint'];
-        if ($currentFingerprint !== null) {
-            if ($currentFingerprint !== $fingerprint) {
-                throw new RuntimeException('device fingerprint mismatch - license is tied to different device');
-            }
-            $fingerprint = $currentFingerprint;
-        }
-        $transportKey = Crypto::deriveTransportKey($fingerprint, bin2hex($nonce));
+        $transportKey = Crypto::deriveTransportKey($currentFingerprint, bin2hex($nonce));
         $decrypted = Crypto::decryptAesGcm($encrypted, $nonce, $transportKey);
         if (strlen($decrypted) <= 32) {
             throw new RuntimeException('Decrypted payload missing session key');
@@ -99,6 +111,17 @@ final class License
         $licensePayload = substr($decrypted, 32);
         /** @var array<string,mixed> $decoded */
         $decoded = json_decode($licensePayload, true, flags: JSON_THROW_ON_ERROR);
+        $expires = isset($decoded['expires_at']) ? strtotime((string)$decoded['expires_at']) : false;
+        $storedExpires = isset($stored['expires_at']) ? strtotime((string)$stored['expires_at']) : false;
+        if ($expires === false || $storedExpires !== $expires) {
+            throw new RuntimeException('stored expiry does not match signed license expiry');
+        }
+        if (!$allowExpired && $expires <= time()) {
+            throw new RuntimeException('license expired');
+        }
+        if (!$allowExpired && !empty($decoded['is_revoked'])) {
+            throw new RuntimeException('license revoked');
+        }
         $decoded['device_fingerprint'] = $stored['device_fingerprint'];
         return [
             'sessionKey' => $sessionKey,
@@ -110,6 +133,16 @@ final class License
     {
         $base64 = chunk_split(base64_encode($der), 64, "\n");
         return "-----BEGIN {$label}-----\n{$base64}-----END {$label}-----\n";
+    }
+
+    private static function pemToDer(string $pem): string
+    {
+        $base64 = preg_replace('/-----[^-]+-----|\\s+/', '', $pem);
+        $decoded = base64_decode((string)$base64, true);
+        if ($decoded === false) {
+            throw new RuntimeException('invalid trusted public key');
+        }
+        return $decoded;
     }
 
     /**

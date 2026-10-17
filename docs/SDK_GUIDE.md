@@ -357,7 +357,7 @@ if err != nil {
 import { loadLicenseFile, decryptStoredLicense } from '@oarkflow/licensing-client';
 
 const stored = await loadLicenseFile('~/.licensing/.license.dat');
-const { license, sessionKey } = decryptStoredLicense(stored);
+const { license, sessionKey } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 console.log(`Licensed plan: ${license.plan_slug}`);
 ```
 
@@ -368,7 +368,7 @@ use Oarkflow\Licensing\License;
 
 // Load and decrypt an existing license
 $stored = json_decode(file_get_contents($HOME . '/.licensing/.license.dat'), true);
-$result = License::decrypt($stored);
+$result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 
 $license = $result['license'];
 echo "Plan: " . $license['plan_slug'] . "\n";
@@ -423,7 +423,7 @@ if license.PlanSlug == "enterprise" {
 #### TypeScript
 
 ```typescript
-const { license } = decryptStoredLicense(stored);
+const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 
 console.log(`License ID: ${license.id}`);
 console.log(`Plan: ${license.plan_slug}`);
@@ -439,7 +439,7 @@ if (license.plan_slug === 'enterprise') {
 #### PHP
 
 ```php
-$result = License::decrypt($stored);
+$result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 $license = $result['license'];
 
 echo "License ID: " . $license['id'] . "\n";
@@ -542,7 +542,7 @@ import {
     getFeature
 } from '@oarkflow/licensing-client';
 
-const { license } = decryptStoredLicense(stored);
+const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 
 // Check if a feature is enabled
 if (hasFeature(license, 'gui')) {
@@ -581,7 +581,7 @@ if (feature) {
 ```php
 use Oarkflow\Licensing\License;
 
-$result = License::decrypt($stored);
+$result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 $license = $result['license'];
 
 // Check if a feature is enabled
@@ -823,7 +823,7 @@ interface DecryptedLicense {
 async function loadLicenseFile(path: string): Promise<StoredLicenseFile>
 
 // Decrypt a stored license and verify its signature
-function decryptStoredLicense(stored: StoredLicenseFile): DecryptedLicense
+function decryptStoredLicense(stored: StoredLicenseFile, currentFingerprint: string, trustedSigningPublicKeysPem: string[]): DecryptedLicense
 
 // Feature/Scope checking functions
 function hasFeature(license: LicenseData, featureSlug: string): boolean
@@ -947,7 +947,7 @@ if err != nil {
 
 ```typescript
 try {
-    const { license } = decryptStoredLicense(stored);
+    const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 } catch (error) {
     if (error instanceof Error) {
         if (error.message.includes('signature invalid')) {
@@ -963,7 +963,7 @@ try {
 
 ```php
 try {
-    $result = License::decrypt($stored);
+    $result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 } catch (RuntimeException $e) {
     if (str_contains($e->getMessage(), 'signature invalid')) {
         // License file has been tampered with
@@ -1089,7 +1089,7 @@ import { loadLicenseFile, decryptStoredLicense } from '@oarkflow/licensing-clien
 describe('License SDK', () => {
     it('should decrypt fixture license', async () => {
         const stored = await loadLicenseFile('../../docs/fixtures/v1/license.dat');
-        const { license } = decryptStoredLicense(stored);
+        const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
         expect(license.id).toBe('lic_fixture_v1');
         expect(license.plan_slug).toBe('enterprise');
     });
@@ -1105,7 +1105,7 @@ public function testDecryptFixture(): void
         file_get_contents(__DIR__ . '/../../docs/fixtures/v1/stored_license.json'),
         true
     );
-    $result = License::decrypt($stored);
+    $result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 
     $this->assertEquals('lic_fixture_v1', $result['license']['id']);
     $this->assertEquals('enterprise', $result['license']['plan_slug']);
@@ -1213,7 +1213,7 @@ Licenses activated with the Go CLI work with TypeScript and PHP SDKs:
 # Use the same license.dat with TypeScript
 import { loadLicenseFile, decryptStoredLicense } from '@oarkflow/licensing-client';
 const stored = await loadLicenseFile('~/.licensing/.license.dat');
-const { license } = decryptStoredLicense(stored);
+const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 ```
 
 ---

@@ -33,7 +33,7 @@ sha_file="${backup_file}.sha256"
 sqlite3 "$DB_PATH" ".backup '$backup_file'"
 chmod 600 "$backup_file"
 
-integrity="$(sqlite3 "$backup_file" "PRAGMA integrity_check;")"
+integrity="$(sqlite3 "file:$backup_file?mode=ro&immutable=1" "PRAGMA integrity_check;")"
 if [[ "$integrity" != "ok" ]]; then
   echo "error: backup integrity check failed: $integrity"
   exit 1

@@ -13,13 +13,13 @@ require_once __DIR__ . '/../../vendor/autoload.php';
 
 use Oarkflow\Licensing\Offline;
 
-$options = getopt('', ['server:', 'bundle:', 'cache:']);
+$options = getopt('', ['server:', 'bundle:', 'cache:', 'key-id:', 'public-key:', 'device-fingerprint:']);
 $server = $options['server'] ?? 'http://localhost:6601';
 $bundleFile = $options['bundle'] ?? null;
 $cacheDir = $options['cache'] ?? sys_get_temp_dir() . '/licensing-offline-cache';
 
-if ($bundleFile === null) {
-    echo "Usage: php index.php --server http://... --bundle /path/to/bundle.json --cache /tmp/cache\n";
+if ($bundleFile === null || empty($options['key-id']) || empty($options['public-key']) || empty($options['device-fingerprint'])) {
+    echo "Usage: php index.php --server https://... --bundle bundle.json --cache /tmp/cache --key-id ID --public-key trusted-ed25519.pem --device-fingerprint FP\n";
     exit(1);
 }
 
@@ -35,7 +35,9 @@ if ($bundle === false) {
 }
 
 try {
-    $payload = Offline::verifySignedBundle($bundle, $server, $cacheDir);
+    $trustedKeys = [(string)$options['key-id'] => file_get_contents((string)$options['public-key'])];
+    Offline::syncManifest($server, $cacheDir, null, $trustedKeys);
+    $payload = Offline::verifySignedBundle($bundle, $server, $cacheDir, (string)$options['device-fingerprint'], $trustedKeys);
     echo "✅ Bundle verified: \n";
     echo json_encode($payload, JSON_PRETTY_PRINT), PHP_EOL;
 } catch (Throwable $e) {
@@ -45,7 +47,7 @@ try {
 
 // Try to sync manifest
 try {
-    $manifest = Offline::syncManifest($server, $cacheDir);
+    $manifest = Offline::syncManifest($server, $cacheDir, null, $trustedKeys);
     echo "Manifest synced: generated_at=" . ($manifest['generated_at'] ?? 'unknown') . PHP_EOL;
 } catch (Throwable $e) {
     echo "Failed to sync manifest: " . $e->getMessage() . PHP_EOL;

@@ -63,7 +63,7 @@ const activationResp = loadJSON<ActivationResponseFixture>("activation_response.
 const storedLicense = loadJSON<StoredLicenseFile>("stored_license.json");
 const licenseData = loadJSON<LicenseDataFixture>("license_data.json");
 
-const { sessionKey, license } = decryptStoredLicense(storedLicense);
+const { sessionKey, license } = decryptStoredLicense(storedLicense, activationReq.device_fingerprint, [activationResp.public_key], true);
 assert.deepStrictEqual(license, licenseData, "license payload mismatch");
 
 const storedEncrypted = bufferFromBase64(storedLicense.encrypted_data);

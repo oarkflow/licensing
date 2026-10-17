@@ -124,7 +124,7 @@ use Oarkflow\Licensing\License;
 
 // Load and verify license
 $stored = json_decode(file_get_contents('.license.dat'), true);
-$result = License::decrypt($stored);
+$result = License::decrypt($stored, $currentFingerprint, [$trustedServerPublicKeyPEM]);
 $license = $result['license'];
 
 // Check features

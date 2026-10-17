@@ -49,7 +49,7 @@ func TestSignatureCoversFingerprint(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
-	cfg := Config{ConfigDir: tmpDir}
+	cfg := Config{ConfigDir: tmpDir, TrustedSigningPublicKeysPEM: []string{string(pubPem)}}
 	cli, err := New(cfg)
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)

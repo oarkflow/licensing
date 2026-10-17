@@ -392,6 +392,9 @@ func (s *SQLiteStorage) ListSigningKeys(ctx context.Context) ([]*SigningKey, err
 }
 
 func (s *SQLiteStorage) SetActiveSigningKey(ctx context.Context, keyID string) error {
+	if keyID == "" {
+		return fmt.Errorf("signing key id is required")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -401,11 +404,15 @@ func (s *SQLiteStorage) SetActiveSigningKey(ctx context.Context, keyID string) e
 		tx.Rollback()
 		return fmt.Errorf("failed to clear active signing keys: %w", err)
 	}
-	if keyID != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE signing_keys SET is_active = 1 WHERE id = ?`, keyID); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("failed to set active signing key: %w", err)
-		}
+	result, err := tx.ExecContext(ctx, `UPDATE signing_keys SET is_active = 1 WHERE id = ?`, keyID)
+	if err != nil {
+		tx.Rollback()
+		return fmt.Errorf("failed to set active signing key: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil || rows != 1 {
+		tx.Rollback()
+		return fmt.Errorf("signing key %q not found", keyID)
 	}
 	return tx.Commit()
 }

@@ -72,33 +72,32 @@ export async function loadLicenseFile(path: string): Promise<StoredLicenseFile> 
     return JSON.parse(raw) as StoredLicenseFile;
 }
 
-export function decryptStoredLicense(stored: StoredLicenseFile, currentFingerprint?: string): DecryptedLicense {
+export function decryptStoredLicense(stored: StoredLicenseFile, currentFingerprint: string, trustedSigningPublicKeysPem: string[], allowExpired = false): DecryptedLicense {
+    if (!currentFingerprint || currentFingerprint !== stored.device_fingerprint) {
+        throw new Error("device fingerprint mismatch - license is tied to different device");
+    }
     const encrypted = Buffer.from(stored.encrypted_data, "base64");
     const nonce = Buffer.from(stored.nonce, "base64");
     const signature = Buffer.from(stored.signature, "base64");
     const publicKeyDer = Buffer.from(stored.public_key, "base64");
+    if (!trustedSigningPublicKeysPem.some(pem => {
+        try {
+            return (createPublicKey(pem).export({ type: "spki", format: "der" }) as Buffer).equals(publicKeyDer);
+        } catch {
+            return false;
+        }
+    })) {
+        throw new Error("stored license signing key is not trusted");
+    }
     const publicKey = createPublicKey({ key: publicKeyDer, format: "der", type: "spki" });
 
-    // Servers sign SHA256(encrypted || device_fingerprint). Older fixtures signed
-    // only the encrypted bytes, so keep a compatibility fallback for readers.
+    // The signed digest binds the encrypted payload to this device fingerprint.
     const combined = Buffer.concat([encrypted, Buffer.from(stored.device_fingerprint || '', 'utf8')]);
-    if (!verifySignature(combined, signature, publicKey) && !verifySignature(encrypted, signature, publicKey)) {
+    if (!verifySignature(combined, signature, publicKey)) {
         throw new Error("stored license signature invalid");
     }
 
-    // If caller provided a current device fingerprint, ensure it matches
-    // the one the license was issued to and derive the transport key from
-    // that fingerprint. This prevents a copied license file from being
-    // decrypted on a different device when the caller supplies their
-    // runtime fingerprint.
-    const fingerprintToUse = (currentFingerprint !== undefined) ? (() => {
-        if (currentFingerprint !== stored.device_fingerprint) {
-            throw new Error("device fingerprint mismatch - license is tied to different device");
-        }
-        return currentFingerprint;
-    })() : stored.device_fingerprint;
-
-    const transportKey = deriveTransportKey(fingerprintToUse, nonce);
+    const transportKey = deriveTransportKey(currentFingerprint, nonce);
     const decrypted = decryptAesGcm(encrypted, nonce, transportKey);
     if (decrypted.length <= 32) {
         throw new Error("decrypted payload missing session key");
@@ -106,6 +105,13 @@ export function decryptStoredLicense(stored: StoredLicenseFile, currentFingerpri
     const sessionKey = decrypted.subarray(0, 32);
     const licensePayload = decrypted.subarray(32);
     const license = JSON.parse(licensePayload.toString("utf8")) as LicenseData;
+    if (Date.parse(stored.expires_at) !== Date.parse(license.expires_at)) {
+        throw new Error("stored expiry does not match signed license expiry");
+    }
+    if (!allowExpired && (!Number.isFinite(Date.parse(license.expires_at)) || Date.parse(license.expires_at) <= Date.now())) {
+        throw new Error("license expired");
+    }
+    if (!allowExpired && license.is_revoked) throw new Error("license revoked");
     license.device_fingerprint = stored.device_fingerprint;
     return { sessionKey, license };
 }

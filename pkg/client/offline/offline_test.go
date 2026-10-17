@@ -19,6 +19,7 @@ func TestVerifySignedBundle(t *testing.T) {
 
 	payload := map[string]interface{}{
 		"token":              "tok-123",
+		"license_key":        "LIC-AAA",
 		"device_fingerprint": "dev-1",
 		"valid_until":        time.Now().Add(24 * time.Hour).Format(time.RFC3339),
 		"signing_key_id":     keyID,
@@ -30,11 +31,12 @@ func TestVerifySignedBundle(t *testing.T) {
 
 	// create client and inject key
 	tmpdir := t.TempDir()
-	oc, err := New(Config{ServerURL: "https://example.local", CacheDir: tmpdir})
+	oc, err := New(Config{ServerURL: "https://example.local", CacheDir: tmpdir, TrustedSigningKeys: map[string]ed25519.PublicKey{keyID: pub}})
 	if err != nil {
 		t.Fatalf("New err: %v", err)
 	}
 	oc.signingKeys[keyID] = pub
+	oc.manifest = &RevocationManifest{GeneratedAt: time.Now().UTC().Format(time.RFC3339)}
 
 	// verify good
 	_, err = oc.VerifySignedBundle(context.Background(), string(bj), "dev-1")
@@ -45,6 +47,55 @@ func TestVerifySignedBundle(t *testing.T) {
 	// wrong fingerprint should fail
 	if _, err := oc.VerifySignedBundle(context.Background(), string(bj), "bad-dev"); err == nil {
 		t.Fatalf("expected fingerprint mismatch error")
+	}
+}
+
+func TestVerifySignedBundleRejectsExpiredToken(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	oc, err := New(Config{ServerURL: "https://example.local", TrustedSigningKeys: map[string]ed25519.PublicKey{"k1": pub}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]interface{}{"token": "old", "device_fingerprint": "dev-1", "valid_until": time.Now().Add(-time.Minute).Format(time.RFC3339), "signing_key_id": "k1"}
+	raw, _ := json.Marshal(payload)
+	bundle, _ := json.Marshal(SignedBundle{Payload: payload, Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, raw))})
+	if _, err := oc.VerifySignedBundle(context.Background(), string(bundle), "dev-1"); err == nil {
+		t.Fatal("accepted an expired signed bundle")
+	}
+}
+
+func TestCachedManifestRequiresValidSignature(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(nil)
+	dir := t.TempDir()
+	data := []byte(`{"manifest":{"version":"1","generated_at":"2026-01-01T00:00:00Z"},"signature":"invalid","signing_key_id":"k1"}`)
+	if err := os.WriteFile(filepath.Join(dir, "revocation_manifest.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oc, err := New(Config{ServerURL: "https://example.local", CacheDir: dir, TrustedSigningKeys: map[string]ed25519.PublicKey{"k1": pub}, MaxManifestAge: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oc.manifest != nil {
+		t.Fatal("accepted an invalid cached revocation manifest")
+	}
+}
+
+func TestVerifySignedBundleRejectsRevokedLicenseAndStaleManifest(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	oc, err := New(Config{ServerURL: "https://example.local", TrustedSigningKeys: map[string]ed25519.PublicKey{"k1": pub}, MaxManifestAge: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]interface{}{"token": "tok-1", "license_key": "LIC-1", "device_fingerprint": "dev-1", "valid_until": time.Now().Add(time.Hour).Format(time.RFC3339), "signing_key_id": "k1"}
+	raw, _ := json.Marshal(payload)
+	bundle, _ := json.Marshal(SignedBundle{Payload: payload, Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, raw))})
+	oc.manifest = &RevocationManifest{GeneratedAt: time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)}
+	if _, err := oc.VerifySignedBundle(context.Background(), string(bundle), "dev-1"); err == nil {
+		t.Fatal("accepted a stale revocation manifest")
+	}
+	oc.manifest = &RevocationManifest{GeneratedAt: time.Now().UTC().Format(time.RFC3339), RevokedLicenses: []map[string]interface{}{{"license_key": "LIC-1"}}}
+	if _, err := oc.VerifySignedBundle(context.Background(), string(bundle), "dev-1"); err == nil {
+		t.Fatal("accepted a revoked license")
 	}
 }
 
@@ -81,7 +132,7 @@ func TestSyncManifestAndRevocation(t *testing.T) {
 	defer ts.Close()
 
 	tmpdir := t.TempDir()
-	oc, err := New(Config{ServerURL: ts.URL, CacheDir: tmpdir, HTTPClient: ts.Client()})
+	oc, err := New(Config{ServerURL: ts.URL, CacheDir: tmpdir, HTTPClient: ts.Client(), TrustedSigningKeys: map[string]ed25519.PublicKey{keyID: pub}})
 	if err != nil {
 		t.Fatalf("New err: %v", err)
 	}
@@ -96,7 +147,7 @@ func TestSyncManifestAndRevocation(t *testing.T) {
 	}
 
 	// create and sign a bundle for the revoked token
-	payload := map[string]interface{}{"token": "tok-123", "device_fingerprint": "dev-1", "valid_until": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "signing_key_id": keyID}
+	payload := map[string]interface{}{"token": "tok-123", "license_key": "LIC-AAA", "device_fingerprint": "dev-1", "valid_until": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "signing_key_id": keyID}
 	pb, _ := json.Marshal(payload)
 	bsig := ed25519.Sign(priv, pb)
 	bundle := SignedBundle{Payload: payload, Signature: base64.StdEncoding.EncodeToString(bsig)}

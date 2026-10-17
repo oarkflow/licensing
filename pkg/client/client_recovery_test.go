@@ -96,7 +96,11 @@ func TestVerifyRecoversMissingChecksumViaServer(t *testing.T) {
 	t.Parallel()
 
 	factory := newLicenseResponseFactory(t)
-	cfg := Config{ConfigDir: t.TempDir(), LicenseFile: "license.dat"}
+	pubDER, err := x509.MarshalPKIXPublicKey(factory.pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{ConfigDir: t.TempDir(), LicenseFile: "license.dat", TrustedSigningPublicKeysPEM: []string{string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))}}
 	client, err := New(cfg)
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)

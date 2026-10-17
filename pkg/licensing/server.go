@@ -2522,13 +2522,7 @@ func (s *Server) handleAdminSigningKeyActions(w http.ResponseWriter, r *http.Req
 		}
 		s.respondError(w, http.StatusBadRequest, "action is required (e.g. action=activate)")
 	case http.MethodDelete:
-		// delete (remove key)
-		// Note: For now we only allow removing (deleting) a key by id if found
-		if err := s.lm.Storage().SetActiveSigningKey(r.Context(), ""); err != nil {
-			// ignore
-		}
-		// No direct delete storage method implemented — fall back to SetActiveSigningKey empty
-		s.respondJSON(w, http.StatusOK, map[string]string{"message": "delete not implemented; set inactive via POST?action=activate on another key"})
+		s.respondError(w, http.StatusMethodNotAllowed, "signing key deletion is not supported; retain old keys for existing offline bundles")
 	default:
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}

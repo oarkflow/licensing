@@ -7,152 +7,137 @@ export type Config = {
     serverUrl: string;
     cacheDir?: string;
     fetcher?: typeof fetch;
+    trustedSigningKeys: Record<string, string>; // key ID to base64 Ed25519 public key, provisioned independently
+    maxManifestAgeMs?: number; // defaults to 24 hours
 };
+
+type Manifest = {
+    generated_at: string;
+    revoked_offline_tokens?: Array<{ token: string }>;
+    revoked_licenses?: Array<{ license_key: string }>;
+    [key: string]: unknown;
+};
+
+// Match Go encoding/json, which signs map payloads after HTML-safe escaping.
+function signedJSON(value: unknown): Uint8Array {
+    const encoded = JSON.stringify(value)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+    return new TextEncoder().encode(encoded);
+}
 
 export class OfflineClient {
     private serverUrl: string;
     private cacheDir?: string;
     private fetcher: typeof fetch;
     private signingKeys: Map<string, Uint8Array> = new Map();
-    private manifest: any | null = null;
+    private maxManifestAgeMs: number;
+    private manifest: Manifest | null = null;
 
     constructor(cfg: Config) {
         if (!cfg.serverUrl) throw new Error('serverUrl required');
+        if (!cfg.trustedSigningKeys || Object.keys(cfg.trustedSigningKeys).length === 0) throw new Error('trusted signing keys required');
         this.serverUrl = cfg.serverUrl.replace(/\/$/, '');
         this.cacheDir = cfg.cacheDir;
         this.fetcher = cfg.fetcher ?? fetch;
+        this.maxManifestAgeMs = cfg.maxManifestAgeMs ?? 24 * 60 * 60 * 1000;
+        if (!Number.isFinite(this.maxManifestAgeMs) || this.maxManifestAgeMs <= 0) throw new Error('maxManifestAgeMs must be positive');
+        for (const [id, encoded] of Object.entries(cfg.trustedSigningKeys)) {
+            const key = Buffer.from(encoded, 'base64');
+            if (!id || key.length !== nacl.sign.publicKeyLength) throw new Error('invalid trusted signing key');
+            this.signingKeys.set(id, key);
+        }
         if (this.cacheDir) {
-            fs.mkdirSync(this.cacheDir, { recursive: true });
+            fs.mkdirSync(this.cacheDir, { recursive: true, mode: 0o700 });
             this.loadCachedManifest();
         }
     }
 
-    private loadCachedManifest() {
+    private verifyManifest(manifest: Manifest, signature: string, keyID: string): void {
+        const key = this.signingKeys.get(keyID);
+        if (!key || !signature || !manifest) throw new Error('signed revocation manifest required');
+        const payload = signedJSON(manifest);
+        if (!nacl.sign.detached.verify(payload, Buffer.from(signature, 'base64'), key)) throw new Error('manifest signature invalid');
+    }
+
+    private loadCachedManifest(): void {
         if (!this.cacheDir) return;
-        const f = path.join(this.cacheDir, 'revocation_manifest.json');
         try {
-            const b = fs.readFileSync(f, 'utf8');
-            const obj = JSON.parse(b);
+            const obj = JSON.parse(fs.readFileSync(path.join(this.cacheDir, 'revocation_manifest.json'), 'utf8'));
+            this.verifyManifest(obj.manifest, obj.signature, obj.signing_key_id);
             this.manifest = obj.manifest;
-            if (obj.signing_key_id && obj.manifest) this.manifest._signingKeyId = obj.signing_key_id;
-        } catch (e) {
-            // ignore
+        } catch {
+            this.manifest = null;
         }
     }
 
-    async fetchActiveSigningKey() {
+    private acceptFetchedKey(id: string, encoded: string): void {
+        const trusted = this.signingKeys.get(id);
+        const fetched = Buffer.from(encoded, 'base64');
+        if (!trusted || !Buffer.from(trusted).equals(fetched)) throw new Error('server returned an untrusted signing key');
+    }
+
+    async fetchActiveSigningKey(): Promise<string> {
         const res = await this.fetcher(this.serverUrl + '/api/keys/offline-signing-public');
         if (!res.ok) throw new Error('fetch signing key failed: ' + res.status);
         const json = await res.json();
-        if (!json.key_id || !json.public_key) throw new Error('invalid signing key response');
-        const bytes = Buffer.from(json.public_key, 'base64');
-        this.signingKeys.set(json.key_id, bytes);
+        this.acceptFetchedKey(json.key_id, json.public_key);
         return json.key_id;
     }
 
-    async fetchSigningKeyByID(keyID: string) {
+    async fetchSigningKeyByID(keyID: string): Promise<string> {
         if (!keyID) throw new Error('keyID required');
         const res = await this.fetcher(this.serverUrl + '/api/keys/offline-signing-public/' + encodeURIComponent(keyID));
         if (!res.ok) throw new Error('fetch signing key by id failed: ' + res.status);
         const json = await res.json();
-        if (!json.key_id || !json.public_key) throw new Error('invalid signing key response');
-        const bytes = Buffer.from(json.public_key, 'base64');
-        this.signingKeys.set(json.key_id, bytes);
+        if (json.key_id !== keyID) throw new Error('signing key ID mismatch');
+        this.acceptFetchedKey(json.key_id, json.public_key);
         return json.key_id;
     }
 
-    async verifySignedBundle(bundleJSON: string, deviceFingerprint?: string) {
-        const b = JSON.parse(bundleJSON);
-        if (!b.payload || !b.signature) throw new Error('invalid bundle JSON');
-        const skid = b.payload.signing_key_id;
-        if (!skid) throw new Error('bundle missing signing_key_id');
-        let pk = this.signingKeys.get(skid);
-        if (!pk) {
-            // try fetching the specific key first (handles rotations)
-            try {
-                await this.fetchSigningKeyByID(skid);
-                pk = this.signingKeys.get(skid);
-            } catch (e) {
-                // fallback to active
-                await this.fetchActiveSigningKey();
-                pk = this.signingKeys.get(skid);
-            }
-            if (!pk) throw new Error('signing key not available');
+    async verifySignedBundle(bundleJSON: string, deviceFingerprint: string): Promise<Record<string, unknown>> {
+        const bundle = JSON.parse(bundleJSON);
+        const payload = bundle.payload;
+        const key = this.signingKeys.get(payload?.signing_key_id);
+        if (!key || typeof bundle.signature !== 'string') throw new Error('untrusted bundle signing key');
+        if (!nacl.sign.detached.verify(signedJSON(payload), Buffer.from(bundle.signature, 'base64'), key)) {
+            throw new Error('invalid bundle signature');
         }
-        const payloadJSON = JSON.stringify(b.payload);
-        const ok = nacl.sign.detached.verify(new TextEncoder().encode(payloadJSON), Buffer.from(b.signature, 'base64'), pk as Uint8Array);
-        if (!ok) throw new Error('invalid bundle signature');
-
-        if (deviceFingerprint && b.payload.device_fingerprint && b.payload.device_fingerprint !== deviceFingerprint) {
-            throw new Error('device fingerprint mismatch');
+        if (typeof payload.token !== 'string' || !payload.token || typeof payload.license_key !== 'string' || !payload.license_key) {
+            throw new Error('bundle token and license_key required');
         }
-
-        // check manifest for revocation if loaded
-        if (this.manifest) {
-            const token = b.payload.token;
-            const revoked = (this.manifest.revoked_offline_tokens || []).some((r: any) => r.token === token);
-            if (revoked) throw new Error('token revoked in manifest');
+        const expires = Date.parse(payload.valid_until);
+        if (!Number.isFinite(expires) || expires <= Date.now()) throw new Error('bundle expired or has invalid valid_until');
+        if (!deviceFingerprint || payload.device_fingerprint !== deviceFingerprint) throw new Error('device fingerprint mismatch');
+        if (!this.manifest) throw new Error('revocation manifest required');
+        const generated = Date.parse(this.manifest.generated_at);
+        if (!Number.isFinite(generated) || generated > Date.now() || Date.now() - generated > this.maxManifestAgeMs) {
+            throw new Error('revocation manifest is stale');
         }
-
-        return b.payload;
+        if (this.manifest.revoked_offline_tokens?.some(item => item.token === payload.token) ||
+            this.manifest.revoked_licenses?.some(item => item.license_key === payload.license_key)) {
+            throw new Error('bundle revoked in manifest');
+        }
+        return payload;
     }
 
-    async syncManifest(since?: string) {
-        let url = this.serverUrl + '/api/licenses/offline-revocations';
-        if (since) url += '?since=' + encodeURIComponent(since);
-        const res = await this.fetcher(url);
+    async syncManifest(_since?: string): Promise<Manifest> {
+        // Fetch full snapshots so the signature still verifies when the cache is reloaded.
+        const res = await this.fetcher(this.serverUrl + '/api/licenses/offline-revocations');
         if (!res.ok) throw new Error('failed to fetch manifest: ' + res.status);
         const json = await res.json();
-        if (json.signature) {
-            const skid = json.signing_key_id;
-            let pk = this.signingKeys.get(skid);
-            if (!pk) {
-                try {
-                    await this.fetchSigningKeyByID(skid);
-                    pk = this.signingKeys.get(skid);
-                } catch (e) {
-                    // fallback to active
-                    await this.fetchActiveSigningKey();
-                    pk = this.signingKeys.get(skid);
-                }
-                if (!pk) throw new Error('signing key not available');
-            }
-            const manifestJSON = JSON.stringify(json.manifest);
-            const ok = nacl.sign.detached.verify(new TextEncoder().encode(manifestJSON), Buffer.from(json.signature, 'base64'), pk as Uint8Array);
-            if (!ok) throw new Error('manifest signature invalid');
-            json.manifest._signingKeyId = skid;
-        }
-
-        if (since && this.manifest) {
-            // merge incremental lists
-            const existing = this.manifest;
-            const seen = new Set(existing.revoked_offline_tokens?.map((r: any) => r.token) || []);
-            for (const t of json.manifest.revoked_offline_tokens || []) {
-                if (!seen.has(t.token)) existing.revoked_offline_tokens.push(t);
-            }
-            const licSeen = new Set(existing.revoked_licenses?.map((r: any) => r.license_key) || []);
-            for (const l of json.manifest.revoked_licenses || []) {
-                if (!licSeen.has(l.license_key)) existing.revoked_licenses.push(l);
-            }
-            existing.version = json.manifest.version;
-            existing.generated_at = json.manifest.generated_at;
-            existing._signingKeyId = json.signing_key_id;
-            this.manifest = existing;
-        } else {
-            this.manifest = json.manifest;
-            if (json.signing_key_id) this.manifest._signingKeyId = json.signing_key_id;
-        }
-
+        this.verifyManifest(json.manifest, json.signature, json.signing_key_id);
+        this.manifest = json.manifest;
         if (this.cacheDir) {
-            const out = { manifest: this.manifest } as any;
-            if (json.signature) {
-                out.signature = json.signature;
-                out.signing_key_id = json.signing_key_id;
-            }
-            fs.writeFileSync(path.join(this.cacheDir, 'revocation_manifest.json'), JSON.stringify(out, null, 2), 'utf8');
+            const target = path.join(this.cacheDir, 'revocation_manifest.json');
+            const temp = target + '.tmp';
+            fs.writeFileSync(temp, JSON.stringify({ manifest: json.manifest, signature: json.signature, signing_key_id: json.signing_key_id }), { mode: 0o600 });
+            fs.renameSync(temp, target);
         }
-
-        return this.manifest;
+        return json.manifest;
     }
 }
 

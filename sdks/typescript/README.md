@@ -86,7 +86,7 @@ async function validateLicense() {
     // Decrypt and verify signature
     // Optionally provide the current device fingerprint as a second argument to
     // ensure the license file can only be decrypted on the device it was bound to.
-    const { license, sessionKey } = decryptStoredLicense(stored /*, currentFingerprint */);
+    const { license, sessionKey } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 
     // Check expiration
     const expiresAt = new Date(license.expires_at);
@@ -209,12 +209,12 @@ Loads a stored license file from disk.
 const stored = await loadLicenseFile('/path/to/license.dat');
 ```
 
-#### `decryptStoredLicense(stored: StoredLicenseFile): DecryptedLicense`
+#### `decryptStoredLicense(stored, currentFingerprint, trustedSigningPublicKeysPem): DecryptedLicense`
 
 Decrypts a stored license, verifying its signature.
 
 ```typescript
-const { license, sessionKey } = decryptStoredLicense(stored);
+const { license, sessionKey } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 ```
 
 **Throws:**
@@ -256,7 +256,7 @@ import { loadLicenseFile, decryptStoredLicense } from '@oarkflow/licensing-clien
 async function safeLicenseCheck() {
     try {
         const stored = await loadLicenseFile(licensePath);
-        const { license } = decryptStoredLicense(stored);
+        const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
         return { valid: true, license };
     } catch (error) {
         if (error instanceof Error) {
@@ -296,7 +296,7 @@ async function licenseMiddleware(
 ) {
     try {
         const stored = await loadLicenseFile(process.env.LICENSE_PATH!);
-        const { license } = decryptStoredLicense(stored);
+        const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
 
         if (new Date(license.expires_at) < new Date()) {
             return res.status(403).json({ error: 'License expired' });
@@ -347,7 +347,7 @@ describe('License validation', () => {
         const stored: StoredLicenseFile = JSON.parse(
             readFileSync('docs/fixtures/v1/stored_license.json', 'utf-8')
         );
-        const { license } = decryptStoredLicense(stored);
+        const { license } = decryptStoredLicense(stored, currentFingerprint, [trustedServerPublicKeyPEM]);
         expect(license.id).toBe('lic_fixture_v1');
     });
 });
