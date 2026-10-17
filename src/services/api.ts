@@ -3,6 +3,9 @@ import type {
     APIKey,
     Activation,
     ApiResponse,
+    BillingApprovalRequest,
+    BillingInvoice,
+    BillingRunResult,
     Client,
     CouponCode,
     CouponRedemption,
@@ -13,6 +16,8 @@ import type {
     CreatePlanRequest,
     CreateProductRequest,
     CreateScopeRequest,
+    CreateSubscriptionRequest,
+    CreateSubscriptionResponse,
     DashboardStats,
     DeviceReplacementToken,
     EmailComposeRequest,
@@ -28,6 +33,9 @@ import type {
     LicenseEntitlements,
     LoginRequest,
     OfflineValidationToken,
+    PaymentAttempt,
+    PaymentGatewayConfig,
+    PaymentMethod,
     Plan,
     PlanFeature,
     Product,
@@ -36,6 +44,8 @@ import type {
     SaveEmailProviderRequest,
     SaveEmailTemplateRequest,
     SigningKeyMeta,
+    Subscription,
+    SubscriptionNotificationResponse,
     UpgradeLicenseRequest,
     UpgradeLicenseResponse,
     User,
@@ -295,6 +305,54 @@ class ApiService {
         return this.request<UpgradeLicenseResponse>(`/api/subscriptions/${id}/upgrade`, {
             method: 'POST',
             body: JSON.stringify(data),
+        });
+    }
+
+    async listSubscriptions(params?: { client_id?: string }): Promise<ApiResponse<Subscription[]>> {
+        const query = new URLSearchParams();
+        if (params?.client_id) query.set('client_id', params.client_id);
+        const suffix = query.toString() ? `?${query.toString()}` : '';
+        return this.request<Subscription[]>(`/api/subscriptions${suffix}`);
+    }
+
+    async getSubscription(id: string): Promise<ApiResponse<{ subscription: Subscription; invoices: BillingInvoice[] }>> {
+        return this.request<{ subscription: Subscription; invoices: BillingInvoice[] }>(`/api/subscriptions/${id}`);
+    }
+
+    async cancelSubscription(id: string, reason?: string, atPeriodEnd = false): Promise<ApiResponse<Subscription>> {
+        return this.request<Subscription>(`/api/subscriptions/${id}/cancel`, {
+            method: 'POST',
+            body: JSON.stringify({ reason, at_period_end: atPeriodEnd }),
+        });
+    }
+
+    async resumeSubscription(id: string): Promise<ApiResponse<Subscription>> {
+        return this.request<Subscription>(`/api/subscriptions/${id}/resume`, {
+            method: 'POST',
+        });
+    }
+
+    async createBillingInvoice(subscriptionId: string): Promise<ApiResponse<BillingInvoice>> {
+        return this.request<BillingInvoice>('/api/billing/invoices', {
+            method: 'POST',
+            body: JSON.stringify({ subscription_id: subscriptionId }),
+        });
+    }
+
+    async createSubscription(data: CreateSubscriptionRequest): Promise<ApiResponse<CreateSubscriptionResponse>> {
+        return this.request<CreateSubscriptionResponse>('/api/subscribe', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+
+    async sendSubscriptionNotification(
+        id: string,
+        kind: 'renewal_reminder' | 'payment_retry' = 'renewal_reminder'
+    ): Promise<ApiResponse<SubscriptionNotificationResponse>> {
+        return this.request<SubscriptionNotificationResponse>(`/api/subscriptions/${id}/notify`, {
+            method: 'POST',
+            body: JSON.stringify({ kind }),
         });
     }
 
@@ -858,6 +916,65 @@ class ApiService {
         return this.request<EmailComposeResponse>('/api/email/compose/send', {
             method: 'POST',
             body: JSON.stringify(data),
+        });
+    }
+
+    // Billing
+    async listBillingGateways(): Promise<ApiResponse<PaymentGatewayConfig[]>> {
+        return this.request<PaymentGatewayConfig[]>('/api/billing/gateways');
+    }
+
+    async createBillingGateway(data: Partial<PaymentGatewayConfig>): Promise<ApiResponse<PaymentGatewayConfig>> {
+        return this.request<PaymentGatewayConfig>('/api/billing/gateways', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+
+    async listBillingInvoices(params: { subscription_id?: string; client_id?: string }): Promise<ApiResponse<BillingInvoice[]>> {
+        const query = new URLSearchParams();
+        if (params.subscription_id) query.set('subscription_id', params.subscription_id);
+        if (params.client_id) query.set('client_id', params.client_id);
+        return this.request<BillingInvoice[]>(`/api/billing/invoices?${query.toString()}`);
+    }
+
+    async getBillingInvoice(id: string): Promise<ApiResponse<{ invoice: BillingInvoice; attempts: PaymentAttempt[] }>> {
+        return this.request<{ invoice: BillingInvoice; attempts: PaymentAttempt[] }>(`/api/billing/invoices/${id}`);
+    }
+
+    async listPaymentMethods(clientId: string): Promise<ApiResponse<PaymentMethod[]>> {
+        return this.request<PaymentMethod[]>(`/api/billing/payment-methods?client_id=${encodeURIComponent(clientId)}`);
+    }
+
+    async updatePaymentMethod(id: string, action: 'enable' | 'disable' | 'default'): Promise<ApiResponse<PaymentMethod>> {
+        return this.request<PaymentMethod>(`/api/billing/payment-methods/${id}/${action}`, {
+            method: 'POST',
+        });
+    }
+
+    async markBillingInvoicePaid(id: string, gatewayPaymentIntentID?: string): Promise<ApiResponse<BillingInvoice>> {
+        return this.request<BillingInvoice>(`/api/billing/invoices/${id}/pay`, {
+            method: 'POST',
+            body: JSON.stringify({ gateway_payment_intent_id: gatewayPaymentIntentID }),
+        });
+    }
+
+    async listBillingApprovals(status?: string): Promise<ApiResponse<BillingApprovalRequest[]>> {
+        const query = status ? `?status=${encodeURIComponent(status)}` : '';
+        return this.request<BillingApprovalRequest[]>(`/api/billing/approvals${query}`);
+    }
+
+    async decideBillingApproval(id: string, action: 'approve' | 'reject', reason?: string): Promise<ApiResponse<BillingApprovalRequest>> {
+        return this.request<BillingApprovalRequest>(`/api/billing/approvals/${id}/${action}`, {
+            method: 'POST',
+            body: JSON.stringify({ reason }),
+        });
+    }
+
+    async runBillingJob(action: 'generate_invoices' | 'process_due' | 'queue_reminders'): Promise<ApiResponse<BillingRunResult>> {
+        return this.request<BillingRunResult>('/api/billing/jobs', {
+            method: 'POST',
+            body: JSON.stringify({ action }),
         });
     }
 }

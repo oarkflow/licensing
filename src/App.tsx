@@ -22,6 +22,8 @@ const ClientsPage = lazy(() => import("@/pages/clients").then(module => ({ defau
 const ClientDetailPage = lazy(() => import("@/pages/clients").then(module => ({ default: module.ClientDetailPage })));
 const ClientNewPage = lazy(() => import("@/pages/clients").then(module => ({ default: module.ClientNewPage })));
 
+const SubscriptionsPage = lazy(() => import("@/pages/subscriptions").then(module => ({ default: module.SubscriptionsPage })));
+
 const ProductsPage = lazy(() => import("@/pages/products").then(module => ({ default: module.ProductsPage })));
 const ProductDetailPage = lazy(() => import("@/pages/products").then(module => ({ default: module.ProductDetailPage })));
 const ProductNewPage = lazy(() => import("@/pages/products").then(module => ({ default: module.ProductNewPage })));
@@ -46,6 +48,7 @@ const AdminUserEditPage = lazy(() => import("@/pages/admin").then(module => ({ d
 const AdminAPIKeysPage = lazy(() => import("@/pages/admin").then(module => ({ default: module.AdminAPIKeysPage })));
 const AdminSigningKeysPage = lazy(() => import("@/pages/admin").then(module => ({ default: module.AdminSigningKeysPage })));
 const AdminCouponsPage = lazy(() => import("@/pages/admin").then(module => ({ default: module.AdminCouponsPage })));
+const AdminBillingPage = lazy(() => import("@/pages/admin").then(module => ({ default: module.AdminBillingPage })));
 
 const MessagingProvidersPage = lazy(() => import("@/pages/messaging").then(module => ({ default: module.MessagingProvidersPage })));
 const MessagingProviderFormPage = lazy(() => import("@/pages/messaging").then(module => ({ default: module.MessagingProviderFormPage })));
@@ -100,6 +103,9 @@ const App = () => (
                                     <Route path="/clients/new" element={<ClientNewPage />} />
                                     <Route path="/clients/:id" element={<ClientDetailPage />} />
 
+                                    {/* Subscriptions */}
+                                    <Route path="/subscriptions" element={<SubscriptionsPage />} />
+
                                     {/* Products */}
                                     <Route path="/products" element={<ProductsPage />} />
                                     <Route path="/products/new" element={<ProductNewPage />} />
@@ -138,6 +144,7 @@ const App = () => (
                                     <Route path="/admin/api-keys" element={<AdminAPIKeysPage />} />
                                     <Route path="/admin/signing-keys" element={<AdminSigningKeysPage />} />
                                     <Route path="/admin/coupons" element={<AdminCouponsPage />} />
+                                    <Route path="/admin/billing" element={<AdminBillingPage />} />
 
                                     {/* Profile */}
                                     <Route path="/profile" element={<ProfilePage />} />
