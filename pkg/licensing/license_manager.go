@@ -25,7 +25,7 @@ import (
 	"crypto/ed25519"
 
 	"github.com/google/uuid"
-	phusluLog "github.com/phuslu/log"
+	zlog "github.com/oarkflow/zlog"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -604,7 +604,7 @@ func (lm *LicenseManager) ValidateClientAPIKey(ctx context.Context, token string
 	}
 	record.LastUsed = time.Now()
 	if err := lm.storage.UpdateAPIKey(ctx, record); err != nil {
-		phusluLog.Error().Err(err).Msg("failed to update api key usage")
+		zlog.Error("failed to update api key usage", zlog.Err(err))
 	}
 	return client, record, nil
 }
@@ -646,7 +646,7 @@ func (lm *LicenseManager) ValidateAPIKeyRecord(ctx context.Context, token string
 	}
 	record.LastUsed = time.Now()
 	if err := lm.storage.UpdateAPIKey(ctx, record); err != nil {
-		phusluLog.Error().Err(err).Msg("failed to update api key usage")
+		zlog.Error("failed to update api key usage", zlog.Err(err))
 	}
 	return user, record, nil
 }
@@ -1287,7 +1287,7 @@ func (lm *LicenseManager) GenerateTrialLicense(ctx context.Context, req *TrialLi
 	}
 	if hasUsed {
 		existingTrial, _ := lm.storage.GetDeviceTrial(ctx, fingerprint)
-		phusluLog.Error().Str("operation", "generate_trial_license").Str("message", "This device has already used a trial license. Please purchase a subscription.").Str("deviceFingerprint", fingerprint).Time("existingTrialExpiresAt", existingTrial.TrialExpiresAt).Msg("")
+		zlog.Error("", zlog.String("operation", "generate_trial_license"), zlog.String("message", "This device has already used a trial license. Please purchase a subscription."), zlog.String("deviceFingerprint", fingerprint), zlog.Time("existingTrialExpiresAt", existingTrial.TrialExpiresAt))
 		return &TrialLicenseResponse{
 			Success:         false,
 			Message:         "This device has already used a trial license. Please purchase a subscription.",
@@ -1307,7 +1307,7 @@ func (lm *LicenseManager) GenerateTrialLicense(ctx context.Context, req *TrialLi
 		}
 	}
 	if client.Status == ClientStatusBanned {
-		phusluLog.Error().Str("operation", "generate_trial_license").Str("message", "Client is banned").Str("clientID", client.ID).Str("email", email).Msg("")
+		zlog.Error("", zlog.String("operation", "generate_trial_license"), zlog.String("message", "Client is banned"), zlog.String("clientID", client.ID), zlog.String("email", email))
 		return &TrialLicenseResponse{
 			Success: false,
 			Message: "Client is banned",
@@ -1333,7 +1333,7 @@ func (lm *LicenseManager) GenerateTrialLicense(ctx context.Context, req *TrialLi
 		// For trial, enable all features of the product
 		entitlements, err = lm.computeTrialEntitlements(ctx, productID)
 		if err != nil {
-			phusluLog.Warn().Err(err).Str("operation", "generate_trial_license").Str("productID", productID).Msg("failed to compute trial entitlements")
+			zlog.Warn("failed to compute trial entitlements", zlog.Err(err), zlog.String("operation", "generate_trial_license"), zlog.String("productID", productID))
 		}
 	}
 
@@ -1382,7 +1382,7 @@ func (lm *LicenseManager) GenerateTrialLicense(ctx context.Context, req *TrialLi
 		return nil, fmt.Errorf("failed to register trial: %w", err)
 	}
 
-	phusluLog.Info().Str("operation", "generate_trial_license").Str("message", fmt.Sprintf("Trial license activated. Expires on %s", expiresAt.Format("2006-01-02"))).Str("licenseID", license.ID).Str("clientID", client.ID).Str("email", email).Str("deviceFingerprint", fingerprint).Time("expiresAt", expiresAt).Msg("")
+	zlog.Info("", zlog.String("operation", "generate_trial_license"), zlog.String("licenseID", license.ID), zlog.String("clientID", client.ID), zlog.String("email", email), zlog.String("deviceFingerprint", fingerprint), zlog.Time("expiresAt", expiresAt))
 	return &TrialLicenseResponse{
 		Success:         true,
 		Message:         fmt.Sprintf("Trial license activated. Expires on %s", expiresAt.Format("2006-01-02")),
@@ -2048,7 +2048,7 @@ func (lm *LicenseManager) ActivateLicense(ctx context.Context, req *ActivationRe
 		licenseProductID := strings.TrimSpace(license.ProductID)
 		if licenseProductID == "" {
 			message := "License is not associated with any product"
-			phusluLog.Error().Str("operation", "activate_license").Str("message", message).Str("licenseID", license.ID).Str("reqProductID", reqProductID).Msg("")
+			zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("reqProductID", reqProductID))
 			lm.recordActivationAttempt(ctx, license, req, false, message)
 			return &ActivationResponse{Success: false, Message: message}, nil
 		}
@@ -2065,7 +2065,7 @@ func (lm *LicenseManager) ActivateLicense(ctx context.Context, req *ActivationRe
 		}
 		if !productMatch {
 			message := "License is not valid for this product"
-			phusluLog.Error().Str("operation", "activate_license").Str("message", message).Str("licenseProductID", licenseProductID).Str("reqProductID", reqProductID).Msg("Invalid license")
+			zlog.Error("Invalid license", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseProductID", licenseProductID), zlog.String("reqProductID", reqProductID))
 			lm.recordActivationAttempt(ctx, license, req, false, message)
 			return &ActivationResponse{Success: false, Message: message}, nil
 		}
@@ -2078,7 +2078,7 @@ func (lm *LicenseManager) ActivateLicense(ctx context.Context, req *ActivationRe
 
 	if client.Status == ClientStatusBanned {
 		message := "Client is banned"
-		phusluLog.Error().Str("operation", "activate_license").Str("message", message).Str("clientID", client.ID).Str("licenseID", license.ID).Msg("")
+		zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("clientID", client.ID), zlog.String("licenseID", license.ID))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
@@ -2086,14 +2086,14 @@ func (lm *LicenseManager) ActivateLicense(ctx context.Context, req *ActivationRe
 	now := time.Now()
 	if license.IsRevoked {
 		message := "License has been revoked"
-		phusluLog.Error().Str("operation", "activate_license").Str("message", message).Str("licenseID", license.ID).Str("revokeReason", license.RevokeReason).Msg("")
+		zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("revokeReason", license.RevokeReason))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
 
 	if now.After(license.ExpiresAt) {
 		message := fmt.Sprintf("License expired on %s", license.ExpiresAt.Format("2006-01-02"))
-		phusluLog.Error().Str("operation", "activate_license").Str("message", message).Str("licenseID", license.ID).Time("expiresAt", license.ExpiresAt).Msg("")
+		zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.Time("expiresAt", license.ExpiresAt))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
@@ -2132,7 +2132,7 @@ func (lm *LicenseManager) ActivateLicense(ctx context.Context, req *ActivationRe
 		refreshLicenseDeviceStats(license)
 		if replacementToken == nil && license.MaxDevices > 0 && license.DeviceCount >= license.MaxDevices {
 			message := fmt.Sprintf("Maximum devices (%d) reached", license.MaxDevices)
-			phusluLog.Error().Str("operation", "activate_license").Str("message", message).Str("licenseID", license.ID).Int("maxDevices", license.MaxDevices).Int("currentDevices", license.DeviceCount).Msg("")
+			zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.Int("maxDevices", license.MaxDevices), zlog.Int("currentDevices", license.DeviceCount))
 			lm.recordActivationAttempt(ctx, license, req, false, message)
 			return &ActivationResponse{Success: false, Message: message}, nil
 		}
@@ -2181,7 +2181,7 @@ func (lm *LicenseManager) ActivateLicense(ctx context.Context, req *ActivationRe
 
 	// Ensure entitlements are computed if missing
 	if err := lm.ensureLicenseEntitlements(ctx, license); err != nil {
-		phusluLog.Warn().Err(err).Str("operation", "activate_license").Str("licenseID", license.ID).Msg("failed to compute entitlements")
+		zlog.Warn("failed to compute entitlements", zlog.Err(err), zlog.String("operation", "activate_license"), zlog.String("licenseID", license.ID))
 		// Don't fail activation if entitlements can't be computed
 	}
 
@@ -2194,7 +2194,7 @@ func (lm *LicenseManager) ActivateLicense(ctx context.Context, req *ActivationRe
 		return nil, err
 	}
 	resp.Message = "License activated successfully"
-	phusluLog.Info().Str("operation", "activate_license").Str("licenseID", license.ID).Str("email", identity.Email).Str("deviceFingerprint", truncateFingerprint(req.DeviceFingerprint)).Msg("license activated successfully")
+	zlog.Info("license activated successfully", zlog.String("operation", "activate_license"), zlog.String("licenseID", license.ID), zlog.String("email", identity.Email), zlog.String("deviceFingerprint", truncateFingerprint(req.DeviceFingerprint)))
 	lm.recordActivationAttempt(ctx, license, req, true, resp.Message)
 	return resp, nil
 }
@@ -2275,7 +2275,7 @@ func (lm *LicenseManager) VerifyLicense(ctx context.Context, req *ActivationRequ
 		licenseProductID := strings.TrimSpace(license.ProductID)
 		if licenseProductID == "" {
 			message := "License is not associated with any product"
-			phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("licenseID", license.ID).Str("reqProductID", reqProductID).Msg("")
+			zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("reqProductID", reqProductID))
 			lm.recordActivationAttempt(ctx, license, req, false, message)
 			return &ActivationResponse{Success: false, Message: message}, nil
 		}
@@ -2292,7 +2292,7 @@ func (lm *LicenseManager) VerifyLicense(ctx context.Context, req *ActivationRequ
 		}
 		if !productMatch {
 			message := "License is not valid for this product"
-			phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("licenseProductID", licenseProductID).Str("reqProductID", reqProductID).Msg("")
+			zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseProductID", licenseProductID), zlog.String("reqProductID", reqProductID))
 			lm.recordActivationAttempt(ctx, license, req, false, message)
 			return &ActivationResponse{Success: false, Message: message}, nil
 		}
@@ -2310,46 +2310,46 @@ func (lm *LicenseManager) VerifyLicense(ctx context.Context, req *ActivationRequ
 	}
 	if client.Status == ClientStatusBanned {
 		message := "Client is banned"
-		phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("clientID", client.ID).Str("licenseID", license.ID).Msg("")
+		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("clientID", client.ID), zlog.String("licenseID", license.ID))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
 	now := time.Now()
 	if license.IsRevoked {
 		message := "License has been revoked"
-		phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("licenseID", license.ID).Str("revokeReason", license.RevokeReason).Msg("")
+		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("revokeReason", license.RevokeReason))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
 	if now.After(license.ExpiresAt) {
 		message := fmt.Sprintf("License expired on %s", license.ExpiresAt.Format("2006-01-02"))
-		phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("licenseID", license.ID).Time("expiresAt", license.ExpiresAt).Msg("")
+		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.Time("expiresAt", license.ExpiresAt))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
 	if license.Devices == nil {
 		message := "Device not previously activated"
-		phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("licenseID", license.ID).Str("deviceFingerprint", req.DeviceFingerprint).Msg("")
+		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", req.DeviceFingerprint))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
 	device, exists := license.Devices[req.DeviceFingerprint]
 	if !exists {
 		message := "Device not previously activated"
-		phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("licenseID", license.ID).Str("deviceFingerprint", req.DeviceFingerprint).Msg("")
+		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", req.DeviceFingerprint))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
 	if !deviceCanVerify(device) {
 		message := fmt.Sprintf("Device is %s", normalizeDeviceStatus(device.Status))
-		phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("licenseID", license.ID).Str("deviceFingerprint", req.DeviceFingerprint).Msg("")
+		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", req.DeviceFingerprint))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
 	proofPublicKey, err := verifyRequestDeviceProof(req, DeviceProofPurposeVerify, device)
 	if err != nil {
 		message := err.Error()
-		phusluLog.Error().Str("operation", "verify_license").Str("message", message).Str("licenseID", license.ID).Str("deviceFingerprint", req.DeviceFingerprint).Msg("")
+		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", req.DeviceFingerprint))
 		lm.recordActivationAttempt(ctx, license, req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
@@ -2372,7 +2372,7 @@ func (lm *LicenseManager) VerifyLicense(ctx context.Context, req *ActivationRequ
 
 	// Ensure entitlements are computed if missing
 	if err := lm.ensureLicenseEntitlements(ctx, license); err != nil {
-		phusluLog.Warn().Err(err).Str("operation", "verify_license").Str("licenseID", license.ID).Msg("failed to compute entitlements")
+		zlog.Warn("failed to compute entitlements", zlog.Err(err), zlog.String("operation", "verify_license"), zlog.String("licenseID", license.ID))
 		// Don't fail verification if entitlements can't be computed
 	}
 
@@ -2384,7 +2384,7 @@ func (lm *LicenseManager) VerifyLicense(ctx context.Context, req *ActivationRequ
 		return nil, err
 	}
 	resp.Message = "License verified successfully"
-	phusluLog.Info().Str("operation", "verify_license").Str("message", resp.Message).Str("licenseID", license.ID).Str("email", identity.Email).Str("deviceFingerprint", truncateFingerprint(req.DeviceFingerprint)).Msg("")
+	zlog.Info("", zlog.String("operation", "verify_license"), zlog.String("message", resp.Message), zlog.String("licenseID", license.ID), zlog.String("email", identity.Email), zlog.String("deviceFingerprint", truncateFingerprint(req.DeviceFingerprint)))
 	lm.recordActivationAttempt(ctx, license, req, true, resp.Message)
 	return resp, nil
 }
@@ -2583,7 +2583,7 @@ func (lm *LicenseManager) recordActivationAttempt(ctx context.Context, license *
 		Timestamp:         time.Now(),
 	}
 	if err := lm.storage.RecordActivation(ctx, record); err != nil {
-		phusluLog.Error().Err(err).Str("operation", "record_activation_attempt").Str("licenseID", record.LicenseID).Str("deviceFingerprint", record.DeviceFingerprint).Msg("failed to record activation audit")
+		zlog.Error("failed to record activation audit", zlog.Err(err), zlog.String("operation", "record_activation_attempt"), zlog.String("licenseID", record.LicenseID), zlog.String("deviceFingerprint", record.DeviceFingerprint))
 	}
 }
 
@@ -2601,7 +2601,7 @@ func (lm *LicenseManager) GetLicenseByID(ctx context.Context, licenseID string) 
 	}
 	// Compute entitlements if missing; don't fail the request if this errors.
 	if err := lm.ensureLicenseEntitlements(ctx, license); err != nil {
-		phusluLog.Warn().Err(err).Str("operation", "get_license_by_id").Str("licenseID", license.ID).Msg("failed to compute entitlements")
+		zlog.Warn("failed to compute entitlements", zlog.Err(err), zlog.String("operation", "get_license_by_id"), zlog.String("licenseID", license.ID))
 	}
 	return license, nil
 }
@@ -2646,30 +2646,30 @@ func (lm *LicenseManager) GenerateOfflineValidationToken(ctx context.Context, li
 	// Get the license
 	license, err := lm.storage.GetLicenseByKey(ctx, licenseKey)
 	if err != nil {
-		phusluLog.Error().Err(err).Str("operation", "generate_offline_validation_token").Str("message", "license not found").Str("licenseKey", licenseKey).Msg("")
+		zlog.Error("", zlog.Err(err), zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "license not found"), zlog.String("licenseKey", licenseKey))
 		return nil, "", fmt.Errorf("license not found: %w", err)
 	}
 
 	// Validate the license
 	if license.IsRevoked {
-		phusluLog.Error().Str("operation", "generate_offline_validation_token").Str("message", "license has been revoked").Str("licenseID", license.ID).Str("revokeReason", license.RevokeReason).Msg("")
+		zlog.Error("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "license has been revoked"), zlog.String("licenseID", license.ID), zlog.String("revokeReason", license.RevokeReason))
 		return nil, "", fmt.Errorf("license has been revoked")
 	}
 
 	if time.Now().After(license.ExpiresAt) {
-		phusluLog.Error().Str("operation", "generate_offline_validation_token").Str("message", "license has expired").Str("licenseID", license.ID).Time("expiresAt", license.ExpiresAt).Msg("")
+		zlog.Error("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "license has expired"), zlog.String("licenseID", license.ID), zlog.Time("expiresAt", license.ExpiresAt))
 		return nil, "", fmt.Errorf("license has expired")
 	}
 
 	// Check if the device is authorized for this license
 	if len(license.Devices) == 0 {
-		phusluLog.Error().Str("operation", "generate_offline_validation_token").Str("message", "license has no activated devices").Str("licenseID", license.ID).Msg("")
+		zlog.Error("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "license has no activated devices"), zlog.String("licenseID", license.ID))
 		return nil, "", fmt.Errorf("license has no activated devices")
 	}
 
 	_, exists := license.Devices[deviceFingerprint]
 	if !exists {
-		phusluLog.Error().Str("operation", "generate_offline_validation_token").Str("message", "device not found in license").Str("licenseID", license.ID).Str("deviceFingerprint", deviceFingerprint).Msg("")
+		zlog.Error("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "device not found in license"), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", deviceFingerprint))
 		return nil, "", fmt.Errorf("device not found in license")
 	}
 
@@ -2718,7 +2718,7 @@ func (lm *LicenseManager) GenerateOfflineValidationToken(ctx context.Context, li
 	}
 
 	if err := lm.storage.SaveOfflineValidationToken(ctx, offlineToken); err != nil {
-		phusluLog.Error().Err(err).Str("operation", "generate_offline_validation_token").Str("message", "failed to save offline validation token").Str("licenseKey", licenseKey).Str("deviceFingerprint", deviceFingerprint).Msg("")
+		zlog.Error("", zlog.Err(err), zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "failed to save offline validation token"), zlog.String("licenseKey", licenseKey), zlog.String("deviceFingerprint", deviceFingerprint))
 		return nil, "", fmt.Errorf("failed to save offline validation token: %w", err)
 	}
 
@@ -2758,12 +2758,12 @@ func (lm *LicenseManager) GenerateOfflineValidationToken(ctx context.Context, li
 			// Update offline token record to include signing key id (already set earlier) — persist the change
 			if err := lm.storage.UpdateOfflineValidationToken(ctx, offlineToken); err != nil {
 				// Not fatal — token issued; just log
-				phusluLog.Warn().Err(err).Str("operation", "generate_offline_validation_token").Str("token", offlineToken.Token).Msg("failed to persist signing_key_id for offline token")
+				zlog.Warn("failed to persist signing_key_id for offline token", zlog.Err(err), zlog.String("operation", "generate_offline_validation_token"), zlog.String("token", offlineToken.Token))
 			}
 		}
 	}
 
-	phusluLog.Info().Str("operation", "generate_offline_validation_token").Str("message", "offline validation token generated successfully").Str("token", offlineToken.Token).Str("licenseKey", licenseKey).Str("deviceFingerprint", deviceFingerprint).Int("maxUses", maxUses).Int("validityDays", validityDays).Msg("")
+	zlog.Info("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "offline validation token generated successfully"), zlog.String("token", offlineToken.Token), zlog.String("licenseKey", licenseKey), zlog.String("deviceFingerprint", deviceFingerprint), zlog.Int("maxUses", maxUses), zlog.Int("validityDays", validityDays))
 	return offlineToken, signedBundle, nil
 }
 
@@ -2782,18 +2782,18 @@ func (lm *LicenseManager) ValidateOfflineToken(ctx context.Context, token string
 			Signature string                 `json:"signature"`
 		}
 		if err := json.Unmarshal([]byte(token), &bundle); err != nil {
-			phusluLog.Error().Err(err).Str("operation", "validate_offline_token").Str("message", "invalid offline token bundle").Msg("")
+			zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid offline token bundle"))
 			return nil, nil, fmt.Errorf("invalid offline token bundle: %w", err)
 		}
 		// Extract signing key id from payload
 		skidVal, ok := bundle.Payload["signing_key_id"]
 		if !ok {
-			phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "bundle missing signing_key_id").Msg("")
+			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "bundle missing signing_key_id"))
 			return nil, nil, fmt.Errorf("bundle missing signing_key_id")
 		}
 		skid, ok := skidVal.(string)
 		if !ok || skid == "" {
-			phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "invalid signing_key_id in bundle").Str("signingKeyID", skid).Msg("")
+			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid signing_key_id in bundle"), zlog.String("signingKeyID", skid))
 			return nil, nil, fmt.Errorf("invalid signing_key_id in bundle")
 		}
 		// Get signing key public part, prefer configured offline signer
@@ -2802,17 +2802,17 @@ func (lm *LicenseManager) ValidateOfflineToken(ctx context.Context, token string
 		if lm.offlineSigner != nil {
 			pub, perr = lm.offlineSigner.PublicKey(skid)
 			if perr != nil {
-				phusluLog.Error().Err(perr).Str("operation", "validate_offline_token").Str("message", "signing key not available from provider").Str("signingKeyID", skid).Msg("")
+				zlog.Error("", zlog.Err(perr), zlog.String("operation", "validate_offline_token"), zlog.String("message", "signing key not available from provider"), zlog.String("signingKeyID", skid))
 				return nil, nil, fmt.Errorf("signing key not available from provider: %w", perr)
 			}
 		} else {
 			key, err := lm.storage.GetSigningKey(ctx, skid)
 			if err != nil {
-				phusluLog.Error().Err(err).Str("operation", "validate_offline_token").Str("message", "signing key not found").Str("signingKeyID", skid).Msg("")
+				zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "signing key not found"), zlog.String("signingKeyID", skid))
 				return nil, nil, fmt.Errorf("signing key not found: %w", err)
 			}
 			if len(key.PublicKey) == 0 {
-				phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "signing key missing public key").Str("signingKeyID", skid).Msg("")
+				zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "signing key missing public key"), zlog.String("signingKeyID", skid))
 				return nil, nil, fmt.Errorf("signing key missing public key")
 			}
 			pub = key.PublicKey
@@ -2820,27 +2820,27 @@ func (lm *LicenseManager) ValidateOfflineToken(ctx context.Context, token string
 		// Re-marshal the payload deterministically and verify signature
 		payloadBytes, err := json.Marshal(bundle.Payload)
 		if err != nil {
-			phusluLog.Error().Err(err).Str("operation", "validate_offline_token").Str("message", "failed to re-marshal bundle payload").Msg("")
+			zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "failed to re-marshal bundle payload"))
 			return nil, nil, fmt.Errorf("failed to re-marshal bundle payload: %w", err)
 		}
 		sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(bundle.Signature))
 		if err != nil {
-			phusluLog.Error().Err(err).Str("operation", "validate_offline_token").Str("message", "invalid signature encoding").Msg("")
+			zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid signature encoding"))
 			return nil, nil, fmt.Errorf("invalid signature encoding: %w", err)
 		}
 		if !ed25519.Verify(ed25519.PublicKey(pub), payloadBytes, sig) {
-			phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "invalid bundle signature").Str("signingKeyID", skid).Msg("")
+			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid bundle signature"), zlog.String("signingKeyID", skid))
 			return nil, nil, fmt.Errorf("invalid bundle signature")
 		}
 		// Extract token id from payload
 		tVal, ok := bundle.Payload["token"]
 		if !ok {
-			phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "bundle payload missing token").Msg("")
+			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "bundle payload missing token"))
 			return nil, nil, fmt.Errorf("bundle payload missing token")
 		}
 		t, ok := tVal.(string)
 		if !ok || t == "" {
-			phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "invalid token in bundle payload").Str("token", t).Msg("")
+			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid token in bundle payload"), zlog.String("token", t))
 			return nil, nil, fmt.Errorf("invalid token in bundle payload")
 		}
 		token = t
@@ -2848,56 +2848,56 @@ func (lm *LicenseManager) ValidateOfflineToken(ctx context.Context, token string
 	// Get the offline token
 	offlineToken, err := lm.storage.GetOfflineValidationToken(ctx, token)
 	if err != nil {
-		phusluLog.Error().Err(err).Str("operation", "validate_offline_token").Str("message", "invalid offline validation token").Str("token", token).Msg("")
+		zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid offline validation token"), zlog.String("token", token))
 		return nil, nil, fmt.Errorf("invalid offline validation token: %w", err)
 	}
 
 	// Check if token is revoked
 	if offlineToken.IsRevoked {
-		phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "offline validation token has been revoked").Str("token", token).Str("revokedBy", offlineToken.RevokedBy).Str("revokedReason", offlineToken.RevokedReason).Msg("")
+		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "offline validation token has been revoked"), zlog.String("token", token), zlog.String("revokedBy", offlineToken.RevokedBy), zlog.String("revokedReason", offlineToken.RevokedReason))
 		return nil, nil, fmt.Errorf("offline validation token has been revoked")
 	}
 
 	// Check if token has expired
 	if time.Now().After(offlineToken.ValidUntil) {
-		phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "offline validation token has expired").Str("token", token).Time("validUntil", offlineToken.ValidUntil).Msg("")
+		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "offline validation token has expired"), zlog.String("token", token), zlog.Time("validUntil", offlineToken.ValidUntil))
 		return nil, nil, fmt.Errorf("offline validation token has expired")
 	}
 
 	// Check if token has exceeded maximum uses
 	if offlineToken.UsageCount >= offlineToken.MaxUses {
-		phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "offline validation token has exceeded maximum uses").Str("token", token).Int("usageCount", offlineToken.UsageCount).Int("maxUses", offlineToken.MaxUses).Msg("")
+		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "offline validation token has exceeded maximum uses"), zlog.String("token", token), zlog.Int("usageCount", offlineToken.UsageCount), zlog.Int("maxUses", offlineToken.MaxUses))
 		return nil, nil, fmt.Errorf("offline validation token has exceeded maximum uses")
 	}
 
 	// Check if device fingerprint matches
 	if strings.TrimSpace(deviceFingerprint) != "" && deviceFingerprint != offlineToken.DeviceFingerprint {
-		phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "device fingerprint does not match token").Str("token", token).Str("reqDeviceFingerprint", deviceFingerprint).Str("tokenDeviceFingerprint", offlineToken.DeviceFingerprint).Msg("")
+		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "device fingerprint does not match token"), zlog.String("token", token), zlog.String("reqDeviceFingerprint", deviceFingerprint), zlog.String("tokenDeviceFingerprint", offlineToken.DeviceFingerprint))
 		return nil, nil, fmt.Errorf("device fingerprint does not match token")
 	}
 
 	// Get the license
 	license, err := lm.storage.GetLicenseByKey(ctx, offlineToken.LicenseKey)
 	if err != nil {
-		phusluLog.Error().Err(err).Str("operation", "validate_offline_token").Str("message", "license not found").Str("licenseKey", offlineToken.LicenseKey).Msg("")
+		zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "license not found"), zlog.String("licenseKey", offlineToken.LicenseKey))
 		return nil, nil, fmt.Errorf("license not found: %w", err)
 	}
 
 	// Validate the license
 	if license.IsRevoked {
-		phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "license has been revoked").Str("licenseID", license.ID).Str("revokeReason", license.RevokeReason).Msg("")
+		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "license has been revoked"), zlog.String("licenseID", license.ID), zlog.String("revokeReason", license.RevokeReason))
 		return nil, nil, fmt.Errorf("license has been revoked")
 	}
 
 	if time.Now().After(license.ExpiresAt) {
-		phusluLog.Error().Str("operation", "validate_offline_token").Str("message", "license has expired").Str("licenseID", license.ID).Time("expiresAt", license.ExpiresAt).Msg("")
+		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "license has expired"), zlog.String("licenseID", license.ID), zlog.Time("expiresAt", license.ExpiresAt))
 		return nil, nil, fmt.Errorf("license has expired")
 	}
 
 	// Increment usage count
 	offlineToken.UsageCount++
 	if err := lm.storage.UpdateOfflineValidationToken(ctx, offlineToken); err != nil {
-		phusluLog.Error().Err(err).Str("operation", "validate_offline_token").Str("message", "failed to update token usage").Str("token", token).Msg("")
+		zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "failed to update token usage"), zlog.String("token", token))
 		return nil, nil, fmt.Errorf("failed to update token usage: %w", err)
 	}
 
@@ -2914,10 +2914,10 @@ func (lm *LicenseManager) ValidateOfflineToken(ctx context.Context, token string
 
 	if err := lm.storage.SaveOfflineValidationLog(ctx, validationLog); err != nil {
 		// Don't fail the validation if logging fails
-		phusluLog.Warn().Err(err).Str("operation", "validate_offline_token").Str("token", token).Msg("failed to log offline validation")
+		zlog.Warn("failed to log offline validation", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("token", token))
 	}
 
-	phusluLog.Info().Str("operation", "validate_offline_token").Str("message", "offline token validated successfully").Str("licenseID", license.ID).Str("token", token).Str("deviceFingerprint", deviceFingerprint).Msg("")
+	zlog.Info("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "offline token validated successfully"), zlog.String("licenseID", license.ID), zlog.String("token", token), zlog.String("deviceFingerprint", deviceFingerprint))
 	return license, offlineToken, nil
 }
 

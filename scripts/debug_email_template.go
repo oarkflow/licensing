@@ -7,7 +7,7 @@ import (
 )
 
 // Small debug utility to render and print email templates
-func main() {
+func ma1in() {
 	loader := licensing.NewEmailTemplateLoader()
 	if err := loader.LoadTemplates(); err != nil {
 		fmt.Printf("failed to load templates: %v\n", err)
