@@ -194,7 +194,7 @@ async function main(): Promise<void> {
                     licenseFile: values["license-file"],
                     productId: values["product-id"],
                     appName: "typescript-basic-example",
-                    appVersion: "0.2.0",
+                    appVersion: "0.3.0",
                 });
                 const result = values.activate
                     ? await client.activate(creds, { productId: values["product-id"], licenseFile: values["license-file"] })

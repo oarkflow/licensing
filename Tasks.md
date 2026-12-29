@@ -1,5 +1,9 @@
 # Tasks
 
+> 0.3.0 note: MFA/OIDC/step-up, pnpm lockfile regeneration, Docker/CI/SBOM
+> hardening landed; Docker build, PHP execution, TPM hardware, and load
+> numbers remain unverified in the build VM (CI covers docker/php).
+>
 > 0.2.0 audit note: a checked box below is a historical claim, not verified
 > evidence. Billing/RBAC/approval/audit items were unchecked in 0.2.0 until
 > re-verified end-to-end. Do not cite this file as compliance evidence.

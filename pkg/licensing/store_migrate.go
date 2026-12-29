@@ -1,6 +1,8 @@
 package licensing
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"strings"
@@ -15,7 +17,7 @@ import (
 // take a backup: `licensing-server backup --db <path> --out <dir>`.
 // Downgrading to a binary that does not know a newer schema version is
 // refused (fail-closed) instead of silently running against it.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 func ensureAtomicSchema(db *squealx.DB) error {
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (
@@ -53,6 +55,15 @@ func ensureAtomicSchema(db *squealx.DB) error {
 		{"clients", "login_attempts", "INTEGER NOT NULL DEFAULT 0"},
 		{"clients", "account_locked_until", "TIMESTAMP"},
 		{"clients", "last_login", "TIMESTAMP"},
+		// Admin session MFA state (0.3.0): persisted so a session
+		// restored by another process/restart keeps exactly the MFA
+		// verification it earned at login/step-up — never more
+		// (pre-0.3.0 rows default mfa_verified=0 and are invalidated
+		// for MFA-enabled accounts on restore; see pkg/web GetSession).
+		{"sessions", "mfa_verified", "INTEGER NOT NULL DEFAULT 0"},
+		{"sessions", "mfa_verified_at", "TIMESTAMP"},
+		{"sessions", "step_up_at", "TIMESTAMP"},
+		{"sessions", "auth_methods", "TEXT"},
 	} {
 		if err := ensureSQLiteColumn(db, col.table, col.name, col.def); err != nil {
 			return err
@@ -141,10 +152,68 @@ func ensureAtomicSchema(db *squealx.DB) error {
 			expires_at TIMESTAMP NOT NULL,
 			updated_at TIMESTAMP NOT NULL
 		)`,
+		// Shared state (0.3.0, store_shared.go): hashed admin/client
+		// sessions, device challenges, login lockout, rate buckets.
+		// Raw tokens/nonces are never stored.
+		`CREATE TABLE IF NOT EXISTS shared_sessions (
+			token_hash TEXT PRIMARY KEY,
+			kind TEXT NOT NULL,
+			subject_id TEXT NOT NULL,
+			username TEXT,
+			refresh_token_hash TEXT UNIQUE,
+			created_at TIMESTAMP NOT NULL,
+			expires_at TIMESTAMP NOT NULL,
+			refresh_expires_at TIMESTAMP,
+			revoked_at TIMESTAMP,
+			ip_address TEXT,
+			user_agent TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_shared_sessions_subject ON shared_sessions(kind, subject_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_shared_sessions_expires ON shared_sessions(expires_at)`,
+		`CREATE TABLE IF NOT EXISTS device_challenges (
+			id TEXT PRIMARY KEY,
+			nonce_hash TEXT NOT NULL,
+			purpose TEXT NOT NULL,
+			created_at TIMESTAMP NOT NULL,
+			expires_at TIMESTAMP NOT NULL,
+			consumed_at TIMESTAMP
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_device_challenges_live ON device_challenges(consumed_at, expires_at)`,
+		`CREATE TABLE IF NOT EXISTS login_guard (
+			key_hash TEXT PRIMARY KEY,
+			failures INTEGER NOT NULL DEFAULT 0,
+			first_fail_at TIMESTAMP NOT NULL,
+			locked_until TIMESTAMP,
+			last_seen TIMESTAMP NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS rate_buckets (
+			key_hash TEXT PRIMARY KEY,
+			count INTEGER NOT NULL DEFAULT 0,
+			reset_at TIMESTAMP NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_rate_buckets_reset ON rate_buckets(reset_at)`,
 	}
+	// Enterprise-auth tables (admin_mfa, recovery codes, OIDC
+	// identities, auth challenges) are part of schema v3 — folded in
+	// from auth_store.go's former lazy DDL so a migrated database is
+	// complete before the server accepts traffic. authDDL stays
+	// defined in auth_store.go next to its queries; the lazy ensure
+	// there remains as an idempotent no-op safety net.
+	stmts = append(stmts, authDDL...)
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
 			return fmt.Errorf("atomic schema migration failed (%s): %w", firstWords(stmt), err)
+		}
+	}
+	// 0.3.0: admin session IDs were stored in plaintext in `sessions`
+	// (a DB leak was a session hijack). Hash them in place exactly
+	// once, gated on the pre-upgrade schema version — raw IDs are
+	// 64-char hex, indistinguishable from hashes, so this must never
+	// run twice. SaveSession/GetSession hash transparently from now
+	// on, so existing cookies keep working.
+	if current < 3 {
+		if err := hashExistingAdminSessions(db); err != nil {
+			return err
 		}
 	}
 	if _, err := db.Exec(`INSERT INTO schema_version (id, version, applied_at) VALUES (1, ?, ?)
@@ -224,4 +293,36 @@ func whereOrAnd(where string) string {
 		return "WHERE 1=1"
 	}
 	return where
+}
+
+func hashExistingAdminSessions(db *squealx.DB) error {
+	rows, err := db.Query(`SELECT id FROM sessions`)
+	if err != nil {
+		return fmt.Errorf("read sessions for hashing: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	for _, id := range ids {
+		sum := sha256.Sum256([]byte(id))
+		hashed := hex.EncodeToString(sum[:])
+		if _, err := db.Exec(`UPDATE sessions SET id = ? WHERE id = ?`, hashed, id); err != nil {
+			return fmt.Errorf("hash existing admin session: %w", err)
+		}
+	}
+	if len(ids) > 0 {
+		log.Printf("hashed %d existing admin session id(s) at rest (schema v3)", len(ids))
+	}
+	return nil
 }

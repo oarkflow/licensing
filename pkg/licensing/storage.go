@@ -443,6 +443,12 @@ type InMemoryStorage struct {
 	emailVerificationTokens       map[string]*EmailVerificationToken // key: token hash
 	idempotencyRecords            map[string]*IdempotencyRecord      // key: scope + "\x00" + key
 	manifestSerial                uint64
+	// Shared state (0.3.0, store_shared.go): hashed sessions/challenges,
+	// login lockout, rate buckets.
+	sharedSessions    map[string]*SharedSession         // key: token hash
+	deviceChallenges  map[string]*DeviceChallengeRecord // key: challenge id
+	loginGuardEntries map[string]*LoginGuardEntry       // key: key hash
+	rateBuckets       map[string]*RateBucket            // key: key hash
 }
 
 type schedulerLease struct {
@@ -512,6 +518,10 @@ func NewInMemoryStorage() *InMemoryStorage {
 		invoiceClaims:                 make(map[string]invoiceClaim),
 		emailVerificationTokens:       make(map[string]*EmailVerificationToken),
 		idempotencyRecords:            make(map[string]*IdempotencyRecord),
+		sharedSessions:                make(map[string]*SharedSession),
+		deviceChallenges:              make(map[string]*DeviceChallengeRecord),
+		loginGuardEntries:             make(map[string]*LoginGuardEntry),
+		rateBuckets:                   make(map[string]*RateBucket),
 		signingKeys:                   make(map[string]*SigningKey),
 		activeSigningKeyID:            "",
 	}
@@ -551,6 +561,10 @@ type storageSnapshot struct {
 	EmailVerificationTokens map[string]*EmailVerificationToken   `json:"email_verification_tokens,omitempty"`
 	IdempotencyRecords      map[string]*IdempotencyRecord        `json:"idempotency_records,omitempty"`
 	ManifestSerial          uint64                               `json:"manifest_serial,omitempty"`
+	SharedSessions          map[string]*SharedSession            `json:"shared_sessions,omitempty"`
+	DeviceChallenges        map[string]*DeviceChallengeRecord    `json:"device_challenges,omitempty"`
+	LoginGuardEntries       map[string]*LoginGuardEntry          `json:"login_guard_entries,omitempty"`
+	RateBuckets             map[string]*RateBucket               `json:"rate_buckets,omitempty"`
 }
 
 func (s *InMemoryStorage) SaveClient(_ context.Context, client *Client) error {

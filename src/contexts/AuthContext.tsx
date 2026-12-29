@@ -7,7 +7,8 @@ interface AuthContextType {
     user: User | null;
     isLoading: boolean;
     isAuthenticated: boolean;
-    login: (credentials: LoginRequest) => Promise<{ success: boolean; error?: string }>;
+    login: (credentials: LoginRequest) => Promise<{ success: boolean; error?: string; mfaRequired?: boolean; challengeId?: string; mfaEnrollmentRequired?: boolean }>;
+    completeMfa: (challengeId: string, code: string) => Promise<{ success: boolean; error?: string }>;
     logout: () => Promise<void>;
     refreshSession: () => Promise<void>;
     hasRole: (...roles: string[]) => boolean;
@@ -43,9 +44,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setIsLoading(true);
         try {
             const response = await api.login(credentials);
-            if (response.success && response.data) {
+            if (response.success && response.data && 'mfa_required' in response.data) {
+                return { success: false, mfaRequired: true, challengeId: response.data.challenge_token };
+            }
+            if (response.success && response.data && !('mfa_required' in response.data)) {
                 setUser(response.data);
-                return { success: true };
+                return { success: true, mfaEnrollmentRequired: response.data.mfa_enrollment_required };
             }
             return { success: false, error: response.error || 'Login failed' };
         } catch (error) {
@@ -55,6 +59,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             };
         } finally {
             setIsLoading(false);
+        }
+    };
+
+    const completeMfa = async (challengeId: string, code: string) => {
+        try {
+            const response = await api.completeMfaChallenge(challengeId, code);
+            if (response.success && response.data) {
+                setUser(response.data);
+                return { success: true };
+            }
+            return { success: false, error: response.error || 'Invalid code' };
+        } catch (error) {
+            return { success: false, error: error instanceof Error ? error.message : 'Invalid code' };
         }
     };
 
@@ -87,6 +104,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 isLoading,
                 isAuthenticated: !!user,
                 login,
+                completeMfa,
                 logout,
                 refreshSession,
                 hasRole,

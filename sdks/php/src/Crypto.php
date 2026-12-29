@@ -221,4 +221,170 @@ final class Crypto
             throw $e;
         }
     }
+
+    /**
+     * Open a v2 device-sealed envelope (x25519-hkdf-sha256-aes256gcm)
+     * with the enrolled Ed25519 device secret key (sodium secret key:
+     * 64-byte seed||public, or bare 32-byte seed). Mirrors Go
+     * pkg/crypto/device_envelope.go and the TypeScript SDK exactly:
+     * private scalar = clamp(SHA-512(seed)[0:32]), public point
+     * u=(1+y)/(1-y) mod 2^255-19, ephemeral X25519 ECDH via libsodium
+     * scalarmult, HKDF-SHA256 bound to both public keys + fingerprint,
+     * AES-256-GCM with the length-prefixed header as AAD.
+     *
+     * Requires ext-sodium and ext-bcmath or ext-gmp (public-point
+     * conversion). Missing extensions fail closed; there is no legacy
+     * fingerprint-derived fallback.
+     *
+     * RSA-OAEP envelopes (rsa-oaep-sha256-aes256gcm, TPM/RSA devices)
+     * are NOT supported here: PHP's openssl_private_decrypt cannot set
+     * OAEP SHA-256/MGF1-SHA-256 or the label Go uses, so attempting it
+     * would either fail or silently weaken parameters. Use the Go SDK
+     * for RSA/TPM device keys.
+     *
+     * @param array<string,mixed> $envelope decoded envelope JSON
+     */
+    public static function openDeviceEnvelope(array $envelope, string $deviceSecretKey): string
+    {
+        if (($envelope['v'] ?? null) !== 2) {
+            throw new \RuntimeException('unsupported license envelope version');
+        }
+        $alg = (string)($envelope['alg'] ?? '');
+        if ($alg === 'rsa-oaep-sha256-aes256gcm') {
+            throw new \RuntimeException('unsupported envelope: PHP SDK cannot open RSA-OAEP device envelopes (openssl_private_decrypt cannot set OAEP SHA-256/label); use the Go SDK for RSA/TPM device keys');
+        }
+        if ($alg !== 'x25519-hkdf-sha256-aes256gcm') {
+            throw new \RuntimeException('unsupported license envelope algorithm: ' . $alg);
+        }
+        if (!function_exists('sodium_crypto_scalarmult')) {
+            throw new \RuntimeException('PHP sodium extension is required to decrypt v2 device-sealed licenses');
+        }
+        $seed = null;
+        $public = null;
+        if (strlen($deviceSecretKey) === SODIUM_CRYPTO_SIGN_SECRETKEYBYTES) {
+            $seed = substr($deviceSecretKey, 0, 32);
+            $public = substr($deviceSecretKey, 32, 32);
+        } elseif (strlen($deviceSecretKey) === SODIUM_CRYPTO_SIGN_SEEDBYTES) {
+            $seed = $deviceSecretKey;
+            $pair = sodium_crypto_sign_seed_keypair($seed);
+            $public = sodium_crypto_sign_publickey($pair);
+        } else {
+            throw new \RuntimeException('device secret key must be a sodium Ed25519 secret key (64 bytes) or seed (32 bytes)');
+        }
+        $ephemeralRaw = base64_decode((string)($envelope['ephemeral_public_key'] ?? ''), true);
+        $nonce = base64_decode((string)($envelope['nonce'] ?? ''), true);
+        $ciphertext = base64_decode((string)($envelope['ciphertext'] ?? ''), true);
+        if ($ephemeralRaw === false || strlen($ephemeralRaw) !== 32
+            || $nonce === false || strlen($nonce) !== 12
+            || $ciphertext === false || strlen($ciphertext) <= self::TAG_LENGTH) {
+            throw new \RuntimeException('license envelope is malformed');
+        }
+        $scalar = substr(hash('sha512', $seed, true), 0, 32);
+        $scalar[0] = chr(ord($scalar[0]) & 248);
+        $scalar[31] = chr((ord($scalar[31]) & 127) | 64);
+        try {
+            $shared = sodium_crypto_scalarmult($scalar, $ephemeralRaw);
+        } catch (\Throwable $e) {
+            throw new \RuntimeException('device envelope decryption failed (invalid ephemeral key)', 0, $e);
+        }
+        if (hash_equals(str_repeat("\x00", 32), $shared)) {
+            throw new \RuntimeException('device envelope decryption failed (small-order ephemeral key)');
+        }
+        $deviceXPublic = self::ed25519PublicKeyToX25519($public);
+        $salt = hash('sha256', $ephemeralRaw . $deviceXPublic, true);
+        $info = 'licensing/device-envelope/v2/' . trim((string)($envelope['fingerprint'] ?? ''));
+        $contentKey = hash_hkdf('sha256', $shared, 32, $info, $salt);
+        $tag = substr($ciphertext, -self::TAG_LENGTH);
+        $payload = substr($ciphertext, 0, -self::TAG_LENGTH);
+        $plaintext = openssl_decrypt(
+            $payload,
+            'aes-256-gcm',
+            $contentKey,
+            \OPENSSL_RAW_DATA,
+            $nonce,
+            $tag,
+            self::envelopeHeaderBytes($envelope)
+        );
+        if ($plaintext === false) {
+            throw new \RuntimeException('device envelope decryption failed (wrong device key or tampered envelope)');
+        }
+        return $plaintext;
+    }
+
+    /** Ed25519 public key (raw 32B) -> X25519 u-coordinate (raw 32B, LE). */
+    public static function ed25519PublicKeyToX25519(string $public): string
+    {
+        if (strlen($public) !== 32) {
+            throw new \RuntimeException('invalid ed25519 public key size');
+        }
+        $yBytes = $public;
+        $yBytes[31] = chr(ord($yBytes[31]) & 0x7f);
+        if (function_exists('gmp_init')) {
+            $p = gmp_sub(gmp_pow(2, 255), 19);
+            $y = gmp_import(strrev($yBytes), 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
+            if (gmp_cmp($y, $p) >= 0) {
+                throw new \RuntimeException('ed25519 public key y-coordinate out of range');
+            }
+            $denom = gmp_mod(gmp_sub(1, $y), $p);
+            if (gmp_cmp($denom, 0) === 0) {
+                throw new \RuntimeException('ed25519 public key maps to infinity');
+            }
+            $inv = gmp_powm($denom, gmp_sub($p, 2), $p);
+            $u = gmp_mod(gmp_mul(gmp_mod(gmp_add(1, $y), $p), $inv), $p);
+            $be = gmp_export($u, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
+            return strrev(str_pad($be, 32, "\x00", STR_PAD_LEFT));
+        }
+        if (!function_exists('bcadd')) {
+            throw new \RuntimeException('PHP ext-bcmath or ext-gmp is required to decrypt v2 device-sealed licenses');
+        }
+        $p = bcsub(bcpow('2', '255'), '19');
+        $y = '0';
+        for ($i = 31; $i >= 0; $i--) {
+            $y = bcadd(bcmul($y, '256'), (string)ord($yBytes[$i]));
+        }
+        if (bccomp($y, $p) >= 0) {
+            throw new \RuntimeException('ed25519 public key y-coordinate out of range');
+        }
+        $denom = bcmod(bcsub('1', $y), $p);
+        if (bccomp($denom, '0') < 0) {
+            $denom = bcadd($denom, $p);
+        }
+        if ($denom === '0') {
+            throw new \RuntimeException('ed25519 public key maps to infinity');
+        }
+        $inv = bcpowmod($denom, bcsub($p, '2'), $p);
+        $u = bcmod(bcmul(bcmod(bcadd('1', $y), $p), $inv), $p);
+        $out = '';
+        for ($i = 0; $i < 32; $i++) {
+            $out .= chr((int)bcmod($u, '256'));
+            $u = bcdiv($u, '256', 0);
+        }
+        return $out;
+    }
+
+    /** @param array<string,mixed> $envelope */
+    private static function envelopeHeaderBytes(array $envelope): string
+    {
+        $fields = [
+            'licensing/device-envelope/v2',
+            (string)($envelope['v'] ?? ''),
+            (string)($envelope['alg'] ?? ''),
+            (string)($envelope['signing_key_id'] ?? ''),
+            (string)($envelope['fingerprint'] ?? ''),
+            self::uint64BE((int)($envelope['issued_at'] ?? 0)),
+            self::uint64BE((int)($envelope['serial'] ?? 0)),
+            (string)($envelope['ephemeral_public_key'] ?? ''),
+            (string)($envelope['wrapped_key'] ?? ''),
+        ];
+        $out = '';
+        foreach ($fields as $field) {
+            $out .= self::uint64BE(strlen($field)) . $field;
+        }
+        return $out;
+    }
+
+    private static function uint64BE(int $value): string
+    {
+        return pack('NN', ($value >> 32) & 0xffffffff, $value & 0xffffffff);
+    }
 }

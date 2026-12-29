@@ -109,6 +109,15 @@ func runBillingCycle(ctx context.Context, storage licensing.Storage, atomic lice
 	})
 	step("grace-expiry", func() error { return expireGracePeriods(ctx, storage, atomic, now) })
 	step("webhook-retry", func() error { return retryFailedWebhooks(ctx, storage, atomic, reprocessor, now) })
+	if shared, ok := storage.(licensing.SharedStateStorage); ok {
+		step("shared-state-cleanup", func() error {
+			n, err := shared.CleanupSharedState(ctx, now)
+			if err == nil && n > 0 {
+				log.Printf("scheduler: cleaned %d expired shared-state row(s)", n)
+			}
+			return err
+		})
+	}
 	if atomic != nil {
 		step("email-recovery", func() error {
 			n, err := atomic.RequeueStuckEmails(ctx, now.Add(-15*time.Minute))

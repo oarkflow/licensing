@@ -256,7 +256,7 @@ function main(): int
                     'license_file' => $args['license_file'] ?? null,
                     'product_id' => $args['product_id'] ?? null,
                     'app_name' => 'php-basic-example',
-                    'app_version' => '0.2.0',
+                    'app_version' => '0.3.0',
                 ]);
                 $result = $args['activate']
                     ? $client->activate($creds, ['product_id' => $args['product_id'], 'license_file' => $args['license_file'] ?? null])

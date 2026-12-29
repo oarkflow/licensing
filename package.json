@@ -1,7 +1,7 @@
 {
   "name": "licensing-admin",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -79,5 +79,5 @@
     "typescript-eslint": "^8.59.2",
     "vite": "^5.4.21"
   },
-  "packageManager": "pnpm@9.0.0"
+  "packageManager": "pnpm@10.34.10"
 }

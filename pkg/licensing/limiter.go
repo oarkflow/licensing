@@ -1,6 +1,7 @@
 package licensing
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -20,6 +21,33 @@ type RateLimiter struct {
 	window              time.Duration
 	maxKeys             int // hard bound on tracked keys (memory exhaustion guard)
 	now                 func() time.Time
+	// backend, when attached, makes buckets shared/persisted across
+	// processes sharing the SQLite file (0.3.0). Nil = per-process
+	// in-memory buckets (single-instance default, fastest).
+	backend SharedStateStorage
+}
+
+// AttachSharedState switches this limiter to persisted shared
+// buckets. Required in multi-process mode so limits cannot be
+// multiplied by running more processes; optional otherwise
+// (LICENSE_SERVER_RATE_LIMIT_SHARED=true). Backend errors fail
+// closed (request denied) rather than silently unlimited.
+func (rl *RateLimiter) AttachSharedState(storage Storage) error {
+	shared, ok := storage.(SharedStateStorage)
+	if !ok {
+		return fmt.Errorf("storage does not support shared rate-limit buckets")
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.backend = shared
+	return nil
+}
+
+// SharedStateAttached reports whether buckets are shared/persisted.
+func (rl *RateLimiter) SharedStateAttached() bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	return rl.backend != nil
 }
 
 type clientRequestWindow struct {
@@ -165,6 +193,20 @@ func (rl *RateLimiter) AllowWithLimit(key string, limit int) bool {
 func (rl *RateLimiter) AllowWithRetryAfter(key string, limit int) (bool, time.Duration) {
 	if limit <= 0 {
 		return false, rl.window
+	}
+	rl.mu.Lock()
+	backend := rl.backend
+	rl.mu.Unlock()
+	if backend != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		allowed, retry, err := backend.AllowRateBucket(ctx, key, limit, rl.window, rl.maxKeys, rl.now())
+		if err != nil {
+			// Fail closed: a broken shared limiter must not become
+			// no limiter. Retry-After is the window.
+			return false, rl.window
+		}
+		return allowed, retry
 	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()

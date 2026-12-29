@@ -25,14 +25,22 @@ export function AdminBillingPage() {
     const [gatewayOpen, setGatewayOpen] = useState(false);
     const [selectedInvoiceID, setSelectedInvoiceID] = useState('');
     const [invoiceFilter, setInvoiceFilter] = useState({ subscription_id: '', client_id: '' });
-    const [gatewayForm, setGatewayForm] = useState({
+    const emptyGatewayForm = {
         name: '',
         provider: 'manual',
         environment: 'test',
-        enabled: true,
+        enabled: false,
         supports_recurring: true,
         requires_approval: false,
-    });
+        // Write-only secrets: sent on save, never read back (the API
+        // redacts them; only has_webhook_secret comes back).
+        api_key: '',
+        webhook_secret: '',
+        publishable_key: '',
+        api_base_url: '',
+        api_version: '',
+    };
+    const [gatewayForm, setGatewayForm] = useState(emptyGatewayForm);
 
     const gatewaysQuery = useQuery({ queryKey: ['billing-gateways'], queryFn: () => api.listBillingGateways() });
     const approvalsQuery = useQuery({ queryKey: ['billing-approvals'], queryFn: () => api.listBillingApprovals('pending') });
@@ -60,12 +68,31 @@ export function AdminBillingPage() {
     const paymentMethods = paymentMethodsQuery.data?.data || [];
 
     const createGateway = useMutation({
-        mutationFn: (payload: Partial<PaymentGatewayConfig>) => api.createBillingGateway(payload),
+        mutationFn: (form: typeof emptyGatewayForm) => {
+            const config: Record<string, string> = {};
+            for (const key of ['api_key', 'webhook_secret', 'publishable_key', 'api_base_url', 'api_version'] as const) {
+                const value = form[key].trim();
+                if (value) config[key] = value;
+            }
+            const payload: Partial<PaymentGatewayConfig> = {
+                name: form.name,
+                provider: form.provider,
+                environment: form.environment,
+                enabled: form.enabled,
+                supports_recurring: form.supports_recurring,
+                requires_approval: form.requires_approval,
+                config,
+            };
+            return api.createBillingGateway(payload);
+        },
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ['billing-gateways'] });
             setGatewayOpen(false);
-            setGatewayForm({ name: '', provider: 'manual', environment: 'test', enabled: true, supports_recurring: true, requires_approval: false });
+            setGatewayForm(emptyGatewayForm);
             toast({ title: 'Gateway saved' });
+        },
+        onError: (error: Error) => {
+            toast({ title: 'Gateway not saved', description: error.message, variant: 'destructive' });
         },
     });
 
@@ -356,11 +383,46 @@ export function AdminBillingPage() {
                                     <SelectItem value="manual">Manual</SelectItem>
                                     <SelectItem value="stripe">Stripe</SelectItem>
                                     <SelectItem value="paypal">PayPal</SelectItem>
-                                    <SelectItem value="razorpay">Razorpay</SelectItem>
-                                    <SelectItem value="esewa">eSewa</SelectItem>
-                                    <SelectItem value="khalti">Khalti</SelectItem>
                                 </SelectContent>
                             </Select>
+                        </div>
+                        <div className="grid gap-2">
+                            <Label>Environment</Label>
+                            <Select value={gatewayForm.environment} onValueChange={(environment) => setGatewayForm((prev) => ({ ...prev, environment }))}>
+                                <SelectTrigger><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                    <SelectItem value="test">Test</SelectItem>
+                                    <SelectItem value="live">Live</SelectItem>
+                                </SelectContent>
+                            </Select>
+                        </div>
+                        <div className="grid gap-2">
+                            <Label>API key (secret, write-only)</Label>
+                            <Input type="password" autoComplete="new-password" placeholder="sk_… (never shown again)"
+                                value={gatewayForm.api_key} onChange={(e) => setGatewayForm((prev) => ({ ...prev, api_key: e.target.value }))} />
+                        </div>
+                        <div className="grid gap-2">
+                            <Label>Webhook secret (write-only, required to enable)</Label>
+                            <Input type="password" autoComplete="new-password" placeholder="whsec_… (never shown again)"
+                                value={gatewayForm.webhook_secret} onChange={(e) => setGatewayForm((prev) => ({ ...prev, webhook_secret: e.target.value }))} />
+                        </div>
+                        <div className="grid gap-2">
+                            <Label>Publishable key</Label>
+                            <Input value={gatewayForm.publishable_key} onChange={(e) => setGatewayForm((prev) => ({ ...prev, publishable_key: e.target.value }))} />
+                        </div>
+                        <div className="grid gap-2">
+                            <Label>API base URL (optional; live must be api.stripe.com)</Label>
+                            <Input placeholder="https://api.stripe.com" value={gatewayForm.api_base_url}
+                                onChange={(e) => setGatewayForm((prev) => ({ ...prev, api_base_url: e.target.value }))} />
+                        </div>
+                        <div className="grid gap-2">
+                            <Label>API version (optional)</Label>
+                            <Input placeholder="2024-06-20" value={gatewayForm.api_version}
+                                onChange={(e) => setGatewayForm((prev) => ({ ...prev, api_version: e.target.value }))} />
+                        </div>
+                        <div className="flex items-center justify-between">
+                            <Label>Enabled</Label>
+                            <Switch checked={gatewayForm.enabled} onCheckedChange={(enabled) => setGatewayForm((prev) => ({ ...prev, enabled }))} />
                         </div>
                         <div className="flex items-center justify-between">
                             <Label>Requires approval</Label>

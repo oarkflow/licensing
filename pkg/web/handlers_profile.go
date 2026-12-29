@@ -64,6 +64,7 @@ func (ws *WebServer) handleAPIProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		session.Username = user.Username
+		ws.persistSession(session)
 		ws.respondJSON(w, http.StatusOK, ws.profileResponseFor(user))
 	default:
 		ws.respondAPIError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -116,17 +117,15 @@ func (ws *WebServer) handleAPIProfilePassword(w http.ResponseWriter, r *http.Req
 	// Lockout guard applies to password-change attempts too.
 	account := "admin:" + strings.ToLower(session.Username)
 	ip := auth.ClientIP(r)
-	if locked, retryAfter := auth.DefaultLoginGuard.Locked(account, ip); locked {
-		w.Header().Set("Retry-After", retryAfterSeconds(retryAfter))
-		ws.respondAPIError(w, http.StatusTooManyRequests, "Too many attempts; try again later")
+	if ws.loginLocked(w, r, account, ip, "Too many attempts; try again later") {
 		return
 	}
 	if err := ws.lm.ChangeAdminPassword(r.Context(), session.UserID, req.CurrentPassword, req.NewPassword); err != nil {
-		auth.DefaultLoginGuard.RecordFailure(account, ip)
+		ws.recordLoginFailure(r.Context(), account, ip)
 		ws.respondAPIError(w, http.StatusBadRequest, "password could not be changed")
 		return
 	}
-	auth.DefaultLoginGuard.RecordSuccess(account, ip)
+	ws.recordLoginSuccess(r.Context(), account, ip)
 	// Password change revokes every other session for this account.
 	ws.RevokeUserSessions(session.UserID, session.ID)
 	ws.respondJSON(w, http.StatusOK, map[string]string{"message": "Password updated"})

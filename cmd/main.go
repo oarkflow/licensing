@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/oarkflow/licensing/pkg/audit"
+	"github.com/oarkflow/licensing/pkg/auth"
 	licensingclient "github.com/oarkflow/licensing/pkg/client"
 	"github.com/oarkflow/licensing/pkg/licensing"
 	"github.com/oarkflow/licensing/pkg/utils"
@@ -26,8 +29,8 @@ import (
 )
 
 // buildVersion is stamped by release builds (-ldflags -X main.buildVersion=...);
-// the default matches the 0.2.0 release line.
-var buildVersion = "0.2.0"
+// the default matches the 0.3.0 release line.
+var buildVersion = "0.3.0"
 
 // ==================== Main ====================
 
@@ -47,7 +50,7 @@ func main() {
 	case "--version", "-version", "version":
 		fmt.Printf("licensing-server %s (schema %d)\n", buildVersion, licensing.SchemaVersion)
 		return
-	case "", "server", "check-config", "audit-verify", "device-fingerprint", "fingerprint", "device", "backup", "restore", "migrate":
+	case "", "server", "check-config", "audit-verify", "device-fingerprint", "fingerprint", "device", "backup", "restore", "migrate", "signing-key":
 		// known commands fall through
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", command)
@@ -70,6 +73,8 @@ func main() {
 		runRestoreCommand(args)
 	case "migrate":
 		runMigrateCommand(args)
+	case "signing-key":
+		runSigningKeyCommand(args)
 	default: // "", "server"
 		runServerCommand(args)
 	}
@@ -83,6 +88,7 @@ func printUsage() {
 	fmt.Println("  backup              Back up DB (+audit DB/signing key) with checksums: backup --out <dir>")
 	fmt.Println("  restore             Verify and restore a backup: restore --from <dir> [--force] [--verify-only]")
 	fmt.Println("  migrate             Apply runtime schema migrations: migrate [--db <path>]")
+	fmt.Println("  signing-key         Online RSA key status/rotate/activate/revoke: signing-key <status|rotate|activate|revoke>")
 	fmt.Println("  device-fingerprint  Print local device fingerprint info")
 	fmt.Println("  version             Print version and exit")
 	fmt.Println("  help                This help")
@@ -393,8 +399,23 @@ func runLicensedServer(ctx context.Context, httpServer string, allowInsecureHTTP
 	if err != nil {
 		log.Fatalf("Failed to configure storage: %v", err)
 	}
-	// Single-instance lock for SQLite (audit chain / in-process state).
-	if sqliteStorage, ok := storage.(*licensing.SQLiteStorage); ok && !envBool("LICENSE_SERVER_ALLOW_MULTI_PROCESS") {
+	// Instance mode (0.3.0). Default: single-instance lock for SQLite.
+	// LICENSE_SERVER_MULTI_PROCESS=true (legacy alias
+	// LICENSE_SERVER_ALLOW_MULTI_PROCESS) explicitly opts into
+	// multi-process on ONE host sharing the same SQLite file (WAL):
+	// sessions/challenges/lockout/rate buckets/idempotency/manifest
+	// serial are persisted shared state and the scheduler is
+	// lease-guarded. It is NOT multi-host HA — SQLite shared-file
+	// does not work over network filesystems; that needs a network
+	// database (future work). Requirements are enforced fail-closed.
+	multiProcess := multiProcessEnabled()
+	sqliteStorage, isSQLite := storage.(*licensing.SQLiteStorage)
+	if multiProcess {
+		if err := validateMultiProcessStorage(storage, storageMode); err != nil {
+			log.Fatalf("%v", err)
+		}
+		log.Printf("multi-process mode: sharing SQLite file %s across processes on this host (WAL, persisted sessions/challenges/lockout/rate buckets, scheduler lease). This is not multi-host HA.", sqliteStorage.Path())
+	} else if isSQLite {
 		release, err := acquireInstanceLock(sqliteStorage.Path() + ".lock")
 		if err != nil {
 			log.Fatalf("Failed to acquire instance lock: %v", err)
@@ -420,7 +441,30 @@ func runLicensedServer(ctx context.Context, httpServer string, allowInsecureHTTP
 		log.Fatalf("Failed to inspect admin users: %v", err)
 	}
 	if len(adminUsers) == 0 {
-		log.Printf("No admin users found. Open /setup to create the first administrator.")
+		// First boot: setup requires LICENSE_SETUP_TOKEN. When the
+		// operator has not configured one, generate a random token,
+		// print it exactly once to the console, and set it in-process
+		// for the web setup handler (never persisted). It is not
+		// generated when an admin already exists, and the web handler
+		// clears it after the first admin is created.
+		if strings.TrimSpace(os.Getenv("LICENSE_SETUP_TOKEN")) == "" {
+			raw := make([]byte, 32)
+			if _, err := rand.Read(raw); err != nil {
+				log.Fatalf("Failed to generate setup token: %v", err)
+			}
+			setupToken := base64.RawURLEncoding.EncodeToString(raw)
+			if err := os.Setenv("LICENSE_SETUP_TOKEN", setupToken); err != nil {
+				log.Fatalf("Failed to set generated setup token: %v", err)
+			}
+			fmt.Println("╔══════════════════════════════════════════════════════════════╗")
+			fmt.Println("║  FIRST-TIME SETUP: no administrator exists yet.               ║")
+			fmt.Println("║  Open /setup and enter this one-time setup token:             ║")
+			fmt.Printf("║  %s  ║\n", setupToken)
+			fmt.Println("║  It is shown once and cleared after setup completes.         ║")
+			fmt.Println("╚══════════════════════════════════════════════════════════════╝")
+		} else {
+			log.Printf("No admin users found. Open the /setup page and enter the configured LICENSE_SETUP_TOKEN to create the first administrator.")
+		}
 	}
 	if err := lm.BackfillLicenseCheckPolicy(ctx); err != nil {
 		log.Fatalf("Failed to apply default check policy: %v", err)
@@ -433,6 +477,12 @@ func runLicensedServer(ctx context.Context, httpServer string, allowInsecureHTTP
 		log.Fatalf("Invalid rate limit configuration: %v", err)
 	}
 	rateLimiter := licensing.NewRateLimiterWithConfig(rateLimitConfig)
+	if multiProcess || envBool("LICENSE_SERVER_RATE_LIMIT_SHARED") {
+		if err := rateLimiter.AttachSharedState(storage); err != nil {
+			log.Fatalf("Failed to attach shared rate limiter: %v", err)
+		}
+		log.Printf("rate limiter: shared persisted buckets")
+	}
 	server, err := licensing.NewServer(lm, httpServer, apiKeys, rateLimiter, tlsCert, tlsKey, clientCA, allowInsecureHTTP)
 	if err != nil {
 		log.Fatalf("Failed to initialize server: %v", err)
@@ -610,6 +660,15 @@ func validateProductionConfig(cfg productionConfig) error {
 	if cfg.AllowInsecure && !cfg.ProxyTLSTerminated && !isLoopbackAddr(cfg.HTTPAddr) && !envBool("LICENSE_SERVER_ALLOW_UNSAFE_HTTP") {
 		return fmt.Errorf("insecure HTTP on non-loopback bind %q requires LICENSE_SERVER_ALLOW_UNSAFE_HTTP=true (explicit unsafe opt-in)", cfg.HTTPAddr)
 	}
+	// OIDC + MFA policy are validated in every environment: partial
+	// SSO config or a typo'd MFA role must fail at startup, not at
+	// first login. Unconfigured OIDC is cleanly disabled.
+	if _, err := auth.LoadOIDCConfig(); err != nil {
+		return fmt.Errorf("invalid OIDC configuration: %w", err)
+	}
+	if err := licensing.ValidateMFARequiredRolesEnv(); err != nil {
+		return err
+	}
 	if env != "prod" && env != "production" {
 		return nil
 	}
@@ -681,6 +740,15 @@ func validateProductionConfig(cfg productionConfig) error {
 		if err := requireReadableAbsFile("signing key", cfg.KeyFile); err != nil {
 			return err
 		}
+	}
+	// MFA-required roles in production need a master key: without one
+	// enrollment is refused (TOTP secrets would be plaintext at rest)
+	// and required-role admins would be locked behind the enrollment
+	// gate forever. Escape hatch: set LICENSE_SERVER_MASTER_KEY (or
+	// LICENSE_SERVER_MASTER_PASSPHRASE), or explicitly disable the
+	// requirement with LICENSE_MFA_REQUIRED_ROLES=none.
+	if licensing.MFARequiredRolesConfigured() && !licensing.MasterKeyConfigured() {
+		return fmt.Errorf("LICENSE_MFA_REQUIRED_ROLES requires MFA in production but no master key is configured: set LICENSE_SERVER_MASTER_KEY or LICENSE_SERVER_MASTER_PASSPHRASE so TOTP secrets are encrypted at rest, or set LICENSE_MFA_REQUIRED_ROLES=none to explicitly disable required MFA")
 	}
 	return nil
 }
@@ -760,4 +828,27 @@ func resolveDefaultCheckPolicyFromEnv() (licensing.LicenseCheckMode, time.Durati
 		interval = 0
 	}
 	return mode, interval, nil
+}
+
+// multiProcessEnabled reports the explicit multi-process opt-in
+// (legacy alias LICENSE_SERVER_ALLOW_MULTI_PROCESS).
+func multiProcessEnabled() bool {
+	return envBool("LICENSE_SERVER_MULTI_PROCESS") || envBool("LICENSE_SERVER_ALLOW_MULTI_PROCESS")
+}
+
+// validateMultiProcessStorage enforces multi-process requirements
+// fail-closed: SQLite shared file (WAL) + shared-state primitives +
+// scheduler lease. Anything else cannot share state across
+// processes and must stay single-instance.
+func validateMultiProcessStorage(storage licensing.Storage, storageMode string) error {
+	if _, ok := storage.(*licensing.SQLiteStorage); !ok {
+		return fmt.Errorf("LICENSE_SERVER_MULTI_PROCESS=true requires SQLite storage (shared file, WAL); storage mode %q cannot share state across processes", storageMode)
+	}
+	if _, ok := storage.(licensing.SharedStateStorage); !ok {
+		return fmt.Errorf("LICENSE_SERVER_MULTI_PROCESS=true requires shared-state storage support")
+	}
+	if _, ok := storage.(licensing.AtomicStorage); !ok {
+		return fmt.Errorf("LICENSE_SERVER_MULTI_PROCESS=true requires scheduler-lease (atomic) storage support")
+	}
+	return nil
 }

@@ -378,9 +378,13 @@ func (bm *BillingManager) CancelSubscription(ctx context.Context, subscriptionID
 	}
 	if sub.GatewayID != "" {
 		gateway, err := bm.storage.GetPaymentGateway(ctx, sub.GatewayID)
-		if err == nil {
+		if err == nil && gateway.Enabled {
 			if adapter := bm.adapters[gateway.Provider]; adapter != nil {
-				_ = adapter.CancelSubscription(ctx, gateway, sub)
+				// Fail closed: do not mark locally cancelled while the
+				// gateway may still charge the customer.
+				if err := adapter.CancelSubscription(ctx, gateway, sub); err != nil {
+					return nil, fmt.Errorf("gateway subscription cancel failed: %w", err)
+				}
 			}
 		}
 	}
@@ -531,6 +535,27 @@ func (bm *BillingManager) captureInvoice(ctx context.Context, invoice *BillingIn
 	if adapter == nil {
 		return failed(gateway.ID, "no_billing_adapter",
 			fmt.Sprintf("no billing adapter registered for %s", gateway.Provider)), nil
+	}
+	// Manual settlement: an invoice marked paid settles only with an
+	// approver identity. If the metadata lacks one, an approved
+	// billing approval for this subscription/invoice supplies it
+	// (decided_by recorded at approval time) — approval alone never
+	// marks anything paid.
+	if gateway.Provider == BillingGatewayManual && invoice.Metadata["manual_status"] == "paid" &&
+		invoice.Metadata["manual_approved_by"] == "" && invoice.Metadata["manual_paid_by"] == "" &&
+		invoice.Metadata["approval_id"] == "" {
+		if approvals, err := bm.storage.ListBillingApprovalRequests(ctx, ApprovalStatusApproved); err == nil {
+			for _, approval := range approvals {
+				if approval.SubjectID == invoice.ID || approval.SubjectID == invoice.SubscriptionID {
+					if invoice.Metadata == nil {
+						invoice.Metadata = map[string]string{}
+					}
+					invoice.Metadata["approval_id"] = approval.ID
+					invoice.Metadata["manual_approved_by"] = approval.DecidedBy
+					break
+				}
+			}
+		}
 	}
 	var method *PaymentMethod
 	if sub.PaymentMethodID != "" {

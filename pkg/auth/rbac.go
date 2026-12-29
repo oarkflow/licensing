@@ -303,7 +303,11 @@ func NewLoginGuard(maxFailures int, window, lockFor time.Duration) *LoginGuard {
 	}
 }
 
-// DefaultLoginGuard is shared by the licensing API and web UI in-process.
+// DefaultLoginGuard is the legacy in-process guard. The licensing
+// API and web UI no longer use it (0.3.0): lockout is persisted
+// shared state (licensing.LoginLocked / RecordLoginFailure), so it
+// survives restart and is visible across processes. Kept for API
+// compatibility; do not wire new login paths to it.
 var DefaultLoginGuard = NewLoginGuard(5, 15*time.Minute, 15*time.Minute)
 
 func (g *LoginGuard) keys(account, ip string) []string {

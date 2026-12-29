@@ -24,6 +24,32 @@ Use a `manual` payment gateway for bank transfer, purchase order, or approval-fi
 - Manual invoices remain pending until marked paid or rejected through metadata/webhook/admin action.
 - Approval requests are listed in Admin > Billing.
 
+### Manual mark-paid (v0.3.0)
+
+`POST /api/billing/invoices/{id}/manual-mark-paid` with optional
+`{"note": "...", "reference": "bank-txn-id"}` settles a manual invoice.
+Requires the `billing:approval` scope and, for browser sessions, fresh
+step-up MFA. The approver recorded on the invoice
+(`manual_status=paid`, `manual_approved_by`) always comes from the
+authenticated actor — the body cannot supply an approver or a gateway
+payment intent. Invoices bound to a Stripe/PayPal gateway, void/draft
+invoices, and invoices already paid through another method are refused
+(409); re-marking a manually paid invoice is idempotent and keeps the
+first approver. Payment never un-revokes a license or resurrects a
+cancelled subscription. The legacy `.../pay` alias routes through the
+same flow.
+
+### Gateway config keys
+
+Allowlisted `config` keys include `api_key` and `webhook_secret`
+(write-only; responses only show `has_webhook_secret`), plus
+`api_base_url`, `api_version`, and `mock_capture`. `mock_capture` is
+refused for live/production gateways and whenever the server runs with
+`APP_ENV=production`, including switching a test gateway to live. A
+live gateway's `api_base_url` must be `https://api.stripe.com` (the
+secret key is sent there as a bearer token); test gateways may use
+HTTPS or loopback HTTP endpoints.
+
 ## Gateway Outage
 
 1. Disable the affected gateway configuration.

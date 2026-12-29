@@ -15,6 +15,7 @@ export function SetupPage() {
     const [username, setUsername] = useState('admin');
     const [password, setPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
+    const [setupToken, setSetupToken] = useState('');
     const [error, setError] = useState('');
     const [isLoading, setIsLoading] = useState(false);
     const [success, setSuccess] = useState(false);
@@ -53,7 +54,7 @@ export function SetupPage() {
         setIsLoading(true);
 
         try {
-            const result = await api.setup({ username, password, confirm_password: confirmPassword });
+            const result = await api.setup({ username, password, confirm_password: confirmPassword, setup_token: setupToken.trim() });
             if (result.success) {
                 setSuccess(true);
                 await refreshSession();
@@ -159,6 +160,20 @@ export function SetupPage() {
                                 placeholder="Confirm password"
                                 required
                             />
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <Label htmlFor="setupToken">Setup Token</Label>
+                            <Input
+                                id="setupToken"
+                                type="password"
+                                value={setupToken}
+                                onChange={(e) => setSetupToken(e.target.value)}
+                                placeholder="Token printed on first server boot"
+                                required
+                                autoComplete="off"
+                            />
+                            <p className="text-xs text-muted-foreground">Shown once in the server console on first boot (or set LICENSE_SETUP_TOKEN).</p>
                         </div>
 
                         <Button type="submit" className="w-full" disabled={isLoading}>

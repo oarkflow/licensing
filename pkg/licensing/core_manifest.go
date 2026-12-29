@@ -108,7 +108,16 @@ func (lm *LicenseManager) BuildRevocationManifest(ctx context.Context) (*SignedR
 		revokedLicenseKeyHashes = append(revokedLicenseKeyHashes,
 			licensingcrypto.HashLicenseKey(license.LicenseKey))
 	}
+	// Manifest revokes both offline (Ed25519) and online (RSA) key
+	// IDs: env lists plus revocations persisted by the operator
+	// surface (RevokeOnlineSigningKey). A corrupt revocation file
+	// refuses the manifest rather than dropping revoked keys.
 	revokedKeyIDs := revokedOfflineSigningKeyIDs()
+	onlineRevoked, err := RevokedOnlineSigningKeyIDs()
+	if err != nil {
+		return nil, fmt.Errorf("load revoked online signing keys for manifest: %w", err)
+	}
+	revokedKeyIDs = append(revokedKeyIDs, onlineRevoked...)
 	serial, err := lm.nextManifestSerial(ctx)
 	if err != nil {
 		return nil, err

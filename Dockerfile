@@ -7,10 +7,9 @@
 ########################
 FROM node:22-alpine AS frontend-build
 WORKDIR /src
-# One lockfile: pnpm (packageManager in package.json). NOTE: pnpm-lock.yaml
-# must be regenerated after dependency removals or --frozen-lockfile fails;
-# see docs/QUICK_START.md.
-RUN corepack enable
+# One lockfile: pnpm (packageManager in package.json, regenerated v0.3.0;
+# frozen install verified in scratch — see docs/PRODUCTION.md).
+RUN corepack enable && corepack prepare pnpm@10.34.10 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY . .
@@ -19,9 +18,9 @@ RUN pnpm run build
 ########################
 # Backend build stage  #
 ########################
-FROM golang:1.27.2-alpine AS backend-build
+FROM golang:1.27.5-alpine AS backend-build
 ARG GO_BUILD_TAGS=""
-ARG VERSION=0.2.0
+ARG VERSION=0.3.0
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
@@ -30,10 +29,10 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN if [ -n "$GO_BUILD_TAGS" ]; then \
-      GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -tags "$GO_BUILD_TAGS" \
+      GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs=false -tags "$GO_BUILD_TAGS" \
         -ldflags "-s -w -X main.buildVersion=$VERSION" -o /out/licensing-server ./cmd; \
     else \
-      GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+      GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs=false \
         -ldflags "-s -w -X main.buildVersion=$VERSION" -o /out/licensing-server ./cmd; \
     fi
 
@@ -56,9 +55,14 @@ USER licensing
 # controlled by the compose port mapping (loopback by default). For any
 # non-loopback host exposure, terminate TLS at a proxy or configure
 # LICENSE_SERVER_TLS_CERT/KEY — see docker-compose.yml.
-ENV LICENSE_SERVER_HTTP_ADDR=:6601 \
+ENV HOME=/home/licensing \
+    LICENSE_SERVER_HTTP_ADDR=:6601 \
     LICENSE_SERVER_STORAGE=sqlite \
     LICENSE_SERVER_STORAGE_SQLITE_PATH=/data/licensing.db \
+    LICENSE_SERVER_AUDIT_DB_PATH=/data/audit.db \
+    LICENSE_SERVER_KEY_FILE=/data/.licensing/signing.pem \
+    LICENSE_SERVER_PUBLIC_KEY_PATH=/data/.licensing/server_public_key.pem \
+    LICENSE_SERVER_BACKUP_MARKER_FILE=/backups/latest.json \
     LICENSE_SERVER_WEB_DIST=/srv/dist
 EXPOSE 6601
 VOLUME ["/data", "/backups"]

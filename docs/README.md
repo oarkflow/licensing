@@ -17,7 +17,7 @@ A hardened license server and client that leverage pluggable signing providers (
 
 ## Requirements
 
-- Go 1.27.2+
+- Go 1.27.5+
 
 ## Trust configuration for distributed clients
 

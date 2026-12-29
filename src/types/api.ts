@@ -8,6 +8,38 @@ export interface User {
     /** Server-assigned role; absent/unknown = least privilege in the UI.
      * The server remains the enforcement point for every API call. */
     role?: UserRole | string;
+    /** v0.3.0 auth status; absent on older servers. */
+    mfa_enrollment_required?: boolean;
+    mfa_verified?: boolean;
+    auth_methods?: string[];
+    mfa?: MfaStatus;
+}
+
+export interface AuthFeatures {
+    mfa_totp: boolean;
+    oidc: boolean;
+    oidc_provider_name?: string;
+    step_up: boolean;
+}
+
+export interface MfaChallenge {
+    mfa_required: true;
+    challenge_token: string;
+    expires_in?: number;
+}
+
+export interface MfaStatus {
+    enabled: boolean;
+    pending: boolean;
+    required: boolean;
+    recovery_codes_unused: number;
+    master_key_backed: boolean;
+}
+
+export interface MfaEnrollment {
+    secret: string;
+    otpauth_uri: string;
+    message?: string;
 }
 
 export interface Session {
@@ -311,7 +343,11 @@ export interface PaymentGatewayConfig {
     is_default: boolean;
     supports_recurring: boolean;
     requires_approval: boolean;
+    // Non-secret config only (api_base_url, api_version, mock_capture,
+    // publishable_key, URLs). Secrets are write-only: the API never
+    // returns api_key/webhook_secret, only has_webhook_secret.
     config?: Record<string, string>;
+    has_webhook_secret?: boolean;
     metadata?: Record<string, string>;
     created_at: string;
     updated_at: string;
@@ -516,6 +552,8 @@ export interface ApiResponse<T> {
     data?: T;
     error?: string;
     message?: string;
+    status?: number;
+    code?: string;
 }
 
 export interface LoginRequest {
@@ -528,6 +566,7 @@ export interface SetupRequest {
     username: string;
     password: string;
     confirm_password?: string;
+    setup_token: string;
 }
 
 export interface LoginResponse {

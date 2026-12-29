@@ -50,7 +50,13 @@ import type {
     UpgradeLicenseRequest,
     UpgradeLicenseResponse,
     User,
+    AuthFeatures,
+    MfaChallenge,
+    MfaStatus,
+    MfaEnrollment,
 } from '@/types/api';
+
+const DEFAULT_DEV_API = 'http://localhost:6601';
 
 const resolveAPIBaseURL = (): string => {
     const configured = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
@@ -69,11 +75,16 @@ const resolveAPIBaseURL = (): string => {
 
     if (typeof window !== 'undefined') {
         if (import.meta.env.DEV) {
-            // Keep the API on the same host as Vite so session cookies remain
-            // same-site (localhost and 127.0.0.1 are different cookie sites).
-            const apiURL = new URL(window.location.origin);
-            apiURL.port = '6601';
-            return apiURL.origin;
+            // Keep localhost and 127.0.0.1 consistent across the page and
+            // API. Session cookies use SameSite=Lax and are not sent by
+            // fetch when these loopback hostnames are mixed.
+            const pageHost = window.location.hostname;
+            if (['localhost', '127.0.0.1', '::1'].includes(pageHost)) {
+                const api = new URL(DEFAULT_DEV_API);
+                api.hostname = pageHost;
+                return api.origin;
+            }
+            return DEFAULT_DEV_API;
         }
         return window.location.origin;
     }
@@ -82,6 +93,13 @@ const resolveAPIBaseURL = (): string => {
 };
 
 const API_BASE_URL = resolveAPIBaseURL();
+
+export type StepUpHandler = (challengeId: string) => Promise<boolean>;
+let stepUpHandler: StepUpHandler | null = null;
+/** Registered by the step-up dialog; resolves true after re-authentication. */
+export function setStepUpHandler(handler: StepUpHandler | null) {
+    stepUpHandler = handler;
+}
 
 class ApiService {
     private pendingRequests = new Map<string, Promise<ApiResponse<unknown>>>();
@@ -119,7 +137,7 @@ class ApiService {
                     redirect: 'error',
                     signal: controller.signal,
                 });
-                if (response.status === 401) {
+                if (response.status === 401 && !endpoint.startsWith('/api/auth/')) {
                     const currentPath = window.location.pathname;
                     if (currentPath !== '/login' && currentPath !== '/setup') {
                         window.location.href = '/login?next=' + encodeURIComponent(currentPath + window.location.search);
@@ -146,6 +164,18 @@ class ApiService {
                 const data = JSON.parse(text);
 
                 if (!response.ok) {
+                    const errObj = (data && typeof data === 'object' && data.error && typeof data.error === 'object') ? data.error : null;
+                    const code: string | undefined = data?.code || errObj?.code;
+                    // Step-up: server demands fresh MFA/password for a sensitive
+                    // action. Prompt once via the registered dialog, then retry.
+                    if (response.status === 403 && attempt === 0 && stepUpHandler
+                        && (code === 'step_up_required'
+                            || response.headers.get('X-Step-Up-Required') === 'mfa'
+                            || data?.error === 'step-up MFA verification required')
+                        && !endpoint.startsWith('/api/auth/mfa/step-up')) {
+                        const ok = await stepUpHandler(data?.challenge_token || errObj?.challenge_token || '');
+                        if (ok) return this.request<T>(endpoint, options, attempt + 1);
+                    }
                     // Special handling for setup required
                     if (data.error === "Require Setup before login" || data.error?.message === "Require Setup before login") {
                         window.location.href = '/setup';
@@ -154,11 +184,13 @@ class ApiService {
 
                     return {
                         success: false,
-                        error: data.error || data.message || 'Request failed',
+                        status: response.status,
+                        code,
+                        error: (typeof data.error === 'string' ? data.error : errObj?.message) || data.message || 'Request failed',
                     };
                 }
 
-                return { success: true, data };
+                return { success: true, status: response.status, data };
             } catch (error) {
                 console.error('API request failed:', error);
                 return {
@@ -184,7 +216,86 @@ class ApiService {
     }
 
     // Auth
-    async login(credentials: LoginRequest): Promise<ApiResponse<User>> {
+    /** Feature detection: 404 on older servers = MFA/SSO hidden in UI. */
+    async getAuthFeatures(): Promise<AuthFeatures> {
+        const r = await this.request<{ enabled?: boolean; issuer?: string; mfa_totp?: boolean }>('/api/auth/oidc/status');
+        if (r.success && r.data) {
+            return {
+                mfa_totp: !!r.data.mfa_totp,
+                oidc: !!r.data.enabled,
+                oidc_provider_name: r.data.issuer ? new URL(r.data.issuer).hostname : undefined,
+                step_up: !!r.data.mfa_totp,
+            };
+        }
+        return { mfa_totp: false, oidc: false, step_up: false };
+    }
+
+    async completeMfaChallenge(challengeId: string, code: string): Promise<ApiResponse<User>> {
+        return this.request<User>('/api/auth/mfa/verify', {
+            method: 'POST',
+            body: JSON.stringify({ challenge_token: challengeId, code }),
+        });
+    }
+
+    async completeMfaCookieChallenge(code: string): Promise<ApiResponse<User>> {
+        // OIDC landing: challenge is in the HttpOnly mfa_challenge cookie.
+        return this.request<User>('/api/auth/mfa/verify', {
+            method: 'POST',
+            body: JSON.stringify({ code }),
+        });
+    }
+
+    async stepUp(_challengeId: string, code: string): Promise<ApiResponse<User>> {
+        return this.request<User>('/api/auth/mfa/step-up', {
+            method: 'POST',
+            body: JSON.stringify({ code }),
+        });
+    }
+
+    async getMfaStatus(): Promise<ApiResponse<MfaStatus>> {
+        return this.request<MfaStatus>('/api/auth/mfa/status');
+    }
+
+    async enrollMfa(password: string): Promise<ApiResponse<MfaEnrollment>> {
+        return this.request<MfaEnrollment>('/api/auth/mfa/enroll', {
+            method: 'POST',
+            body: JSON.stringify({ password }),
+        });
+    }
+
+    async confirmMfaEnrollment(_enrollmentId: string, code: string): Promise<ApiResponse<{ recovery_codes: string[] }>> {
+        return this.request<{ recovery_codes: string[] }>('/api/auth/mfa/confirm', {
+            method: 'POST',
+            body: JSON.stringify({ code }),
+        });
+    }
+
+    async disableMfa(password: string, code: string): Promise<ApiResponse<void>> {
+        return this.request<void>('/api/auth/mfa/disable', {
+            method: 'POST',
+            body: JSON.stringify({ password, code }),
+        });
+    }
+
+    async regenerateRecoveryCodes(password: string, code: string): Promise<ApiResponse<{ recovery_codes: string[] }>> {
+        return this.request<{ recovery_codes: string[] }>('/api/auth/mfa/recovery-codes', {
+            method: 'POST',
+            body: JSON.stringify({ password, code }),
+        });
+    }
+
+    oidcLoginURL(next = '/'): string {
+        return `${API_BASE_URL}/api/auth/oidc/login?next=${encodeURIComponent(next)}`;
+    }
+
+    async login(credentials: LoginRequest): Promise<ApiResponse<User | MfaChallenge>> {
+        return this.request<User | MfaChallenge>('/api/auth/login', {
+            method: 'POST',
+            body: JSON.stringify(credentials),
+        });
+    }
+
+    async loginPasswordOnly(credentials: LoginRequest): Promise<ApiResponse<User>> {
         return this.request<User>('/api/auth/login', {
             method: 'POST',
             body: JSON.stringify(credentials),
@@ -903,10 +1014,13 @@ class ApiService {
         });
     }
 
-    async markBillingInvoicePaid(id: string, gatewayPaymentIntentID?: string): Promise<ApiResponse<BillingInvoice>> {
-        return this.request<BillingInvoice>(`/api/billing/invoices/${encodeURIComponent(id)}/pay`, {
+    // Manual settlement: the approver is recorded server-side from the
+    // authenticated actor (billing:approval + step-up MFA); the body
+    // can only carry a note/reference, never an approver or intent id.
+    async markBillingInvoicePaid(id: string, note?: string, reference?: string): Promise<ApiResponse<BillingInvoice>> {
+        return this.request<BillingInvoice>(`/api/billing/invoices/${encodeURIComponent(id)}/manual-mark-paid`, {
             method: 'POST',
-            body: JSON.stringify({ gateway_payment_intent_id: gatewayPaymentIntentID }),
+            body: JSON.stringify({ note, reference }),
         });
     }
 

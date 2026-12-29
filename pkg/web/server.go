@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -22,13 +23,31 @@ import (
 )
 
 type Session struct {
-	ID        string
-	UserID    string
-	Username  string
-	Role      auth.Role
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	ID            string
+	UserID        string
+	Username      string
+	Role          auth.Role
+	CreatedAt     time.Time
+	ExpiresAt     time.Time
+	MFAVerified   bool
+	MFAVerifiedAt time.Time
+	StepUpAt      time.Time
+	AuthMethods   []string // e.g. ["password"], ["password","totp"], ["oidc"]
+
+	// validatedAt is when this cached copy was last confirmed
+	// against persistent storage (see sessionRevalidateTTL).
+	validatedAt time.Time
 }
+
+// sessionRevalidateTTL bounds how long a cached admin session is
+// trusted without re-checking persistent storage. Revocation (or
+// MFA-state change) by another process sharing the SQLite file is
+// therefore visible within at most this long; 5s keeps the hot path
+// off the DB while making cross-process revocation prompt. With no
+// persistent session store (memory/file backends, dev only —
+// production requires SQLite) the cache is the only copy and
+// revocation is process-local.
+const sessionRevalidateTTL = 5 * time.Second
 
 // sessionLister is implemented by stores that can enumerate a user's
 // sessions for revocation (integrator: add ListSessionsByUser to storage
@@ -164,83 +183,132 @@ func (ws *WebServer) roleForUser(userID, username string) auth.Role {
 	return auth.ResolveRole(userID, username, bootstrap.ID == userID, exists)
 }
 
-// CreateSession creates a new session for a user
+// CreateSession creates a password-only session (MFA not verified).
 func (ws *WebServer) CreateSession(userID, username string) *Session {
+	return ws.CreateSessionWithAuth(userID, username, []string{"password"}, false)
+}
+
+// CreateSessionWithAuth creates a session recording how it authenticated.
+func (ws *WebServer) CreateSessionWithAuth(userID, username string, methods []string, mfaVerified bool) *Session {
 	bytes := make([]byte, 32)
 	rand.Read(bytes)
 	sessionID := hex.EncodeToString(bytes)
 
 	session := &Session{
-		ID:        sessionID,
-		UserID:    userID,
-		Username:  username,
-		Role:      ws.roleForUser(userID, username),
-		CreatedAt: time.Now(),
-		ExpiresAt: time.Now().Add(ws.sessionMaxAge),
+		ID:          sessionID,
+		UserID:      userID,
+		Username:    username,
+		Role:        ws.roleForUser(userID, username),
+		CreatedAt:   time.Now(),
+		ExpiresAt:   time.Now().Add(ws.sessionMaxAge),
+		MFAVerified: mfaVerified,
+		AuthMethods: append([]string(nil), methods...),
+	}
+	if mfaVerified {
+		session.MFAVerifiedAt = time.Now()
+		session.StepUpAt = session.MFAVerifiedAt
 	}
 
 	ws.sessionsMu.Lock()
 	ws.sessions[sessionID] = session
 	ws.sessionsMu.Unlock()
 
-	// Persist to storage if available
-	if ws.sessionStore != nil {
-		ctx := context.Background()
-		adminSession := &licensing.AdminSession{
-			ID:        session.ID,
-			UserID:    session.UserID,
-			Username:  session.Username,
-			CreatedAt: session.CreatedAt,
-			ExpiresAt: session.ExpiresAt,
-		}
-		if err := ws.sessionStore.SaveSession(ctx, adminSession); err != nil {
-			log.Printf("Warning: failed to persist session: %v", err)
-		}
-	}
-
+	ws.persistSession(session)
 	return session
 }
 
-// GetSession retrieves a session by ID
+// persistSession writes the session (including MFA state) to
+// persistent storage and marks the cached copy validated. On
+// failure validatedAt is cleared so the next GetSession re-checks
+// storage and fails closed instead of trusting an unpersisted
+// session other processes cannot see or revoke.
+func (ws *WebServer) persistSession(session *Session) {
+	if ws.sessionStore == nil || session == nil {
+		return
+	}
+	adminSession := &licensing.AdminSession{
+		ID:            session.ID,
+		UserID:        session.UserID,
+		Username:      session.Username,
+		CreatedAt:     session.CreatedAt,
+		ExpiresAt:     session.ExpiresAt,
+		MFAVerified:   session.MFAVerified,
+		MFAVerifiedAt: session.MFAVerifiedAt,
+		StepUpAt:      session.StepUpAt,
+		AuthMethods:   append([]string(nil), session.AuthMethods...),
+	}
+	if err := ws.sessionStore.SaveSession(context.Background(), adminSession); err != nil {
+		log.Printf("Warning: failed to persist session: %v", err)
+		session.validatedAt = time.Time{}
+		return
+	}
+	session.validatedAt = time.Now()
+}
+
+// GetSession retrieves a session by ID, validating against
+// persistent storage at most sessionRevalidateTTL after the last
+// check so revocation by another process is visible promptly.
 func (ws *WebServer) GetSession(sessionID string) *Session {
-	// Try in-memory cache first
 	ws.sessionsMu.RLock()
-	session, ok := ws.sessions[sessionID]
+	cached, ok := ws.sessions[sessionID]
 	ws.sessionsMu.RUnlock()
 
-	if ok {
-		if session.ExpiresAt.Before(time.Now()) {
-			// Session expired, remove it
-			ws.DeleteSession(sessionID)
-			return nil
+	if ok && cached.ExpiresAt.After(time.Now()) {
+		if ws.sessionStore == nil || time.Since(cached.validatedAt) < sessionRevalidateTTL {
+			return cached
 		}
-		return session
+		// Cache entry is stale: fall through to storage. If storage
+		// no longer has it (revoked/expired elsewhere) or errors,
+		// fail closed rather than trusting the cache indefinitely.
+	} else if ok {
+		ws.DeleteSession(sessionID)
+		return nil
 	}
 
-	// Try persistent storage
 	if ws.sessionStore != nil {
 		ctx := context.Background()
 		adminSession, err := ws.sessionStore.GetSession(ctx, sessionID)
-		if err == nil && adminSession != nil {
-			if adminSession.ExpiresAt.Before(time.Now()) {
-				// Session expired, remove it
+		if err != nil || adminSession == nil {
+			if ok {
+				ws.sessionsMu.Lock()
+				delete(ws.sessions, sessionID)
+				ws.sessionsMu.Unlock()
+			}
+			return nil
+		}
+		if adminSession.ExpiresAt.Before(time.Now()) {
+			ws.DeleteSession(sessionID)
+			return nil
+		}
+		// Fail-closed invalidation: a session with no persisted MFA
+		// verification (e.g. created before schema v3, or password-
+		// only) must never satisfy an MFA-enabled account. Such
+		// sessions are deleted; the user logs in again through the
+		// MFA challenge. Sessions that earned MFA verification carry
+		// it in storage and restore exactly that state.
+		if !adminSession.MFAVerified {
+			if enabled, err := ws.lm.Auth().MFAEnabled(ctx, adminSession.UserID); err != nil || enabled {
 				ws.DeleteSession(sessionID)
 				return nil
 			}
-			// Cache it in memory
-			session = &Session{
-				ID:        adminSession.ID,
-				UserID:    adminSession.UserID,
-				Username:  adminSession.Username,
-				Role:      ws.roleForUser(adminSession.UserID, adminSession.Username),
-				CreatedAt: adminSession.CreatedAt,
-				ExpiresAt: adminSession.ExpiresAt,
-			}
-			ws.sessionsMu.Lock()
-			ws.sessions[sessionID] = session
-			ws.sessionsMu.Unlock()
-			return session
 		}
+		session := &Session{
+			ID:            adminSession.ID,
+			UserID:        adminSession.UserID,
+			Username:      adminSession.Username,
+			Role:          ws.roleForUser(adminSession.UserID, adminSession.Username),
+			CreatedAt:     adminSession.CreatedAt,
+			ExpiresAt:     adminSession.ExpiresAt,
+			MFAVerified:   adminSession.MFAVerified,
+			MFAVerifiedAt: adminSession.MFAVerifiedAt,
+			StepUpAt:      adminSession.StepUpAt,
+			AuthMethods:   append([]string(nil), adminSession.AuthMethods...),
+			validatedAt:   time.Now(),
+		}
+		ws.sessionsMu.Lock()
+		ws.sessions[sessionID] = session
+		ws.sessionsMu.Unlock()
+		return session
 	}
 
 	return nil
@@ -315,6 +383,19 @@ func (ws *WebServer) ValidateSessionWithRole(sessionID string) (userID, username
 	return session.UserID, session.Username, session.Role, true
 }
 
+// ValidateSessionAuth implements licensing's step-up session contract.
+func (ws *WebServer) ValidateSessionAuth(sessionID string) (licensing.SessionAuthInfo, bool) {
+	session := ws.GetSession(sessionID)
+	if session == nil {
+		return licensing.SessionAuthInfo{}, false
+	}
+	return licensing.SessionAuthInfo{
+		UserID: session.UserID, Username: session.Username,
+		MFAVerified: session.MFAVerified, AuthMethods: append([]string(nil), session.AuthMethods...),
+		StepUpAt: session.StepUpAt, MFAVerifiedAt: session.MFAVerifiedAt,
+	}, true
+}
+
 func retryAfterSeconds(d time.Duration) string {
 	seconds := int(d.Seconds())
 	if seconds < 1 {
@@ -383,6 +464,19 @@ func (ws *WebServer) Handler() http.Handler {
 	mux.HandleFunc("/api/auth/session", ws.handleAPISession)
 	mux.HandleFunc("/api/auth/setup", ws.handleAPISetup)
 	mux.HandleFunc("/api/auth/setup-required", ws.handleAPISetupRequired)
+	mux.HandleFunc("/api/auth/mfa/status", ws.requireAPIAuth(ws.handleMFAStatus))
+	mux.HandleFunc("/api/auth/mfa/enroll", ws.requireAPIAuth(ws.handleMFAEnroll))
+	mux.HandleFunc("/api/auth/mfa/confirm", ws.requireAPIAuth(ws.handleMFAConfirm))
+	mux.HandleFunc("/api/auth/mfa/disable", ws.requireAPIAuth(ws.handleMFADisable))
+	mux.HandleFunc("/api/auth/mfa/recovery-codes", ws.requireAPIAuth(ws.handleMFARecoveryCodes))
+	mux.HandleFunc("/api/auth/mfa/verify", ws.handleMFAVerifyLogin)
+	mux.HandleFunc("/api/auth/mfa/step-up", ws.requireAPIAuth(ws.handleMFAStepUp))
+	mux.HandleFunc("/api/auth/oidc/status", ws.handleOIDCStatus)
+	mux.HandleFunc("/api/auth/oidc/login", ws.handleOIDCLogin)
+	mux.HandleFunc("/api/auth/oidc/callback", ws.handleOIDCCallback)
+	mux.HandleFunc("/api/auth/oidc/link", ws.requireAPIAuth(ws.handleOIDCLinkStart))
+	mux.HandleFunc("/api/auth/oidc/logout", ws.handleOIDCLogout)
+	mux.HandleFunc("/api/auth/oidc/identities", ws.requireAPIAuth(ws.handleOIDCIdentities))
 
 	// JSON API endpoints that use session auth + RBAC scope. Email
 	// provider/template configuration and sending mail as the system
@@ -418,9 +512,11 @@ func (ws *WebServer) getAllowedOrigins() []string {
 		// Default to common development origins
 		return []string{
 			"http://localhost:5173", // Vite default port
-			"http://127.0.0.1:5173", // Vite may be opened using its configured host
+			"http://127.0.0.1:5173", // Vite accessed through IPv4 loopback
 			"http://localhost:3000", // Common React port
+			"http://127.0.0.1:3000",
 			"http://localhost:8080", // Common development port
+			"http://127.0.0.1:8080",
 		}
 	}
 
@@ -477,7 +573,7 @@ func (ws *WebServer) withMiddleware(next http.Handler) http.Handler {
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-CSRF-Token")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Setup-Token, X-CSRF-Token")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			if r.Method == http.MethodOptions {
@@ -657,6 +753,11 @@ func (ws *WebServer) requireAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 			ws.respondAPIError(w, http.StatusForbidden, "Forbidden: origin check failed")
 			return
 		}
+		if !ws.mfaGateOK(r, session) {
+			w.Header().Set("X-MFA-Enrollment-Required", "true")
+			ws.respondAPIError(w, http.StatusForbidden, "MFA enrollment required for your role")
+			return
+		}
 		ctx := context.WithValue(r.Context(), "session", session)
 		next(w, r.WithContext(ctx))
 	}
@@ -691,7 +792,7 @@ func (ws *WebServer) requireMethodScope(readScope, writeScope string, next http.
 }
 
 // handleAPILogin handles JSON login requests. Rate-limited with
-// per-account + per-IP lockout (auth.LoginGuard), dummy bcrypt for
+// per-account + per-IP persisted lockout (shared state), dummy bcrypt for
 // unknown users, and a generic failure message (no enumeration).
 func (ws *WebServer) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -719,9 +820,7 @@ func (ws *WebServer) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	}
 	account := "admin:" + strings.ToLower(strings.TrimSpace(req.Username))
 	ip := auth.ClientIP(r)
-	if locked, retryAfter := auth.DefaultLoginGuard.Locked(account, ip); locked {
-		w.Header().Set("Retry-After", retryAfterSeconds(retryAfter))
-		ws.respondAPIError(w, http.StatusTooManyRequests, "Too many login attempts; account temporarily locked")
+	if ws.loginLocked(w, r, account, ip, "Too many login attempts; account temporarily locked") {
 		return
 	}
 	user, err := ws.lm.AuthenticateAdmin(r.Context(), req.Username, req.Password)
@@ -739,11 +838,31 @@ func (ws *WebServer) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 				auth.DummyBcryptCompare(req.Password)
 			}
 		}
-		auth.DefaultLoginGuard.RecordFailure(account, ip)
+		ws.recordLoginFailure(r.Context(), account, ip)
 		ws.respondAPIError(w, http.StatusUnauthorized, "Invalid username or password")
 		return
 	}
-	auth.DefaultLoginGuard.RecordSuccess(account, ip)
+	role := ws.roleForUser(user.ID, user.Username)
+	mfaEnabled, err := ws.lm.Auth().MFAEnabled(r.Context(), user.ID)
+	if err != nil {
+		ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	if mfaEnabled {
+		// Password alone never creates a session for MFA accounts:
+		// issue a bound, short-lived challenge instead.
+		token, err := ws.lm.Auth().IssueChallenge(r.Context(), licensing.ChallengePurposeMFALogin,
+			user, licensing.ChallengeBinding(ip, r.UserAgent()), "", 5*time.Minute)
+		if err != nil {
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		ws.respondJSON(w, http.StatusOK, map[string]interface{}{
+			"mfa_required": true, "challenge_token": token, "expires_in": 300,
+		})
+		return
+	}
+	ws.recordLoginSuccess(r.Context(), account, ip)
 	session := ws.CreateSession(user.ID, user.Username)
 	http.SetCookie(w, &http.Cookie{
 		Name: "session_id", Value: session.ID, Path: "/",
@@ -752,6 +871,7 @@ func (ws *WebServer) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	})
 	ws.respondJSON(w, http.StatusOK, map[string]interface{}{
 		"id": user.ID, "username": user.Username, "role": string(session.Role),
+		"mfa_enrollment_required": licensing.MFARequiredForRole(role),
 	})
 }
 
@@ -804,8 +924,11 @@ func (ws *WebServer) handleAPISession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session.Role = role
+	status, _ := ws.lm.Auth().Status(r.Context(), session.UserID, role)
 	ws.respondJSON(w, http.StatusOK, map[string]interface{}{
 		"id": session.UserID, "username": session.Username, "role": string(role),
+		"mfa_verified": session.MFAVerified, "auth_methods": session.AuthMethods,
+		"mfa": status,
 	})
 }
 
@@ -816,12 +939,22 @@ func (ws *WebServer) handleAPISetupRequired(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	required := !ws.hasAdminUser(r.Context())
-	ws.respondJSON(w, http.StatusOK, map[string]bool{"required": required})
+	ws.respondJSON(w, http.StatusOK, map[string]bool{
+		"required":         required,
+		"token_configured": strings.TrimSpace(os.Getenv("LICENSE_SETUP_TOKEN")) != "",
+	})
 }
 
-// handleAPISetup creates the first admin. Creation is serialized (lock +
-// recheck) so only the first request can succeed. No API key is minted.
-// The first admin is assigned the superadmin role.
+// handleAPISetup creates the first admin. Fail-closed: requires the
+// LICENSE_SETUP_TOKEN (header X-Setup-Token or body setup_token),
+// compared in constant time; without a configured token setup is
+// disabled. Creation is serialized (lock + recheck) so concurrent
+// requests cannot both win. No API key is minted. The first admin is
+// assigned the superadmin role.
+// cmd generates a random token on first boot when no admin exists and
+// LICENSE_SETUP_TOKEN is unset, prints it once, and sets it in-process.
+// A storage-level atomic first-admin primitive is still needed for
+// multi-node deployments.
 func (ws *WebServer) handleAPISetup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		ws.respondAPIError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -835,12 +968,26 @@ func (ws *WebServer) handleAPISetup(w http.ResponseWriter, r *http.Request) {
 		ws.respondAPIError(w, http.StatusConflict, "Setup already completed")
 		return
 	}
+	expected := strings.TrimSpace(os.Getenv("LICENSE_SETUP_TOKEN"))
+	if expected == "" {
+		ws.respondAPIError(w, http.StatusServiceUnavailable, "setup is disabled: LICENSE_SETUP_TOKEN is not configured")
+		return
+	}
 	var req struct {
 		Username        string `json:"username"`
 		Password        string `json:"password"`
 		ConfirmPassword string `json:"confirm_password"`
+		SetupToken      string `json:"setup_token"`
 	}
 	if !ws.decodeJSON(w, r, &req) {
+		return
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-Setup-Token"))
+	if provided == "" {
+		provided = strings.TrimSpace(req.SetupToken)
+	}
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+		ws.respondAPIError(w, http.StatusForbidden, "invalid setup token")
 		return
 	}
 	if strings.TrimSpace(req.Username) == "" || req.Password == "" {
@@ -868,6 +1015,9 @@ func (ws *WebServer) handleAPISetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	auth.AssignRole(user.ID, user.Username, auth.RoleSuperadmin)
+	// One-time token: clear it (including a cmd-generated one) so setup
+	// cannot be replayed in this process if admins are later removed.
+	_ = os.Unsetenv("LICENSE_SETUP_TOKEN")
 	session := ws.CreateSession(user.ID, user.Username)
 	http.SetCookie(w, &http.Cookie{
 		Name: "session_id", Value: session.ID, Path: "/",
@@ -876,6 +1026,7 @@ func (ws *WebServer) handleAPISetup(w http.ResponseWriter, r *http.Request) {
 	})
 	ws.respondJSON(w, http.StatusCreated, map[string]interface{}{
 		"id": user.ID, "username": user.Username, "role": string(auth.RoleSuperadmin),
+		"mfa_enrollment_required": licensing.MFARequiredForRole(auth.RoleSuperadmin),
 	})
 }
 

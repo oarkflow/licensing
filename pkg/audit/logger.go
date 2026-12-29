@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Logger is the audit logger interface
@@ -39,7 +42,31 @@ type AuditLogger struct {
 	lastEventHash  string
 	hashMutex      sync.Mutex
 	enableChaining bool // Link events in a chain for tamper detection
+
+	// Rate-limit coalescing (0.3.0): a 429 flood must not become an
+	// audit-write flood (disk amplification by unauthenticated
+	// callers). The first EventAPIRateLimited per key in a window is
+	// stored; repeats are counted and emitted as one summary event
+	// (metadata coalesced_count) when the window rolls over or on
+	// Flush/Close. Security events are never coalesced.
+	coalesceWindow time.Duration
+	coalesceMu     sync.Mutex
+	coalesce       map[string]*coalesceEntry
+	dropped        atomic.Uint64 // non-security events dropped (full buffer / coalesce cap)
+	coalesced      atomic.Uint64 // rate-limit events folded into summaries
 }
+
+type coalesceEntry struct {
+	windowStart time.Time
+	count       int    // repeats folded since the stored first event
+	template    *Event // last event seen, basis for the summary
+}
+
+// maxCoalesceKeys bounds coalescer memory under IP rotation.
+const maxCoalesceKeys = 10000
+
+// DefaultRateLimitCoalesceWindow is used when the config window is 0.
+const DefaultRateLimitCoalesceWindow = 60 * time.Second
 
 // Signer interface for signing audit events
 type Signer interface {
@@ -61,6 +88,10 @@ type AuditLoggerConfig struct {
 	Async          bool
 	BufferSize     int
 	EnableChaining bool // Enable event chaining for tamper detection
+	// RateLimitCoalesceWindow: 0 = DefaultRateLimitCoalesceWindow,
+	// negative = disable coalescing (every 429 stored; not
+	// recommended on public endpoints).
+	RateLimitCoalesceWindow time.Duration
 }
 
 // NewAuditLogger creates a new audit logger
@@ -75,6 +106,10 @@ func NewAuditLogger(config *AuditLoggerConfig) (*AuditLogger, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	coalesceWindow := config.RateLimitCoalesceWindow
+	if coalesceWindow == 0 {
+		coalesceWindow = DefaultRateLimitCoalesceWindow
+	}
 	logger := &AuditLogger{
 		storage:        config.Storage,
 		signer:         config.Signer,
@@ -84,6 +119,8 @@ func NewAuditLogger(config *AuditLoggerConfig) (*AuditLogger, error) {
 		ctx:            ctx,
 		cancel:         cancel,
 		enableChaining: config.EnableChaining,
+		coalesceWindow: coalesceWindow,
+		coalesce:       make(map[string]*coalesceEntry),
 	}
 	if config.EnableChaining {
 		latest, err := config.Storage.Retrieve(context.Background(), &AuditFilter{Limit: 1})
@@ -140,8 +177,122 @@ func (l *AuditLogger) Log(ctx context.Context, event *Event) error {
 		event.Timestamp = time.Now().UTC()
 	}
 
-	// Security events are always synchronous, even in async mode: a
-	// queued-then-lost auth/billing event is a silent audit gap.
+	if event.Type == EventAPIRateLimited && l.coalesceWindow > 0 {
+		if handled, err := l.coalesceRateLimit(ctx, event); handled {
+			return err
+		}
+	}
+	return l.logDirect(ctx, event)
+}
+
+// DroppedEvents counts non-security events dropped under overload
+// (async buffer full or coalescer key cap). Security events are
+// never dropped; their write errors are returned to the caller.
+func (l *AuditLogger) DroppedEvents() uint64 { return l.dropped.Load() }
+
+// CoalescedEvents counts rate-limit events folded into summaries.
+func (l *AuditLogger) CoalescedEvents() uint64 { return l.coalesced.Load() }
+
+func rateLimitCoalesceKey(event *Event) string {
+	bucket, _ := event.Metadata["bucket"].(string)
+	path, _ := event.Metadata["path"].(string)
+	return event.ActorIP + "\x00" + bucket + "\x00" + path
+}
+
+// coalesceRateLimit returns handled=true when the event was folded
+// into a pending summary (or dropped at the key cap). The first
+// event of a window returns handled=false and is stored normally;
+// when a window rolls over, the previous window's summary is stored
+// first so counts are never silently lost.
+func (l *AuditLogger) coalesceRateLimit(ctx context.Context, event *Event) (bool, error) {
+	key := rateLimitCoalesceKey(event)
+	now := event.Timestamp
+	l.coalesceMu.Lock()
+	entry, exists := l.coalesce[key]
+	if exists && now.Before(entry.windowStart.Add(l.coalesceWindow)) {
+		entry.count++
+		entry.template = event
+		l.coalesceMu.Unlock()
+		l.coalesced.Add(1)
+		return true, nil
+	}
+	var summary *Event
+	if exists && entry.count > 0 {
+		summary = coalesceSummary(entry, now)
+	}
+	if !exists && len(l.coalesce) >= maxCoalesceKeys {
+		// Purge expired windows; if still full (IP rotation flood),
+		// drop this non-security event rather than grow unbounded.
+		for k, e := range l.coalesce {
+			if !now.Before(e.windowStart.Add(l.coalesceWindow)) {
+				delete(l.coalesce, k)
+			}
+		}
+		if len(l.coalesce) >= maxCoalesceKeys {
+			l.coalesceMu.Unlock()
+			l.dropped.Add(1)
+			return true, nil
+		}
+	}
+	l.coalesce[key] = &coalesceEntry{windowStart: now, template: event}
+	l.coalesceMu.Unlock()
+	if summary != nil {
+		// Best-effort: a failed summary write must not fail the
+		// request that triggered rollover (non-security event).
+		_ = l.logDirect(ctx, summary)
+	}
+	return false, nil
+}
+
+func coalesceSummary(entry *coalesceEntry, now time.Time) *Event {
+	summary := *entry.template
+	summary.ID = uuid.New().String()
+	summary.Timestamp = now
+	summary.Hash = ""
+	summary.Signature = ""
+	summary.PrevHash = ""
+	summary.Message = fmt.Sprintf("%s (coalesced summary: %d additional rate-limit hits in %s)",
+		entry.template.Message, entry.count, entry.windowStart.Format(time.RFC3339))
+	summary.Metadata = make(map[string]interface{}, len(entry.template.Metadata)+2)
+	for k, v := range entry.template.Metadata {
+		summary.Metadata[k] = v
+	}
+	summary.Metadata["coalesced_count"] = entry.count
+	summary.Metadata["coalesced_window_start"] = entry.windowStart.Format(time.RFC3339)
+	return &summary
+}
+
+// flushCoalescedSummaries stores pending rate-limit summaries.
+func (l *AuditLogger) flushCoalescedSummaries(ctx context.Context) {
+	if l.coalesceWindow <= 0 {
+		return
+	}
+	now := time.Now().UTC()
+	l.coalesceMu.Lock()
+	var summaries []*Event
+	for key, entry := range l.coalesce {
+		if entry.count > 0 {
+			summaries = append(summaries, coalesceSummary(entry, now))
+			entry.count = 0
+		}
+		if !now.Before(entry.windowStart.Add(l.coalesceWindow)) {
+			delete(l.coalesce, key)
+		}
+	}
+	l.coalesceMu.Unlock()
+	for _, summary := range summaries {
+		_ = l.logDirect(ctx, summary)
+	}
+}
+
+// logDirect stores one event, bypassing coalescing. Security events
+// are always synchronous, even in async mode: a queued-then-lost
+// auth/billing event is a silent audit gap, and their errors are
+// returned so callers fail closed. Non-security events are queued;
+// when the queue is full (disk-full / flood) they are dropped and
+// counted instead of blocking or failing the operation — audit
+// backpressure must not turn e.g. login into a 500.
+func (l *AuditLogger) logDirect(ctx context.Context, event *Event) error {
 	if l.async && !IsSecurityEvent(event) {
 		select {
 		case l.eventChan <- event:
@@ -149,11 +300,10 @@ func (l *AuditLogger) Log(ctx context.Context, event *Event) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			// Buffer is full, process synchronously to not lose the event
-			return l.processEvent(ctx, event)
+			l.dropped.Add(1)
+			return nil
 		}
 	}
-
 	return l.processEvent(ctx, event)
 }
 
@@ -438,6 +588,7 @@ func (l *AuditLogger) generateRecommendations(events []*Event, stats *EventStati
 
 // Close closes the audit logger and flushes any pending events
 func (l *AuditLogger) Close() error {
+	l.flushCoalescedSummaries(context.Background())
 	if l.async {
 		l.cancel()
 		l.wg.Wait()
@@ -448,6 +599,7 @@ func (l *AuditLogger) Close() error {
 
 // Flush forces processing of all pending events (useful for async mode)
 func (l *AuditLogger) Flush(ctx context.Context) error {
+	l.flushCoalescedSummaries(ctx)
 	if !l.async {
 		return nil
 	}

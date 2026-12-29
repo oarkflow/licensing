@@ -6,7 +6,7 @@ This document replaces the earlier snapshot that predated SQLite, scoped API key
 
 - Go stored licenses require independently provisioned RSA signing keys. The signed payload controls expiry, product binding is checked, and due online checks have a bounded offline grace period.
 - Go, TypeScript, and PHP offline verification require trusted Ed25519 keys, signed and fresh revocation manifests, device matching, and token expiry. Cached manifests are verified before use.
-- Go 1.27.2 and `golang.org/x/text` 0.39.0 remove the reachable findings from `govulncheck`. The Linux/amd64 distribution build no longer uses a logger that links to a removed Go runtime symbol.
+- Go 1.27.5 and `golang.org/x/text` 0.39.0 remove the reachable findings from `govulncheck`. The Linux/amd64 distribution build no longer uses a logger that links to a removed Go runtime symbol.
 - Production Compose builds the distribution variant, uses a persistent public-key path and file signing provider, and keeps HTTP loopback-bound for TLS termination by a reverse proxy. The distribution guard now uses the hardened local client with an operator-provisioned trust key.
 - CI runs Go tests/vet/scanning, both SDK suites, the web build/typecheck, and a distribution image build.
 

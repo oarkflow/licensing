@@ -1,6 +1,6 @@
-# Quick start (0.2.0) — clean checkout to activated client
+# Quick start (0.3.0) — clean checkout to activated client
 
-Prerequisites: Go 1.27.2 toolchain, Node 18+ with pnpm (admin UI build).
+Prerequisites: Go 1.27.5 toolchain, Node 18+ with pnpm (admin UI build).
 No compliance certification (SOC 2/GDPR/HIPAA/PCI) is claimed; see
 [../SECURITY.md](../SECURITY.md) for limits before any production use.
 
@@ -13,13 +13,11 @@ pnpm install --frozen-lockfile
 pnpm run build        # tsc typecheck + vite build -> dist/
 ```
 
-> Lockfile status (0.2.0): the root `pnpm-lock.yaml` still contains
-> `lovable-tagger@1.3.0`, which was removed from `package.json`, and
-> `sdks/typescript/pnpm-lock.yaml` still lists the removed
-> cross-fetch/tweetnacl dependencies. `--frozen-lockfile` will fail until
-> both lockfiles are regenerated with `pnpm install --lockfile-only`
-> (pnpm/corepack were unavailable in the release-audit environment, so
-> this regeneration is still owed — do not hand-edit the lockfiles).
+> Lockfile status (0.3.0): root and TS-SDK `pnpm-lock.yaml` were regenerated
+> with pnpm 10.34.10 and frozen install verified in a scratch copy
+> (TS SDK: `pnpm install --frozen-lockfile --ignore-workspace`).
+> Production deployment: see `docs/PRODUCTION.md` for optional MFA policy
+> configuration.
 
 ## 2. Start the server (local development, plain HTTP on localhost only)
 
@@ -38,17 +36,22 @@ trust key on restart. Plain HTTP beyond localhost is refused in production.
 
 ## 3. First-run setup
 
-Create the first administrator through `/setup` (assigned the
-**superadmin** role; password at least 12 characters):
+First-admin setup is fail-closed behind a one-time setup token. On first
+boot with no administrator, the server either uses your
+`LICENSE_SETUP_TOKEN` env var or generates a random token and prints it
+exactly once to the console. Create the first administrator (assigned the
+**superadmin** role; password at least 12 characters) with that token:
 
 ```sh
 curl -s -X POST http://127.0.0.1:6601/api/auth/setup \
   -H 'Content-Type: application/json' \
+  -H "X-Setup-Token: <TOKEN_FROM_CONSOLE_OR_ENV>" \
   -d '{"username":"admin","password":"<at-least-12-chars>","confirm_password":"<same>"}'
 ```
 
-Setup closes automatically once the first administrator exists. Then, in
-the admin UI (or API):
+The token is cleared after setup and setup then returns 409. (The admin
+UI `/setup` page must send the same token; if your build's page has no
+token field, use the API call above.) Then, in the admin UI (or API):
 create a **product**, a **plan**, a **client**, and a **license** for that
 client/product. Note the license key, client ID, and customer email.
 `max_devices: 0` is normalized to 1 by the server — never unlimited.

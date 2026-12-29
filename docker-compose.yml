@@ -10,7 +10,7 @@ services:
   licensing:
     build:
       context: .
-    image: licensing-server:0.2.0
+    image: licensing-server:0.3.0
     container_name: licensing-server
     restart: unless-stopped
     ports:
@@ -32,6 +32,10 @@ services:
       - /tmp
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    stop_grace_period: 30s
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:6601/health"]
       interval: 30s

@@ -16,6 +16,7 @@ import { Separator } from '@/components/ui/separator';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 import { Badge } from '@/components/ui/badge';
+import { MfaPanel } from '@/components/auth/MfaPanel';
 
 export function ProfilePage() {
     const { toast } = useToast();
@@ -196,6 +197,18 @@ export function ProfilePage() {
                 </Card>
             </div>
 
+            {new URLSearchParams(window.location.search).has('mfa_enrollment_required') && (
+                <div className="border-l-2 border-destructive bg-muted px-3 py-2 text-xs text-destructive">
+                    Two-factor enrollment is required for your role before using the admin API. Enroll below.
+                </div>
+            )}
+            {new URLSearchParams(window.location.search).get('oidc') === 'linked' && (
+                <div className="border-l-2 border-primary bg-muted px-3 py-2 text-xs">
+                    SSO identity linked to this account.
+                </div>
+            )}
+            <MfaPanel />
+
             <Card className=" rounded-md border">
                 <CardHeader className="flex flex-col gap-2 text-sm text-muted-foreground">
                     <CardTitle className="flex items-center gap-2 text-lg">
@@ -203,7 +216,10 @@ export function ProfilePage() {
                         Session integrity
                     </CardTitle>
                     <CardDescription>
-                        {user?.username} · Logged in device fingerprint refreshed {new Date().toLocaleTimeString()}
+                        {user?.username} · role {user?.role || 'least-privilege (server-assigned)'}
+                        {user?.auth_methods?.length ? ` · signed in via ${user.auth_methods.join('+')}` : ''}
+                        {user?.mfa ? ` · MFA ${user.mfa.enabled ? 'enrolled' : user.mfa.required ? 'enrollment required' : 'not enrolled'}` : ''}
+                        {user?.mfa_verified ? ' · MFA verified this session' : ''}
                     </CardDescription>
                 </CardHeader>
             </Card>

@@ -90,7 +90,7 @@ func sqliteDSN(absPath string) string {
 		"foreign_keys(1)",
 		"journal_mode(WAL)",
 		"synchronous(" + syncMode + ")",
-		"busy_timeout(5000)",
+		fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeoutMS()),
 		"cache_size(-16384)",
 		"wal_autocheckpoint(1000)",
 		"journal_size_limit(67108864)",
@@ -102,6 +102,21 @@ func sqliteDSN(absPath string) string {
 	q.Set("_txlock", "immediate")
 	u := url.URL{Scheme: "file", Path: absPath, RawQuery: q.Encode()}
 	return u.String()
+}
+
+// sqliteBusyTimeoutMS is how long a writer waits for the SQLite
+// write lock before SQLITE_BUSY. Default 10s (multi-process shared
+// file); LICENSE_SERVER_SQLITE_BUSY_TIMEOUT_MS overrides, clamped
+// to [1s, 60s].
+func sqliteBusyTimeoutMS() int {
+	ms := sqliteEnvInt("LICENSE_SERVER_SQLITE_BUSY_TIMEOUT_MS", 10000)
+	if ms < 1000 {
+		ms = 1000
+	}
+	if ms > 60000 {
+		ms = 60000
+	}
+	return ms
 }
 
 func sqliteEnvInt(key string, def int) int {
@@ -1904,53 +1919,104 @@ func (s *SQLiteStorage) ListDeviceTrials(ctx context.Context) ([]*DeviceTrial, e
 
 // ==================== Session Storage Methods ====================
 
-// AdminSession represents a persistent admin session
+// AdminSession represents a persistent admin session. Since 0.3.0
+// the session ID is stored only as its SHA-256 hash (SaveSession /
+// GetSession / DeleteSession hash transparently, so callers keep
+// passing the raw cookie value; ListSessionsByUser returns hashes,
+// which DeleteSession also accepts). MFA state is persisted with the
+// session (schema v3 columns) so validation by another process sees
+// exactly the verification earned at login/step-up. New code should
+// prefer the SharedStateStorage primitives (store_shared.go) for
+// client sessions, refresh rotation, and revocation.
 type AdminSession struct {
-	ID        string
-	UserID    string
-	Username  string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	ID            string
+	UserID        string
+	Username      string
+	CreatedAt     time.Time
+	ExpiresAt     time.Time
+	MFAVerified   bool
+	MFAVerifiedAt time.Time
+	StepUpAt      time.Time
+	AuthMethods   []string // e.g. ["password","totp"], ["oidc"]
 }
 
 // ErrSessionMissing is returned when a session is not found
 var ErrSessionMissing = errors.New("session not found")
 
+const adminSessionColumns = `id, user_id, username, created_at, expires_at,
+	mfa_verified, mfa_verified_at, step_up_at, auth_methods`
+
+func scanAdminSession(scanner interface{ Scan(...any) error }) (*AdminSession, error) {
+	var session AdminSession
+	var createdAt, expiresAt, mfaVerifiedAt, stepUpAt sqliteTimeValue
+	var mfaVerified int
+	var authMethods sql.NullString
+	if err := scanner.Scan(&session.ID, &session.UserID, &session.Username, &createdAt, &expiresAt,
+		&mfaVerified, &mfaVerifiedAt, &stepUpAt, &authMethods); err != nil {
+		return nil, err
+	}
+	session.CreatedAt = createdAt.Time
+	session.ExpiresAt = expiresAt.Time
+	session.MFAVerified = mfaVerified != 0
+	session.MFAVerifiedAt = mfaVerifiedAt.Time
+	session.StepUpAt = stepUpAt.Time
+	if authMethods.Valid && strings.TrimSpace(authMethods.String) != "" {
+		session.AuthMethods = strings.Split(authMethods.String, ",")
+	}
+	return &session, nil
+}
+
+// SaveSession upserts a session (insert at login, update on MFA
+// step-up / enrollment confirm / profile rename).
 func (s *SQLiteStorage) SaveSession(ctx context.Context, session *AdminSession) error {
 	if session == nil {
 		return fmt.Errorf("session is nil")
 	}
-	query := `INSERT INTO sessions (id, user_id, username, created_at, expires_at)
-              VALUES (?, ?, ?, ?, ?)`
+	mfaVerified := 0
+	if session.MFAVerified {
+		mfaVerified = 1
+	}
+	query := `INSERT INTO sessions (id, user_id, username, created_at, expires_at,
+		mfa_verified, mfa_verified_at, step_up_at, auth_methods)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id,
+			username=excluded.username, expires_at=excluded.expires_at,
+			mfa_verified=excluded.mfa_verified,
+			mfa_verified_at=excluded.mfa_verified_at,
+			step_up_at=excluded.step_up_at,
+			auth_methods=excluded.auth_methods`
 	_, err := s.q(ctx).ExecContext(ctx, query,
-		session.ID,
+		HashSharedToken(session.ID),
 		session.UserID,
 		session.Username,
 		session.CreatedAt,
 		session.ExpiresAt,
+		mfaVerified,
+		nullTime(session.MFAVerifiedAt),
+		nullTime(session.StepUpAt),
+		nullString(strings.Join(session.AuthMethods, ",")),
 	)
 	return err
 }
 
 func (s *SQLiteStorage) GetSession(ctx context.Context, sessionID string) (*AdminSession, error) {
-	query := `SELECT id, user_id, username, created_at, expires_at FROM sessions WHERE id = ?`
-	row := s.q(ctx).QueryRowContext(ctx, query, sessionID)
-	var session AdminSession
-	var createdAt, expiresAt sqliteTimeValue
-	if err := row.Scan(&session.ID, &session.UserID, &session.Username, &createdAt, &expiresAt); err != nil {
+	query := `SELECT ` + adminSessionColumns + ` FROM sessions WHERE id = ?`
+	session, err := scanAdminSession(s.q(ctx).QueryRowContext(ctx, query, HashSharedToken(sessionID)))
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrSessionMissing
 		}
 		return nil, err
 	}
-	session.CreatedAt = createdAt.Time
-	session.ExpiresAt = expiresAt.Time
-	return &session, nil
+	session.ID = sessionID // present the raw ID the caller holds, not the hash
+	return session, nil
 }
 
 func (s *SQLiteStorage) DeleteSession(ctx context.Context, sessionID string) error {
-	query := `DELETE FROM sessions WHERE id = ?`
-	_, err := s.q(ctx).ExecContext(ctx, query, sessionID)
+	// Accept both the raw cookie value and the stored hash (as
+	// returned by ListSessionsByUser).
+	query := `DELETE FROM sessions WHERE id = ? OR id = ?`
+	_, err := s.q(ctx).ExecContext(ctx, query, HashSharedToken(sessionID), sessionID)
 	return err
 }
 
@@ -1961,7 +2027,7 @@ func (s *SQLiteStorage) DeleteExpiredSessions(ctx context.Context) error {
 }
 
 func (s *SQLiteStorage) ListSessionsByUser(ctx context.Context, userID string) ([]*AdminSession, error) {
-	query := `SELECT id, user_id, username, created_at, expires_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC`
+	query := `SELECT ` + adminSessionColumns + ` FROM sessions WHERE user_id = ? ORDER BY created_at DESC`
 	rows, err := s.q(ctx).QueryContext(ctx, query, userID)
 	if err != nil {
 		return nil, err
@@ -1969,14 +2035,12 @@ func (s *SQLiteStorage) ListSessionsByUser(ctx context.Context, userID string) (
 	defer rows.Close()
 	var sessions []*AdminSession
 	for rows.Next() {
-		var session AdminSession
-		var createdAt, expiresAt sqliteTimeValue
-		if err := rows.Scan(&session.ID, &session.UserID, &session.Username, &createdAt, &expiresAt); err != nil {
+		session, err := scanAdminSession(rows)
+		if err != nil {
 			return nil, err
 		}
-		session.CreatedAt = createdAt.Time
-		session.ExpiresAt = expiresAt.Time
-		sessions = append(sessions, &session)
+		// ID stays the stored hash here (raw value unknown); DeleteSession accepts it.
+		sessions = append(sessions, session)
 	}
 	return sessions, rows.Err()
 }

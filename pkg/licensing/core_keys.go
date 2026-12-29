@@ -52,10 +52,25 @@ func (lm *LicenseManager) SigningPublicKeyPEM() (string, error) {
 }
 
 // IsSigningKeyRevoked reports whether keyID is in the operator's
-// revoked list for this server.
+// revoked list for this server (env list or the persisted revocation
+// file written by RevokeOnlineSigningKey). A corrupt revocation file
+// fails closed: every key is treated as revoked until it is fixed,
+// rather than silently un-revoking keys.
 func IsSigningKeyRevoked(keyID string) bool {
+	if keyID == "" {
+		return false
+	}
 	for _, id := range strings.Split(os.Getenv(RevokedOnlineSigningKeyIDsEnv), ",") {
-		if strings.TrimSpace(id) == keyID && keyID != "" {
+		if strings.EqualFold(strings.TrimSpace(id), keyID) {
+			return true
+		}
+	}
+	records, err := loadRevokedOnlineKeys()
+	if err != nil {
+		return true
+	}
+	for _, record := range records {
+		if strings.EqualFold(record.KeyID, keyID) {
 			return true
 		}
 	}

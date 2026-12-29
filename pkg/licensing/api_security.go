@@ -177,7 +177,11 @@ func allowedOrigins() []string {
 	if auth.IsProduction() {
 		return nil
 	}
-	return []string{"http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000", "http://localhost:8080"}
+	return []string{
+		"http://localhost:5173", "http://127.0.0.1:5173",
+		"http://localhost:3000", "http://127.0.0.1:3000",
+		"http://localhost:8080", "http://127.0.0.1:8080",
+	}
 }
 
 func originAllowed(origin string) bool {
@@ -613,16 +617,17 @@ func trialCapDays() int {
 
 // --- Session/key revocation --------------------------------------------------
 
-// revokeClientSessionsAndKeys kills every in-memory client session and
-// deletes the client's API keys (ban / password change).
+// revokeClientSessionsAndKeys revokes every persisted client session
+// (visible to other processes sharing the DB) and deletes the
+// client's API keys (ban / password change).
 func (s *Server) revokeClientSessionsAndKeys(ctx context.Context, clientID string) {
-	s.clientSessionsMu.Lock()
-	for _, sess := range s.clientSessions {
-		if sess != nil && sess.ClientID == clientID {
-			sess.Revoked = true
+	if shared, err := s.sharedState(); err == nil {
+		if _, err := shared.RevokeSharedSessionsForSubject(ctx, SharedSessionKindClient, clientID, time.Now().UTC()); err != nil {
+			log.Printf("WARNING: failed to revoke client sessions for %s: %v", clientID, err)
 		}
+	} else {
+		log.Printf("WARNING: cannot revoke client sessions for %s: %v", clientID, err)
 	}
-	s.clientSessionsMu.Unlock()
 	if keys, err := s.lm.ListAPIKeysByClient(ctx, clientID); err == nil {
 		for _, key := range keys {
 			_ = s.lm.DeleteAPIKey(ctx, key.ID)

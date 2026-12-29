@@ -1,4 +1,4 @@
-# Security policy & threat model (0.2.0)
+# Security policy & threat model (0.3.0)
 
 ## What this system does
 
@@ -37,8 +37,15 @@
   release channel; ship current+next during overlap; a compromised signing
   key requires reissuing licenses and shipping new trust keys — deployed
   clients cannot be remotely re-anchored.
+- **Admin MFA/SSO (v0.3.0):** TOTP MFA (required by default for
+  superadmin/billing, recovery codes, step-up for sensitive mutations)
+  and optional OIDC SSO (off unless `LICENSE_OIDC_*` fully configured;
+  partial config fails closed). WebAuthn and SAML are **not** implemented.
+  MFA secrets are envelope-encrypted only when a master key is configured
+  (`LICENSE_SERVER_MASTER_KEY`/`_PASSPHRASE`) — set one.
 - **No compliance certification is claimed** (not SOC 2, GDPR, HIPAA, PCI,
-  ISO 27001). MFA/WebAuthn/OIDC are not implemented. TLS is ≥1.2 in SDKs;
+  ISO 27001), and no external penetration test has been performed.
+  Single-node only (no HA). TLS is ≥1.2 in SDKs;
   certificate pinning is available only as an extra SPKI check on
   licensing-go coupon requests, not as a general guarantee.
 - Activation sends email, client ID, license key, device fingerprint, and

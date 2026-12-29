@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.3.0 — production hardening
+
+- Admin auth: TOTP MFA (required by default for superadmin/billing via
+  `LICENSE_MFA_REQUIRED_ROLES`), recovery codes, step-up verification for
+  sensitive mutations, optional OIDC SSO (`LICENSE_OIDC_*`, fail-closed
+  partial config). WebAuthn/SAML not implemented. Admin UI: MFA
+  enrollment/challenge, SSO button, step-up prompt — all feature-detected
+  so older servers still work. Contract: `docs/AUTH_API_CONTRACT.md`.
+- Release engineering: pnpm lockfiles regenerated (root + TS SDK;
+  frozen install verified), packageManager pinned pnpm@10.34.10,
+  Dockerfile/compose/Makefile/build.sh at 0.3.0 (cap-drop ALL, pids limit,
+  persistent key/audit paths in the data volume, reproducible Go flags
+  `-trimpath -buildvcs=false`), CI adds cross-compile matrix, docker +
+  compose smoke, PHP syntax/tests, SBOM job.
+- Supply chain: `deploy/release/sbom.sh` (offline CycloneDX from
+  go.mod + pnpm locks), `deploy/release/release-manifest.sh`
+  (SHA-256 checksums + manifest), `make sbom|release-manifest|cross-compile`.
+- Docs: `docs/PRODUCTION.md` deployment/runbook guide with honest
+  readiness statement; first-run journey now enrolls real TOTP MFA.
+- Breaking for operators: MFA-required roles must enroll before using the
+  admin API (explicit `LICENSE_MFA_REQUIRED_ROLES=none` opts out);
+  Makefile `build-web` uses pnpm frozen install (npm lockfile is gone).
+- Shared state: client/admin sessions, device challenges, and login
+  lockout persisted in SQLite (schema v3); same-host multi-process
+  revocation/challenge/lockout are consistent (admin cache TTL 5s).
+  Audit rate-limit events coalesced; non-security audit write failure
+  no longer 500s login (security events remain fail-closed).
+- Operator surface: manual mark-paid (`billing:approval` + step-up,
+  approver from actor; legacy pay endpoint hardened to the same flow),
+  gateway config allowlist (`api_base_url`/`api_version`/`mock_capture`,
+  mock refused live/prod, live Stripe host pinned), online signing-key
+  rotation/revocation API + CLI with signed transition/revocation in
+  manifest, revoke-all-admin-sessions.
+- Toolchain: Go 1.27.5 (govulncheck clean; 1.27.2 had 6 reachable
+  stdlib vulnerabilities). Cross-compile matrix linux/darwin/windows
+  verified. PHP SDK v2 envelope decrypt implemented (ext-sodium;
+  execution still unverified where PHP is absent).
+
+
 ## 0.2.0 — trust hardening (breaking)
 
 ### Breaking

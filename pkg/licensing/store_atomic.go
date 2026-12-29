@@ -161,7 +161,15 @@ func (s *SQLiteStorage) WithTx(ctx context.Context, fn func(ctx context.Context)
 	if _, ok := ctx.Value(txContextKey{}).(squealx.SQLTx); ok {
 		return fn(ctx)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// BEGIN IMMEDIATE can surface SQLITE_BUSY under multi-process
+	// writer contention despite busy_timeout; retrying the begin is
+	// safe because fn has not run yet.
+	var tx squealx.SQLTx
+	err := withSQLiteBusyRetry(ctx, func() error {
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		return err
+	})
 	if err != nil {
 		return err
 	}

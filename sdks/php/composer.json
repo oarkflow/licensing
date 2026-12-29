@@ -8,7 +8,8 @@
         "ext-json": "*",
         "ext-openssl": "*",
         "ext-sodium": "*",
-        "phpseclib/phpseclib": "^3.0"
+        "phpseclib/phpseclib": "^3.0",
+        "ext-bcmath": "*"
     },
     "autoload": {
         "psr-4": {
@@ -19,5 +20,5 @@
         "verify-fixtures": "php scripts/verify-fixtures.php",
         "test": "php tests/run.php"
     },
-    "version": "0.2.0"
+    "version": "0.3.0"
 }

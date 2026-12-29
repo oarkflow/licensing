@@ -86,7 +86,7 @@ func (s *Server) verifyCouponClientAuth(r *http.Request, licenseID string, req *
 	if device == nil || !deviceCanVerify(device) {
 		return "", fmt.Errorf("device is not activated for this license")
 	}
-	if err := s.consumeDeviceChallenge(req.DeviceProof, couponProofPurpose); err != nil {
+	if err := s.consumeDeviceChallenge(r.Context(), req.DeviceProof, couponProofPurpose); err != nil {
 		return "", err
 	}
 	proofReq := &ActivationRequest{

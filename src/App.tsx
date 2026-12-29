@@ -8,6 +8,7 @@ import { AuthProvider } from "@/contexts/AuthContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { AppLayout } from "@/components/layout";
 import { RequireRole } from "@/components/layout/RequireRole";
+import { StepUpDialog } from "@/components/auth/StepUpDialog";
 
 // Lazy load all page components
 const DashboardPage = lazy(() => import("@/pages").then(module => ({ default: module.DashboardPage })));
@@ -79,6 +80,7 @@ const App = () => (
     <QueryClientProvider client={queryClient}>
         <ThemeProvider defaultTheme="system" storageKey="secretr-theme">
             <AuthProvider>
+        <StepUpDialog />
                 <TooltipProvider>
                     <Toaster />
                     <Sonner />

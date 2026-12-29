@@ -1,19 +1,33 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate, Navigate } from 'react-router-dom';
 import { Key, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useAuth } from '@/contexts/AuthContext';
+import api from '@/services/api';
+import type { AuthFeatures } from '@/types/api';
 
 export function LoginPage() {
     const navigate = useNavigate();
-    const { login, isAuthenticated, isLoading: authLoading } = useAuth();
+    const { login, completeMfa, isAuthenticated, isLoading: authLoading } = useAuth();
 
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [error, setError] = useState('');
     const [isLoading, setIsLoading] = useState(false);
+    const [challengeId, setChallengeId] = useState<string | null>(null);
+    const [mfaCode, setMfaCode] = useState('');
+    const [features, setFeatures] = useState<AuthFeatures | null>(null);
+
+    useEffect(() => { api.getAuthFeatures().then(setFeatures).catch(() => setFeatures(null)); }, []);
+
+    // OIDC callback landing (server redirects here): ?oidc=mfa_required
+    // means the MFA challenge is in an HttpOnly cookie; ?oidc_error=1 is a
+    // generic SSO failure (no detail leaked by design).
+    const oidcParam = new URLSearchParams(window.location.search).get('oidc');
+    const oidcError = new URLSearchParams(window.location.search).has('oidc_error');
+    const [oidcMfa, setOidcMfa] = useState(oidcParam === 'mfa_required');
 
     if (authLoading) {
         return (
@@ -34,8 +48,10 @@ export function LoginPage() {
 
         try {
             const result = await login({ username, password });
-            if (result.success) {
-                navigate('/');
+            if (result.mfaRequired && result.challengeId) {
+                setChallengeId(result.challengeId);
+            } else if (result.success) {
+                navigate(result.mfaEnrollmentRequired ? '/profile?mfa_enrollment_required=1' : '/');
             } else {
                 setError(result.error || 'Invalid credentials');
             }
@@ -81,6 +97,58 @@ export function LoginPage() {
                         <p className="mt-1 text-xs text-muted-foreground">Use your administrator credentials.</p>
                     </div>
 
+                    {oidcError && !oidcMfa && !challengeId && (
+                        <div className="mb-4 border-l-2 border-destructive bg-muted px-3 py-2 text-xs text-destructive">
+                            SSO sign-in failed. Try again or use your password.
+                        </div>
+                    )}
+                    {oidcMfa ? (
+                    <form onSubmit={async (e) => {
+                        e.preventDefault(); setError(''); setIsLoading(true);
+                        try {
+                            const r = await api.completeMfaCookieChallenge(mfaCode.trim());
+                            if (r.success) { window.location.href = '/'; return; }
+                            setError(r.error || 'Invalid code');
+                        } catch { setError('Invalid code'); }
+                        setIsLoading(false);
+                    }} className="space-y-4">
+                        {error && <div className="border-l-2 border-destructive bg-muted px-3 py-2 text-xs text-destructive">{error}</div>}
+                        <div className="space-y-1.5">
+                            <Label htmlFor="oidc-mfa-code">Authenticator / recovery code</Label>
+                            <Input id="oidc-mfa-code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)}
+                                autoComplete="one-time-code" autoFocus required />
+                        </div>
+                        <Button type="submit" className="w-full" disabled={isLoading}>
+                            {isLoading ? 'Verifying…' : 'Verify and sign in'}
+                        </Button>
+                        <Button type="button" variant="ghost" className="w-full"
+                            onClick={() => { setOidcMfa(false); setMfaCode(''); setError(''); }}>
+                            Back to password sign-in
+                        </Button>
+                    </form>
+                    ) : challengeId ? (
+                    <form onSubmit={async (e) => {
+                        e.preventDefault(); setError(''); setIsLoading(true);
+                        const r = await completeMfa(challengeId, mfaCode.trim());
+                        setIsLoading(false);
+                        if (r.success) navigate('/');
+                        else setError(r.error || 'Invalid code');
+                    }} className="space-y-4">
+                        {error && <div className="border-l-2 border-destructive bg-muted px-3 py-2 text-xs text-destructive">{error}</div>}
+                        <div className="space-y-1.5">
+                            <Label htmlFor="mfa-code">Authenticator / recovery code</Label>
+                            <Input id="mfa-code" value={mfaCode} onChange={(e) => setMfaCode(e.target.value)}
+                                autoComplete="one-time-code" autoFocus required />
+                        </div>
+                        <Button type="submit" className="w-full" disabled={isLoading}>
+                            {isLoading ? 'Verifying…' : 'Verify and sign in'}
+                        </Button>
+                        <Button type="button" variant="ghost" className="w-full"
+                            onClick={() => { setChallengeId(null); setMfaCode(''); setError(''); }}>
+                            Back to password sign-in
+                        </Button>
+                    </form>
+                    ) : (
                     <form onSubmit={handleSubmit} className="space-y-4">
                         {error && (
                             <div className="border-l-2 border-destructive bg-muted px-3 py-2 text-xs text-destructive">
@@ -125,6 +193,18 @@ export function LoginPage() {
                             )}
                         </Button>
                     </form>
+                    )}
+                    {features?.oidc && !challengeId && !oidcMfa && (
+                        <div className="mt-4 space-y-2">
+                            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                <span className="h-px flex-1 bg-border" /> or <span className="h-px flex-1 bg-border" />
+                            </div>
+                            <Button type="button" variant="outline" className="w-full"
+                                onClick={() => { window.location.href = api.oidcLoginURL('/'); }}>
+                                Sign in with {features.oidc_provider_name || 'SSO'}
+                            </Button>
+                        </div>
+                    )}
                 </div>
             </main>
         </div>

@@ -38,17 +38,28 @@ func postWebJSON(handler http.HandlerFunc, path string, body any, headers map[st
 	return rec
 }
 
-// Setup creates the first superadmin without an out-of-band token and mints no API key.
-func TestSetupCreatesFirstAdminWithoutToken(t *testing.T) {
+// P0-3: setup requires the token, creates superadmin, mints no API key.
+func TestSetupRequiresToken(t *testing.T) {
 	ws := newTestWebServer(t)
 	body := map[string]any{"username": "root", "password": "setup-password-123"}
 
-	// Weak passwords remain rejected.
+	t.Setenv("LICENSE_SETUP_TOKEN", "")
+	if rec := postWebJSON(ws.handleAPISetup, "/api/auth/setup", body, nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("setup without configured token must be disabled, got %d", rec.Code)
+	}
+	t.Setenv("LICENSE_SETUP_TOKEN", "s3cret-setup-token")
+	if rec := postWebJSON(ws.handleAPISetup, "/api/auth/setup", body,
+		map[string]string{"X-Setup-Token": "wrong"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("wrong setup token must be 403, got %d", rec.Code)
+	}
+	// Weak password rejected even with token.
 	weak := map[string]any{"username": "root", "password": "short"}
-	if rec := postWebJSON(ws.handleAPISetup, "/api/auth/setup", weak, nil); rec.Code != http.StatusBadRequest {
+	if rec := postWebJSON(ws.handleAPISetup, "/api/auth/setup", weak,
+		map[string]string{"X-Setup-Token": "s3cret-setup-token"}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("weak setup password must be 400, got %d", rec.Code)
 	}
-	rec := postWebJSON(ws.handleAPISetup, "/api/auth/setup", body, nil)
+	rec := postWebJSON(ws.handleAPISetup, "/api/auth/setup", body,
+		map[string]string{"X-Setup-Token": "s3cret-setup-token"})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup with token must succeed, got %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -59,7 +70,8 @@ func TestSetupCreatesFirstAdminWithoutToken(t *testing.T) {
 		t.Fatal("setup must not mint/return an API key")
 	}
 	// Second setup refused.
-	if rec := postWebJSON(ws.handleAPISetup, "/api/auth/setup", body, nil); rec.Code != http.StatusConflict {
+	if rec := postWebJSON(ws.handleAPISetup, "/api/auth/setup", body,
+		map[string]string{"X-Setup-Token": "s3cret-setup-token"}); rec.Code != http.StatusConflict {
 		t.Fatalf("second setup must be 409, got %d", rec.Code)
 	}
 }

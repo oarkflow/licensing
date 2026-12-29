@@ -106,6 +106,7 @@ func TestBillingManagerGeneratesAndPaysRenewalInvoice(t *testing.T) {
 	}
 
 	invoices[0].Metadata["manual_status"] = "paid"
+	invoices[0].Metadata["manual_approved_by"] = "admin-test"
 	if err := storage.UpdateBillingInvoice(ctx, invoices[0]); err != nil {
 		t.Fatalf("UpdateBillingInvoice failed: %v", err)
 	}

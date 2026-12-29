@@ -22,7 +22,7 @@ func (s *Server) handleAppVaultBundleKey(w http.ResponseWriter, r *http.Request)
 		s.respondError(w, http.StatusUnauthorized, "device proof is required")
 		return
 	}
-	if err := s.consumeDeviceChallenge(req.DeviceProof, appVaultProofPurpose); err != nil {
+	if err := s.consumeDeviceChallenge(r.Context(), req.DeviceProof, appVaultProofPurpose); err != nil {
 		s.respondError(w, http.StatusUnauthorized, "device proof challenge verification failed")
 		return
 	}

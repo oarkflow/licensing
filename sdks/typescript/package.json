@@ -1,6 +1,6 @@
 {
     "name": "@oarkflow/licensing-client",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "TypeScript (Node.js) SDK for the device-bound licensing service. Node-only: uses node:fs/node:crypto.",
     "type": "module",
     "main": "dist/index.js",
@@ -34,5 +34,6 @@
     },
     "engines": {
         "node": ">=18"
-    }
+    },
+    "packageManager": "pnpm@10.34.10"
 }

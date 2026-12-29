@@ -153,6 +153,10 @@ func (s *InMemoryStorage) snapshot() *storageSnapshot {
 		EmailVerificationTokens: make(map[string]*EmailVerificationToken, len(s.emailVerificationTokens)),
 		IdempotencyRecords:      make(map[string]*IdempotencyRecord, len(s.idempotencyRecords)),
 		ManifestSerial:          s.manifestSerial,
+		SharedSessions:          make(map[string]*SharedSession, len(s.sharedSessions)),
+		DeviceChallenges:        make(map[string]*DeviceChallengeRecord, len(s.deviceChallenges)),
+		LoginGuardEntries:       make(map[string]*LoginGuardEntry, len(s.loginGuardEntries)),
+		RateBuckets:             make(map[string]*RateBucket, len(s.rateBuckets)),
 	}
 	for id, v := range s.clients {
 		snap.Clients[id] = toSnapshotClient(v)
@@ -261,6 +265,20 @@ func (s *InMemoryStorage) snapshot() *storageSnapshot {
 	}
 	for id, v := range s.idempotencyRecords {
 		snap.IdempotencyRecords[id] = cloneIdempotencyRecord(v)
+	}
+	for id, v := range s.sharedSessions {
+		snap.SharedSessions[id] = cloneSharedSession(v)
+	}
+	for id, v := range s.deviceChallenges {
+		snap.DeviceChallenges[id] = cloneDeviceChallenge(v)
+	}
+	for id, v := range s.loginGuardEntries {
+		clone := *v
+		snap.LoginGuardEntries[id] = &clone
+	}
+	for id, v := range s.rateBuckets {
+		clone := *v
+		snap.RateBuckets[id] = &clone
 	}
 	return snap
 }
@@ -495,6 +513,24 @@ func (s *InMemoryStorage) loadSnapshot(snap *storageSnapshot) {
 		s.idempotencyRecords[id] = cloneIdempotencyRecord(v)
 	}
 	s.manifestSerial = snap.ManifestSerial
+	s.sharedSessions = make(map[string]*SharedSession, len(snap.SharedSessions))
+	for id, v := range snap.SharedSessions {
+		s.sharedSessions[id] = cloneSharedSession(v)
+	}
+	s.deviceChallenges = make(map[string]*DeviceChallengeRecord, len(snap.DeviceChallenges))
+	for id, v := range snap.DeviceChallenges {
+		s.deviceChallenges[id] = cloneDeviceChallenge(v)
+	}
+	s.loginGuardEntries = make(map[string]*LoginGuardEntry, len(snap.LoginGuardEntries))
+	for id, v := range snap.LoginGuardEntries {
+		clone := *v
+		s.loginGuardEntries[id] = &clone
+	}
+	s.rateBuckets = make(map[string]*RateBucket, len(snap.RateBuckets))
+	for id, v := range snap.RateBuckets {
+		clone := *v
+		s.rateBuckets[id] = &clone
+	}
 	// Legacy snapshots have no admin role: the earliest-created account
 	// is the bootstrap superadmin, every other account is admin (the
 	// same resolution pkg/auth used before roles were persisted).

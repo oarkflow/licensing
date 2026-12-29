@@ -49,26 +49,23 @@ type Server struct {
 	webHandler          http.Handler     // Optional web UI handler
 	sessionValidator    SessionValidator // Optional session validator for cookie-based auth
 	emailTemplateLoader *EmailTemplateLoader
-	// In-memory client sessions (for client authentication). Persist via storage in future.
-	clientSessions    map[string]*ClientSession
-	clientSessionsMu  sync.RWMutex
-	deviceChallenges  map[string]*DeviceChallenge
-	deviceChallengeMu sync.Mutex
-	metrics           *serverMetrics
-	auditLogger       *audit.AuditLogger
-	auditIncludePing  bool
-	auditDB           *sql.DB
-	emailQueueCancel  context.CancelFunc
-	emailQueueWG      sync.WaitGroup
-	emailMu           sync.Mutex
-	emailStopped      bool
-	emailStopDone     chan struct{}
-	httpMu            sync.Mutex
-	httpServer        *http.Server
-	shuttingDown      bool
-	healthCacheMu     sync.Mutex
-	healthCacheValue  int
-	healthCacheAt     time.Time
+	// Client sessions, device challenges, and login lockout are
+	// persisted shared state (shared_wiring.go), not process memory.
+	metrics          *serverMetrics
+	auditLogger      *audit.AuditLogger
+	auditIncludePing bool
+	auditDB          *sql.DB
+	emailQueueCancel context.CancelFunc
+	emailQueueWG     sync.WaitGroup
+	emailMu          sync.Mutex
+	emailStopped     bool
+	emailStopDone    chan struct{}
+	httpMu           sync.Mutex
+	httpServer       *http.Server
+	shuttingDown     bool
+	healthCacheMu    sync.Mutex
+	healthCacheValue int
+	healthCacheAt    time.Time
 }
 
 type serverMetrics struct {
@@ -253,13 +250,12 @@ func NewServer(lm *LicenseManager, port string, apiKeys []string, limiter *RateL
 		clientCAPath:        clientCAPath,
 		allowInsecureHTTP:   allowInsecure,
 		emailTemplateLoader: emailTemplateLoader,
-		clientSessions:      map[string]*ClientSession{},
-		deviceChallenges:    map[string]*DeviceChallenge{},
 		metrics:             &serverMetrics{startedAt: time.Now()},
 	}
 	if err := server.initAuditLogger(); err != nil {
 		return nil, err
 	}
+	server.wireAuthAudit()
 	return server, nil
 }
 
@@ -404,6 +400,12 @@ func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 			s.auditUnauthorized(r, requiredScope)
 			return false
 		}
+		if !s.requireSessionMFA(w, r, actor) {
+			return false
+		}
+		if !s.requireStepUp(w, r, actor) {
+			return false
+		}
 		return true
 	}
 	s.respondError(w, http.StatusUnauthorized, "Unauthorized")
@@ -466,8 +468,19 @@ func requiredAdminScope(r *http.Request) string {
 			return "billing:read"
 		}
 		return "billing:approval"
+	case strings.HasPrefix(path, "/api/billing/invoices/") &&
+		(strings.HasSuffix(path, "/manual-mark-paid") || strings.HasSuffix(path, "/pay")):
+		// Manual settlement is an approval action (approver recorded
+		// from the actor), not generic billing write.
+		return "billing:approval"
 	case strings.HasPrefix(path, "/api/billing/"):
 		return "billing:" + verb
+	case strings.HasPrefix(path, "/api/admin/online-signing-key"):
+		// Mutations additionally require superadmin scope in the
+		// handler (requireSuperadminScope).
+		return "signing:" + verb
+	case path == "/api/admin/sessions/revoke-all":
+		return "admin:write"
 	case strings.HasPrefix(path, "/api/admin/signing-keys"):
 		return "signing:" + verb
 	case strings.HasPrefix(path, "/api/admin/audit"):
@@ -1381,72 +1394,18 @@ func (s *Server) handleDeviceChallenge(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, http.StatusBadRequest, "invalid device challenge purpose")
 		return
 	}
-	nonce := make([]byte, 32)
-	if _, err := rand.Read(nonce); err != nil {
+	challenge, err := s.issueDeviceChallenge(r.Context(), purpose)
+	if err != nil {
+		if errors.Is(err, ErrTooManyChallenges) {
+			w.Header().Set("Retry-After", "60")
+			s.respondError(w, http.StatusTooManyRequests, "Too many outstanding device challenges")
+			return
+		}
 		s.respondError(w, http.StatusInternalServerError, "failed to generate device challenge")
 		return
 	}
-	challenge := &DeviceChallenge{
-		ID:        uuid.New().String(),
-		Nonce:     EncodeDeviceProofBytes(nonce),
-		Purpose:   purpose,
-		ExpiresAt: time.Now().Add(5 * time.Minute),
-	}
-	s.deviceChallengeMu.Lock()
-	if s.deviceChallenges == nil {
-		s.deviceChallenges = map[string]*DeviceChallenge{}
-	}
-	now := time.Now()
-	for id, existing := range s.deviceChallenges {
-		if existing == nil || existing.Used || now.After(existing.ExpiresAt) {
-			delete(s.deviceChallenges, id)
-		}
-	}
-	if len(s.deviceChallenges) >= 10000 {
-		s.deviceChallengeMu.Unlock()
-		w.Header().Set("Retry-After", "60")
-		s.respondError(w, http.StatusTooManyRequests, "Too many outstanding device challenges")
-		return
-	}
-	s.deviceChallenges[challenge.ID] = challenge
-	s.deviceChallengeMu.Unlock()
 
 	s.respondJSON(w, http.StatusCreated, challenge)
-}
-
-func (s *Server) consumeDeviceChallenge(proof *DeviceProof, purpose string) error {
-	if proof == nil {
-		return fmt.Errorf("device proof required")
-	}
-	purpose = normalizeDeviceProofPurpose(purpose)
-	if purpose == "" {
-		return fmt.Errorf("invalid device proof purpose")
-	}
-	if normalizeDeviceProofPurpose(proof.Purpose) != purpose {
-		return fmt.Errorf("device proof purpose mismatch")
-	}
-	s.deviceChallengeMu.Lock()
-	defer s.deviceChallengeMu.Unlock()
-	challenge, ok := s.deviceChallenges[strings.TrimSpace(proof.ChallengeID)]
-	if !ok || challenge == nil {
-		return fmt.Errorf("device challenge not found")
-	}
-	if challenge.Used {
-		return fmt.Errorf("device challenge already used")
-	}
-	if time.Now().After(challenge.ExpiresAt) {
-		delete(s.deviceChallenges, challenge.ID)
-		return fmt.Errorf("device challenge expired")
-	}
-	if challenge.Purpose != purpose {
-		return fmt.Errorf("device challenge purpose mismatch")
-	}
-	if challenge.Nonce != strings.TrimSpace(proof.Nonce) {
-		return fmt.Errorf("device challenge nonce mismatch")
-	}
-	challenge.Used = true
-	delete(s.deviceChallenges, challenge.ID)
-	return nil
 }
 
 // withRecover turns handler panics into a generic 500 (never a dropped
@@ -1521,8 +1480,17 @@ func (s *Server) initAuditLogger() error {
 			bufferSize = parsed
 		}
 	}
+	coalesceSeconds := 60
+	if raw := strings.TrimSpace(os.Getenv("LICENSE_SERVER_AUDIT_RATE_LIMIT_COALESCE_SECONDS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			coalesceSeconds = parsed
+		}
+	}
 	logger, err := audit.NewAuditLogger(&audit.AuditLoggerConfig{
 		Storage: storage,
+		// 429 audit events are coalesced (first + summary with count)
+		// so a rate-limit flood cannot amplify into audit disk writes.
+		RateLimitCoalesceWindow: time.Duration(coalesceSeconds) * time.Second,
 		// Async is only a queue for non-security events; security events
 		// are always written synchronously by the logger (fail-closed).
 		Async:          envBoolDefault("LICENSE_SERVER_AUDIT_ASYNC", true),
@@ -1545,11 +1513,16 @@ func (s *Server) auditLog(ctx context.Context, event *audit.Event) {
 	_ = s.auditLogErr(ctx, event)
 }
 
-// auditLogErr writes an audit event and reports failure. Security events
-// are synchronous in the logger; callers performing security-sensitive
-// mutations must check this error and fail the operation closed.
-// A nil logger (audit disabled by env) is itself a failure for security
-// events in production.
+// auditLogErr writes an audit event and reports failure for security
+// events only. Security events are synchronous in the logger; callers
+// performing security-sensitive mutations must check this error and
+// fail the operation closed (disk-full must not silently erase the
+// audit trail of a gateway/key/approval change). Non-security events
+// are best-effort: a failed write is logged and counted in metrics
+// but never fails the operation — audit backpressure/disk-full must
+// not turn e.g. login or a rate-limited request into a 500.
+// A nil logger (audit disabled by env) is itself a failure for
+// security events in production.
 func (s *Server) auditLogErr(ctx context.Context, event *audit.Event) error {
 	if event == nil {
 		return nil
@@ -1565,7 +1538,10 @@ func (s *Server) auditLogErr(ctx context.Context, event *audit.Event) error {
 			s.metrics.auditWriteFailures.Add(1)
 		}
 		log.Printf("failed to write audit event: %v", err)
-		return err
+		if audit.IsSecurityEvent(event) {
+			return err
+		}
+		return nil
 	}
 	return nil
 }
@@ -1635,6 +1611,14 @@ func (s *Server) withAudit(next http.Handler) http.Handler {
 		status := rec.status
 		if status == 0 {
 			status = http.StatusOK
+		}
+		if status == http.StatusTooManyRequests {
+			// A 429 is already represented by the (coalesced)
+			// rate-limit audit event from recordRateLimitHit, or by
+			// the login-lockout failure events that caused the lock.
+			// Logging a second generic event per 429 would let an
+			// unauthenticated flood amplify audit disk writes.
+			return
 		}
 		actorID, actorType := s.resolveAuditActor(r)
 		result := "success"
@@ -1963,7 +1947,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Device-Fingerprint, X-License-Key, X-License-Secure, X-CSRF-Token, Idempotency-Key")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Device-Fingerprint, X-License-Key, X-License-Secure, Idempotency-Key, X-CSRF-Token")
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Access-Control-Max-Age", "600")
 		if r.Method == http.MethodOptions {
@@ -2027,7 +2011,7 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 		s.respondClientError(w, http.StatusBadRequest, err.Error(), transportKey)
 		return
 	}
-	if err := s.consumeDeviceChallenge(req.DeviceProof, DeviceProofPurposeActivate); err != nil {
+	if err := s.consumeDeviceChallenge(r.Context(), req.DeviceProof, DeviceProofPurposeActivate); err != nil {
 		s.respondClientError(w, http.StatusBadRequest, err.Error(), transportKey)
 		return
 	}
@@ -2044,71 +2028,7 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 	s.respondClientJSON(w, http.StatusOK, resp, transportKey)
 }
 
-// --- Client session helpers ---
-func (s *Server) createClientSession(_ context.Context, clientID, ip, ua string) (*ClientSession, error) {
-	s.clientSessionsMu.Lock()
-	defer s.clientSessionsMu.Unlock()
-	sid := uuid.New().String()
-	// Generate refresh token
-	rtb := make([]byte, 32)
-	if _, err := rand.Read(rtb); err != nil {
-		return nil, err
-	}
-	refresh := base64.RawURLEncoding.EncodeToString(rtb)
-	now := time.Now()
-	sess := &ClientSession{
-		ID:           sid,
-		ClientID:     clientID,
-		RefreshToken: refresh,
-		CreatedAt:    now,
-		ExpiresAt:    now.Add(7 * 24 * time.Hour),
-		IPAddress:    ip,
-		UserAgent:    ua,
-	}
-	if s.clientSessions == nil {
-		s.clientSessions = map[string]*ClientSession{}
-	}
-	s.clientSessions[sid] = sess
-	return sess, nil
-}
-
-func (s *Server) getClientSessionByID(sessionID string) (*ClientSession, bool) {
-	s.clientSessionsMu.RLock()
-	defer s.clientSessionsMu.RUnlock()
-	if s.clientSessions == nil {
-		return nil, false
-	}
-	sess, ok := s.clientSessions[sessionID]
-	if !ok || sess == nil {
-		return nil, false
-	}
-	if sess.Revoked || time.Now().After(sess.ExpiresAt) {
-		return nil, false
-	}
-	return sess, true
-}
-
-func (s *Server) findClientSessionByRefreshToken(refresh string) (*ClientSession, bool) {
-	s.clientSessionsMu.RLock()
-	defer s.clientSessionsMu.RUnlock()
-	for _, sess := range s.clientSessions {
-		if sess != nil && sess.RefreshToken == refresh && !sess.Revoked && time.Now().Before(sess.ExpiresAt) {
-			return sess, true
-		}
-	}
-	return nil, false
-}
-
-func (s *Server) revokeClientSession(sessionID string) {
-	s.clientSessionsMu.Lock()
-	defer s.clientSessionsMu.Unlock()
-	if s.clientSessions == nil {
-		return
-	}
-	if s.clientSessions[sessionID] != nil {
-		s.clientSessions[sessionID].Revoked = true
-	}
-}
+// --- Client session helpers: shared_wiring.go (persisted shared state) ---
 
 // getClientFromRequest authenticates a client via client API key,
 // Bearer session, or client_session cookie. Banned and unverified
@@ -2151,13 +2071,13 @@ func (s *Server) getClientFromRequest(r *http.Request) (*Client, *ClientSession,
 	if authHeader == "" {
 		return nil, nil, fmt.Errorf("missing auth token")
 	}
-	if sess, ok := s.getClientSessionByID(authHeader); ok {
+	if sess, ok := s.getClientSessionByID(r.Context(), authHeader); ok {
 		client, err := s.lm.GetClient(r.Context(), sess.ClientID)
 		if err != nil {
 			return nil, nil, err
 		}
 		if !clientUsable(client) {
-			s.revokeClientSession(sess.ID)
+			s.revokeClientSession(r.Context(), sess.ID)
 			return nil, nil, fmt.Errorf("client account is not active")
 		}
 		return client, sess, nil
@@ -2364,7 +2284,13 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request) {
 		account = strings.ToLower(strings.TrimSpace(req.Username))
 	}
 	ip := clientIP(r)
-	if locked, retry := auth.DefaultLoginGuard.Locked("client:"+account, ip); locked {
+	locked, retry, lockErr := LoginLocked(r.Context(), s.lm.Storage(), "client:"+account, ip)
+	if lockErr != nil {
+		// Fail closed: no lockout check, no login attempt.
+		s.respondInternalError(w, "login lockout check", lockErr)
+		return
+	}
+	if locked {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
 		s.respondError(w, http.StatusTooManyRequests, "Too many failed login attempts; try again later")
 		return
@@ -2379,7 +2305,7 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request) {
 		client, lookupErr = s.lm.GetClientByEmail(r.Context(), account)
 	}
 	fail := func() {
-		auth.DefaultLoginGuard.RecordFailure("client:"+account, ip)
+		recordLoginFailureBestEffort(r.Context(), s.lm.Storage(), "client:"+account, ip)
 		if client != nil {
 			client.LoginAttempts++
 			if client.LoginAttempts >= 5 {
@@ -2422,7 +2348,7 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	auth.DefaultLoginGuard.RecordSuccess("client:"+account, ip)
+	recordLoginSuccessBestEffort(r.Context(), s.lm.Storage(), "client:"+account, ip)
 	verified.LoginAttempts = 0
 	verified.AccountLockedUntil = time.Time{}
 	verified.LastLogin = time.Now()
@@ -2450,7 +2376,7 @@ func (s *Server) handleClientLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sess != nil {
-		s.revokeClientSession(sess.ID)
+		s.revokeClientSession(r.Context(), sess.ID)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: "client_session", Value: "", Path: "/", HttpOnly: true,
@@ -2613,24 +2539,30 @@ func (s *Server) handleClientRefresh(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, http.StatusBadRequest, "refresh_token is required")
 		return
 	}
-	oldSess, ok := s.findClientSessionByRefreshToken(req.RefreshToken)
-	if !ok || oldSess == nil {
+	clientID, ok := s.lookupClientSessionByRefresh(r.Context(), req.RefreshToken)
+	if !ok {
 		s.respondError(w, http.StatusUnauthorized, "invalid refresh token")
 		return
 	}
-	if client, err := s.lm.GetClient(r.Context(), oldSess.ClientID); err != nil || !clientUsable(client) {
-		s.revokeClientSession(oldSess.ID)
+	if client, err := s.lm.GetClient(r.Context(), clientID); err != nil || !clientUsable(client) {
+		// Account banned/unverified/gone: revoke all its sessions.
+		if shared, serr := s.sharedState(); serr == nil {
+			_, _ = shared.RevokeSharedSessionsForSubject(r.Context(), SharedSessionKindClient, clientID, time.Now().UTC())
+		}
 		s.respondError(w, http.StatusUnauthorized, "invalid refresh token")
 		return
 	}
-	// Create a new session (rotate)
-	newSess, err := s.createClientSession(r.Context(), oldSess.ClientID, clientIP(r), r.UserAgent())
+	// Atomic rotation: exactly one concurrent refresh wins; replay
+	// of the old refresh token fails here, across processes too.
+	newSess, _, err := s.rotateClientSessionForSubject(r.Context(), req.RefreshToken, clientID, clientIP(r), r.UserAgent())
 	if err != nil {
+		if errors.Is(err, ErrSharedSessionInvalid) {
+			s.respondError(w, http.StatusUnauthorized, "invalid refresh token")
+			return
+		}
 		s.respondError(w, http.StatusInternalServerError, "failed to refresh session")
 		return
 	}
-	// Revoke old session
-	s.revokeClientSession(oldSess.ID)
 	// Return new session details
 	s.setClientSessionCookie(w, r, newSess)
 	client, _ := s.lm.GetClient(r.Context(), newSess.ClientID)
@@ -3024,7 +2956,7 @@ func (s *Server) verifyOfflineValidateDeviceProof(r *http.Request, req *struct {
 	if device == nil || !deviceCanVerify(device) {
 		return fmt.Errorf("device is not trusted for this license")
 	}
-	if err := s.consumeDeviceChallenge(req.DeviceProof, DeviceProofPurposeVerify); err != nil {
+	if err := s.consumeDeviceChallenge(r.Context(), req.DeviceProof, DeviceProofPurposeVerify); err != nil {
 		return err
 	}
 	proofReq := &ActivationRequest{
@@ -3128,7 +3060,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		s.respondClientError(w, http.StatusBadRequest, err.Error(), transportKey)
 		return
 	}
-	if err := s.consumeDeviceChallenge(req.DeviceProof, DeviceProofPurposeVerify); err != nil {
+	if err := s.consumeDeviceChallenge(r.Context(), req.DeviceProof, DeviceProofPurposeVerify); err != nil {
 		s.respondClientError(w, http.StatusBadRequest, err.Error(), transportKey)
 		return
 	}
@@ -3173,7 +3105,7 @@ func (s *Server) handleTrial(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.consumeDeviceChallenge(req.DeviceProof, DeviceProofPurposeTrial); err != nil {
+	if err := s.consumeDeviceChallenge(r.Context(), req.DeviceProof, DeviceProofPurposeTrial); err != nil {
 		s.respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -3975,6 +3907,7 @@ var gatewayConfigAllowlist = map[string]bool{
 	"webhook_signing_secret": true, "signing_secret": true,
 	"checkout_url": true, "setup_url": true, "invoice_url": true,
 	"payment_instructions_url": true, "publishable_key": true,
+	"api_base_url": true, "api_version": true, "mock_capture": true,
 }
 
 type gatewayRequest struct {
@@ -4008,6 +3941,9 @@ func (req *gatewayRequest) validate() error {
 		if !gatewayConfigAllowlist[strings.ToLower(strings.TrimSpace(key))] {
 			return fmt.Errorf("config key %q is not allowed", key)
 		}
+	}
+	if err := validateGatewayConfigValues(req.Config, req.Environment); err != nil {
+		return err
 	}
 	if len(req.Metadata) > 32 {
 		return fmt.Errorf("metadata is limited to 32 entries")
@@ -4059,6 +3995,12 @@ func (s *Server) handleBillingGateways(w http.ResponseWriter, r *http.Request) {
 		gateway.Enabled = req.Enabled != nil && *req.Enabled
 		if gateway.Enabled && gatewayWebhookSecret(gateway) == "" {
 			s.respondError(w, http.StatusBadRequest, "webhook_secret is required to enable a gateway")
+			return
+		}
+		// Re-validate against the final environment (mock_capture and
+		// live api_base_url rules depend on it).
+		if err := validateGatewayConfigValues(gateway.Config, gateway.Environment); err != nil {
+			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := s.lm.Storage().SavePaymentGateway(ctx, gateway); err != nil {
@@ -4158,6 +4100,13 @@ func (s *Server) handleBillingGatewayActions(w http.ResponseWriter, r *http.Requ
 		}
 		if existing.Enabled && gatewayWebhookSecret(existing) == "" {
 			s.respondError(w, http.StatusBadRequest, "webhook_secret is required to enable a gateway")
+			return
+		}
+		// Re-validate the merged record: switching a test gateway with
+		// mock_capture to live (or pointing a live gateway at a
+		// non-Stripe api_base_url) is refused here.
+		if err := validateGatewayConfigValues(existing.Config, existing.Environment); err != nil {
+			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		existing.UpdatedAt = time.Now()
@@ -4282,25 +4231,12 @@ func (s *Server) handleBillingInvoiceActions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	switch parts[1] {
-	case "pay":
-		if r.Method != http.MethodPost {
-			s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
-			return
-		}
-		var req struct {
-			GatewayPaymentIntentID string `json:"gateway_payment_intent_id,omitempty"`
-		}
-		if r.ContentLength != 0 && !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
-			return
-		}
-		if err := s.billingManager().MarkInvoicePaid(ctx, invoiceID, req.GatewayPaymentIntentID); err != nil {
-			s.respondError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.auditLog(ctx, audit.NewEvent(audit.EventBillingPaymentChanged, audit.SeverityInfo, "billing_invoice_paid", "billing invoice marked paid").
-			WithResource(invoiceID, "billing_invoice").WithResult("success"))
-		invoice, _ := s.lm.Storage().GetBillingInvoice(ctx, invoiceID)
-		s.respondJSON(w, http.StatusOK, invoice)
+	case "pay", "manual-mark-paid":
+		// Manual settlement only, approver from the authenticated
+		// actor (billing:approval + step-up MFA via authorizeAdmin).
+		// The legacy "pay" alias no longer accepts a body-supplied
+		// gateway_payment_intent_id.
+		s.handleManualMarkInvoicePaid(w, r, invoiceID)
 	case "attempts":
 		if r.Method != http.MethodGet {
 			s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -5026,6 +4962,9 @@ type gatewayResponse struct {
 var gatewayPublicConfigKeys = map[string]bool{
 	"account_id": true, "publishable_key": true, "checkout_url": true,
 	"setup_url": true, "invoice_url": true, "payment_instructions_url": true,
+	// Non-secret operator config, echoed so the admin UI can show what
+	// is configured; secrets (api_key, webhook_secret, ...) never are.
+	"api_base_url": true, "api_version": true, "mock_capture": true,
 }
 
 func redactPaymentGateways(gateways []*PaymentGatewayConfig) []gatewayResponse {
@@ -6572,6 +6511,9 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/admin/audit/verify", s.handleAuditVerify)
 	mux.HandleFunc("/api/admin/signing-keys", s.handleAdminSigningKeys)
 	mux.HandleFunc("/api/admin/signing-keys/", s.handleAdminSigningKeyActions)
+	mux.HandleFunc("/api/admin/online-signing-key", s.handleOnlineSigningKey)
+	mux.HandleFunc("/api/admin/online-signing-key/", s.handleOnlineSigningKeyActions)
+	mux.HandleFunc("/api/admin/sessions/revoke-all", s.handleRevokeAllAdminSessions)
 	mux.HandleFunc("/api/admin/licenses/provision", s.handleProvisionLicense)
 	mux.HandleFunc("/api/products", s.handleProducts)
 	mux.HandleFunc("/api/products/", s.handleProductActions)

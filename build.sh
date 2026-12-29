@@ -8,7 +8,7 @@ set -euo pipefail
 SERVER_USER="${SERVER_USER:?set SERVER_USER}"
 SERVER_HOST="${SERVER_HOST:?set SERVER_HOST}"
 SERVER_PATH="${SERVER_PATH:?set SERVER_PATH}"
-IMAGE_NAME="${IMAGE_NAME:-licensing-server:0.2.0}"
+IMAGE_NAME="${IMAGE_NAME:-licensing-server:0.3.0}"
 SSH_PORT="${SSH_PORT:-22}"
 CONTAINER_NAME="${CONTAINER_NAME:-licensing-server}"
 TAR_FILE="${TAR_FILE:-licensing-server.tar}"
@@ -38,7 +38,7 @@ docker run -d \
   --name "$CONTAINER_NAME" \
   --restart unless-stopped \
   --read-only --tmpfs /tmp \
-  --security-opt no-new-privileges:true \
+  --security-opt no-new-privileges:true --cap-drop ALL --pids-limit 256 \
   -p "127.0.0.1:${HTTP_PORT}:6601" \
   -e LICENSE_SERVER_HTTP_ADDR=":6601" \
   -e LICENSE_SERVER_STORAGE="sqlite" \

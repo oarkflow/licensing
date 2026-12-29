@@ -68,21 +68,18 @@ final class License
      * @return array{sessionKey:string, license:array<string,mixed>}
      */
     /**
-     * Verify a stored license's v2 envelope signature, then fail closed.
-     *
-     * The 0.2.0 payload is sealed to the enrolled device key
-     * (x25519-hkdf-sha256-aes256gcm). This PHP SDK does not yet implement
-     * Ed25519->X25519 envelope decryption, so after signature verification
-     * it throws an unsupported-envelope error rather than falling back to
-     * the legacy fingerprint-derived key (computable from public data).
-     * Legacy v1 stored licenses are rejected outright. Use the Go or
-     * TypeScript SDK for online activation until PHP envelope support lands.
+     * Verify a stored license's v2 envelope signature and decrypt it
+     * with the enrolled device secret key (Crypto::openDeviceEnvelope).
+     * Without $deviceSecretKey this fails closed after signature
+     * verification — there is no legacy fingerprint-derived fallback
+     * (computable from public data). Legacy v1 stored licenses are
+     * rejected outright. RSA-OAEP envelopes fail closed (see Crypto).
      *
      * @param array<string,mixed> $stored
      * @param string[] $trustedSigningPublicKeysPem
      * @return array{sessionKey:string, license:array<string,mixed>}
      */
-    public static function decrypt(array $stored, string $currentFingerprint, array $trustedSigningPublicKeysPem, bool $allowExpired = false, ?string $expectedProductId = null): array
+    public static function decrypt(array $stored, string $currentFingerprint, array $trustedSigningPublicKeysPem, bool $allowExpired = false, ?string $expectedProductId = null, ?string $deviceSecretKey = null): array
     {
         if ($currentFingerprint === '' || $currentFingerprint !== ($stored['device_fingerprint'] ?? null)) {
             throw new RuntimeException('device fingerprint mismatch - license is tied to different device');
@@ -116,7 +113,35 @@ final class License
         if (!Crypto::verifySignature($preimage, $signature, $publicKeyPem)) {
             throw new RuntimeException('Stored license signature invalid');
         }
-        throw new RuntimeException('unsupported envelope: PHP SDK cannot yet decrypt v2 device-sealed licenses (signature verified); use the Go or TypeScript SDK');
+        if ($deviceSecretKey === null || $deviceSecretKey === '') {
+            throw new RuntimeException('unsupported envelope: v2 device-sealed license requires the enrolled device secret key to decrypt (pass $deviceSecretKey / use Client)');
+        }
+        $decrypted = Crypto::openDeviceEnvelope($envelope, $deviceSecretKey);
+        if (strlen($decrypted) <= 32) {
+            throw new RuntimeException('decrypted payload missing session key');
+        }
+        $sessionKey = substr($decrypted, 0, 32);
+        $license = json_decode(substr($decrypted, 32), true);
+        if (!is_array($license)) {
+            throw new RuntimeException('decrypted license payload is not valid JSON');
+        }
+        if (isset($stored['expires_at'], $license['expires_at'])
+            && strtotime((string)$stored['expires_at']) !== strtotime((string)$license['expires_at'])) {
+            throw new RuntimeException('stored expiry does not match signed license expiry');
+        }
+        $expiresAt = isset($license['expires_at']) ? strtotime((string)$license['expires_at']) : false;
+        if (!$allowExpired && ($expiresAt === false || $expiresAt <= time())) {
+            throw new RuntimeException('license expired');
+        }
+        if (!empty($license['is_revoked'])) {
+            throw new RuntimeException('license revoked'); // allowExpired never waives revocation
+        }
+        if ($expectedProductId !== null && $expectedProductId !== ''
+            && ($license['product_id'] ?? null) !== $expectedProductId) {
+            throw new RuntimeException('license product does not match configured product');
+        }
+        $license['device_fingerprint'] = $stored['device_fingerprint'];
+        return ['sessionKey' => $sessionKey, 'license' => $license];
     }
 
     /** @param string[] $trustedSigningPublicKeysPem */

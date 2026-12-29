@@ -167,7 +167,7 @@ export class LicensingClient {
         try {
             const headers: Record<string, string> = {
                 "Content-Type": "application/json",
-                "User-Agent": `${this.options.appName ?? "typescript-sdk"}/${this.options.appVersion ?? "0.2.0"}`,
+                "User-Agent": `${this.options.appName ?? "typescript-sdk"}/${this.options.appVersion ?? "0.3.0"}`,
             };
             if (this.options.appVersion) {
                 headers["X-App-Version"] = this.options.appVersion;

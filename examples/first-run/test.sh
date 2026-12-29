@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# First-run journey for licensing v0.2.0 (loopback, insecure HTTP explicit).
+# First-run journey for licensing v0.3.0 (loopback, insecure HTTP explicit).
 # Builds the server (or uses $LICENSING_BIN), starts it on 127.0.0.1:$PORT
-# with all state in a temp dir, then: first-admin setup -> login ->
+# with all state in a temp dir, then: setup with one-time token -> login ->
 # product/plan/client/license -> trusted public key -> activate+verify via
 # the licensing-go device-proof example (if ../licensing-go sibling exists)
 # -> trial cap refusal -> forged webhook refusal -> audit-verify.
@@ -26,27 +26,49 @@ export LICENSE_SERVER_AUDIT_DB_PATH="$WORK/audit.db"
 export LICENSE_SERVER_KEY_FILE="$WORK/server_signing_key.pem"
 export LICENSE_SERVER_PUBLIC_KEY_PATH="$WORK/server_public_key.pem"
 mkdir -p "$HOME"
+# No LICENSE_SETUP_TOKEN: server must generate + print one once.
+unset LICENSE_SETUP_TOKEN || true
 echo "== start server on $BASE (loopback, --allow-insecure-http) =="
 "$BIN" server --http-addr "127.0.0.1:$PORT" --allow-insecure-http >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for i in $(seq 1 50); do curl -sf "$BASE/health" >/dev/null && break; sleep 0.2; done
 curl -sf "$BASE/health"; echo " <- health"
+SETUP_TOKEN="$(grep -oE '║  [A-Za-z0-9_-]{40,}  ║' "$WORK/server.log" | head -1 | tr -d '║ ' || true)"
+if [ -z "$SETUP_TOKEN" ]; then echo "FAIL: setup token not printed"; cat "$WORK/server.log"; exit 1; fi
+echo "setup token printed once: yes (${#SETUP_TOKEN} chars)"
 JAR="$WORK/cookies.txt"
 py() { python3 -c "$1"; }
 echo "== setup first admin (superadmin, password >=12) =="
-curl -sf -c "$JAR" -H "Origin: $BASE" -H 'Content-Type: application/json' \
+curl -sf -c "$JAR" -H "Origin: $BASE" -H "X-Setup-Token: $SETUP_TOKEN" -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"admin-password-123","confirm_password":"admin-password-123"}' \
   "$BASE/api/auth/setup" | tee "$WORK/setup.json"; echo
 py "import json;d=json.load(open('$WORK/setup.json'));assert d['role']=='superadmin',d;print('role=superadmin ok')"
 echo "== repeat setup must be refused =="
-CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Origin: $BASE" -H 'Content-Type: application/json' -d '{"username":"evil","password":"evil-password-123"}' "$BASE/api/auth/setup")
-[ "$CODE" = "409" ] || { echo "FAIL repeat setup code=$CODE"; exit 1; }
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Origin: $BASE" -H "X-Setup-Token: $SETUP_TOKEN" -H 'Content-Type: application/json' -d '{"username":"evil","password":"evil-password-123"}' "$BASE/api/auth/setup")
+[ "$CODE" = "409" ] || [ "$CODE" = "403" ] || { echo "FAIL repeat setup code=$CODE"; exit 1; }
 echo "repeat setup refused: $CODE"
 echo "== login + session role =="
 curl -sf -c "$JAR" -H "Origin: $BASE" -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin-password-123"}' "$BASE/api/auth/login" >/dev/null
 curl -sf -b "$JAR" "$BASE/api/auth/session" | tee "$WORK/session.json"; echo
 py "import json;d=json.load(open('$WORK/session.json'));assert d['role']=='superadmin',d;print('session role ok')"
 AUTH=(-b "$JAR" -H "Origin: $BASE" -H 'Content-Type: application/json')
+echo "== MFA enroll (required for superadmin by default; LICENSE_MFA_REQUIRED_ROLES) =="
+# Real TOTP enrollment: secret returned once, confirm with a computed code.
+# Operators who explicitly set LICENSE_MFA_REQUIRED_ROLES=none skip the gate;
+# the default journey proves the required path instead of disabling it.
+curl -sf "${AUTH[@]}" -d '{}' "$BASE/api/auth/mfa/enroll" > "$WORK/mfa-enroll.json"
+TOTP_CODE=$(py "
+import json,base64,hmac,hashlib,struct,time
+secret=json.load(open('$WORK/mfa-enroll.json'))['secret']
+key=base64.b32decode(secret.upper()+'='*((8-len(secret)%8)%8))
+counter=int(time.time())//30
+digest=hmac.new(key,struct.pack('>Q',counter),hashlib.sha1).digest()
+o=digest[-1]&0x0f
+print('%06d'%((struct.unpack('>I',digest[o:o+4])[0]&0x7fffffff)%1000000))")
+curl -sf "${AUTH[@]}" -d "{\"code\":\"$TOTP_CODE\"}" "$BASE/api/auth/mfa/confirm" > "$WORK/mfa-confirm.json"
+py "import json;d=json.load(open('$WORK/mfa-confirm.json'));assert d.get('enabled') and len(d.get('recovery_codes',[]))>=1,d;print('MFA enrolled, recovery codes issued:',len(d['recovery_codes']))"
+curl -sf -b "$JAR" "$BASE/api/auth/mfa/status" | tee "$WORK/mfa-status.json"; echo
+py "import json;d=json.load(open('$WORK/mfa-status.json'));assert d['enabled'] and d['required'],d;print('MFA status ok')"
 echo "== create product/plan/client/license =="
 curl -sf "${AUTH[@]}" -d '{"name":"Demo App","slug":"demo-app"}' "$BASE/api/products" > "$WORK/product.json"
 curl -sf "${AUTH[@]}" -d '{"name":"Pro","slug":"pro","price":1000,"currency":"USD","billing_cycle":"monthly","trial_days":14,"is_active":true}' "$BASE/api/products/demo-app/plans" > "$WORK/plan.json"

@@ -48,7 +48,7 @@ final class Client
         }
         $this->trustedSigningPublicKeysPem = array_values(array_map('strval', $trusted));
         $this->maxOfflineGraceSeconds = (int)($options['max_offline_grace_seconds'] ?? 7 * 86400);
-        $this->appVersion = $this->appVersion === '0.1.0' && !isset($options['app_version']) ? '0.2.0' : $this->appVersion;
+        $this->appVersion = $this->appVersion === '0.1.0' && !isset($options['app_version']) ? '0.3.0' : $this->appVersion;
     }
 
     public function licenseFile(): string
@@ -99,7 +99,7 @@ final class Client
         }
         $stored = self::storedLicenseFromActivationResponse($response, $identity['fingerprint'], $this->trustedSigningPublicKeysPem);
         // Decrypt + expiry/revocation/product check BEFORE persisting.
-        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID);
+        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID, $identity['secret_key']);
         License::checkAndAdvanceClockWatermark($this->configDir);
         $this->saveStoredLicense((string)($options['license_file'] ?? $this->licenseFile), $stored);
         return ['response' => $response, 'stored' => $stored];
@@ -128,7 +128,7 @@ final class Client
         }
         $stored = self::storedLicenseFromActivationResponse($response, $identity['fingerprint'], $this->trustedSigningPublicKeysPem);
         // Decrypt + expiry/revocation/product check BEFORE persisting.
-        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID);
+        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID, $identity['secret_key']);
         License::checkAndAdvanceClockWatermark($this->configDir);
         $this->saveStoredLicense((string)($options['license_file'] ?? $this->licenseFile), $stored);
         return ['response' => $response, 'stored' => $stored];
@@ -146,7 +146,7 @@ final class Client
             throw new RuntimeException('stored license not found or invalid');
         }
         License::checkAndAdvanceClockWatermark($this->configDir);
-        $result = License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID);
+        $result = License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID, $identity['secret_key']);
         $lastCheck = isset($result['license']['last_check_at']) ? strtotime((string)$result['license']['last_check_at']) : false;
         if ($lastCheck !== false && time() - $lastCheck > $this->maxOfflineGraceSeconds && ($result['license']['check_mode'] ?? '') !== 'none') {
             throw new RuntimeException('offline grace exceeded; server verification required');
@@ -176,7 +176,7 @@ final class Client
             throw new RuntimeException((string)($response['message'] ?? 'trial response missing signed license payload; refusing unverified trial'));
         }
         $stored = self::storedLicenseFromActivationResponse($response, $identity['fingerprint'], $this->trustedSigningPublicKeysPem);
-        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $this->productID);
+        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $this->productID, $identity['secret_key']);
         License::checkAndAdvanceClockWatermark($this->configDir);
         $this->saveStoredLicense($this->licenseFile, $stored);
         return ['response' => $response, 'stored' => $stored];
