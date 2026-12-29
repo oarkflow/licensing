@@ -252,7 +252,7 @@ func deriveTransportKeyFixture(fingerprint string, nonce []byte) []byte {
 
 func buildChecksumFiles(fingerprint string, licenseJSON []byte) ([]byte, []byte, error) {
 	checksum := sha256.Sum256(licenseJSON)
-	keyMaterial := checksumKeySalt + fingerprint
+	keyMaterial := "github.com/oarkflow/licensing/client-checksum/v1" + fingerprint // legacy v1 fixture only
 	key := sha256.Sum256([]byte(keyMaterial))
 	nonce := deriveBytes("fixture-checksum-nonce", 12)
 	block, err := aes.NewCipher(key[:])
@@ -264,7 +264,12 @@ func buildChecksumFiles(fingerprint string, licenseJSON []byte) ([]byte, []byte,
 		return nil, nil, err
 	}
 	payload := gcm.Seal(nil, nonce, checksum[:], nil)
-	record := checksumRecord{
+	record := struct {
+		Version   int       `json:"version"`
+		Nonce     string    `json:"nonce"`
+		Payload   string    `json:"payload"`
+		CreatedAt time.Time `json:"created_at"`
+	}{
 		Version:   1,
 		Nonce:     hex.EncodeToString(nonce),
 		Payload:   hex.EncodeToString(payload),

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/smtp"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,6 +30,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/oarkflow/licensing/pkg/audit"
+	"github.com/oarkflow/licensing/pkg/auth"
+	licensingcrypto "github.com/oarkflow/licensing/pkg/crypto"
 	email "github.com/oarkflow/licensing/pkg/email"
 	"github.com/oarkflow/licensing/pkg/utils"
 	_ "modernc.org/sqlite"
@@ -58,6 +60,15 @@ type Server struct {
 	auditDB           *sql.DB
 	emailQueueCancel  context.CancelFunc
 	emailQueueWG      sync.WaitGroup
+	emailMu           sync.Mutex
+	emailStopped      bool
+	emailStopDone     chan struct{}
+	httpMu            sync.Mutex
+	httpServer        *http.Server
+	shuttingDown      bool
+	healthCacheMu     sync.Mutex
+	healthCacheValue  int
+	healthCacheAt     time.Time
 }
 
 type serverMetrics struct {
@@ -86,6 +97,7 @@ type SessionValidator interface {
 type adminUserResponse struct {
 	ID        string    `json:"id"`
 	Username  string    `json:"username"`
+	Role      string    `json:"role,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -157,13 +169,24 @@ func newAPIKeyMetadata(record *APIKeyRecord) apiKeyMetadata {
 	}
 }
 
+// apiKeyOptionsFromRequest validates key-creation input. Defaults are
+// least-privilege (v0.2.0): no scopes requested means licenses:read only
+// (never admin:*), and every key expires (default 90 days, max 365).
+// Granting admin:* is checked against the creator in the handler.
 func apiKeyOptionsFromRequest(req createAPIKeyRequest) (APIKeyOptions, error) {
 	var opts APIKeyOptions
 	opts.Scopes = normalizeStringList(req.Scopes)
 	opts.AllowedIPs = normalizeStringList(req.AllowedIPs)
 	opts.AllowedOrigins = normalizeStringList(req.AllowedOrigins)
 	if len(opts.Scopes) == 0 {
-		opts.Scopes = []string{"admin:*"}
+		opts.Scopes = []string{"licenses:read"}
+	}
+	for i, scope := range opts.Scopes {
+		scope = strings.ToLower(strings.TrimSpace(scope))
+		if !auth.KnownScopes[scope] {
+			return opts, fmt.Errorf("unknown scope %q", scope)
+		}
+		opts.Scopes[i] = scope
 	}
 	for _, raw := range opts.AllowedIPs {
 		if strings.Contains(raw, "/") {
@@ -185,6 +208,15 @@ func apiKeyOptionsFromRequest(req createAPIKeyRequest) (APIKeyOptions, error) {
 	}
 	if req.TTLHours > 0 {
 		opts.ExpiresAt = time.Now().Add(time.Duration(req.TTLHours) * time.Hour)
+	}
+	if opts.ExpiresAt.IsZero() {
+		opts.ExpiresAt = time.Now().Add(90 * 24 * time.Hour)
+	}
+	if !opts.ExpiresAt.After(time.Now()) {
+		return opts, fmt.Errorf("expires_at must be in the future")
+	}
+	if opts.ExpiresAt.After(time.Now().Add(365 * 24 * time.Hour)) {
+		return opts, fmt.Errorf("api key expiry must be within 365 days")
 	}
 	return opts, nil
 }
@@ -242,27 +274,14 @@ func (s *Server) SetSessionValidator(v SessionValidator) {
 	s.sessionValidator = v
 }
 
+// clientIP ignores X-Forwarded-For unless the direct peer is a
+// configured trusted proxy (LICENSE_TRUSTED_PROXIES). See pkg/auth.
 func clientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		parts := strings.Split(forwarded, ",")
-		return strings.TrimSpace(parts[0])
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	return auth.ClientIP(r)
 }
 
 func isSecureRequest(r *http.Request) bool {
-	if r != nil && r.TLS != nil {
-		return true
-	}
-	proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")))
-	return proto == "https"
+	return auth.SecureRequest(r)
 }
 
 func (s *Server) enforceRateLimit(w http.ResponseWriter, r *http.Request) bool {
@@ -271,38 +290,28 @@ func (s *Server) enforceRateLimit(w http.ResponseWriter, r *http.Request) bool {
 	}
 	ip := clientIP(r)
 
-	// Check if this is an authenticated admin session - use higher limits
-	if s.sessionValidator != nil {
-		cookie, err := r.Cookie("session_id")
-		if err == nil && cookie.Value != "" {
-			if _, _, ok := s.sessionValidator.ValidateSession(cookie.Value); ok {
-				// Admin session gets higher rate limits
-				if !s.rateLimiter.AllowAdmin(ip) {
-					s.recordRateLimitHit(r, "admin")
-					s.respondError(w, http.StatusTooManyRequests, "Too many requests")
-					return false
-				}
-				return true
-			}
+	// Authenticated admin (session or scoped API key): per-account bucket
+	// in addition to the IP bucket, so one account cannot hide behind
+	// rotating IPs and one IP cannot exhaust another account's budget.
+	if actor := s.actorFromRequest(r); actor != nil {
+		if allowed, retry := s.rateLimiter.AllowWithRetryAfter("acct:"+actor.UserID, s.rateLimiter.adminMaxReqs); !allowed {
+			s.recordRateLimitHit(r, "admin_account")
+			w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+			s.respondError(w, http.StatusTooManyRequests, "Too many requests")
+			return false
 		}
+		if allowed, retry := s.rateLimiter.AllowWithRetryAfter("admin:"+ip, s.rateLimiter.adminMaxReqs); !allowed {
+			s.recordRateLimitHit(r, "admin")
+			w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+			s.respondError(w, http.StatusTooManyRequests, "Too many requests")
+			return false
+		}
+		return true
 	}
 
-	// Also check API key for higher limits
-	providedKey := strings.TrimSpace(r.Header.Get("X-API-Key"))
-	if providedKey != "" {
-		if _, record, err := s.lm.ValidateAPIKeyRecord(r.Context(), providedKey); err == nil && s.apiKeyAllowedForRequest(record, r, requiredAdminScope(r)) {
-			if !s.rateLimiter.AllowAdmin(ip) {
-				s.recordRateLimitHit(r, "admin_api_key")
-				s.respondError(w, http.StatusTooManyRequests, "Too many requests")
-				return false
-			}
-			return true
-		}
-	}
-
-	// Regular rate limit for unauthenticated requests
 	if !s.allowByRequestClass(ip, r) {
 		s.recordRateLimitHit(r, "default")
+		w.Header().Set("Retry-After", "60")
 		s.respondError(w, http.StatusTooManyRequests, "Too many requests")
 		return false
 	}
@@ -316,6 +325,7 @@ func (s *Server) enforceClientRateLimit(w http.ResponseWriter, r *http.Request) 
 	ip := clientIP(r)
 	if !s.allowByRequestClass(ip, r) {
 		s.recordRateLimitHit(r, "client")
+		w.Header().Set("Retry-After", "60")
 		s.respondClientError(w, http.StatusTooManyRequests, "Too many requests", nil)
 		return false
 	}
@@ -332,8 +342,8 @@ func (s *Server) allowByRequestClass(ip string, r *http.Request) bool {
 		return s.rateLimiter.AllowActivation(ip)
 	case path == "/api/verify":
 		return s.rateLimiter.AllowVerification(ip)
-	case strings.HasPrefix(path, "/api/client/auth/"):
-		return s.rateLimiter.AllowClientAuth(ip)
+	case strings.HasPrefix(path, "/api/client/auth/"), path == "/api/trial", path == "/api/trial/check":
+		return s.rateLimiter.AllowWithLimit("auth:"+ip, s.rateLimiter.clientAuthMaxReqs)
 	default:
 		return s.rateLimiter.Allow(ip)
 	}
@@ -363,136 +373,142 @@ func (s *Server) recordRateLimitHit(r *http.Request, bucket string) {
 	s.auditLog(ctx, event)
 }
 
+// authorizeAdmin authenticates (session role or API-key scopes — one
+// model, see pkg/auth) and authorizes against the scope the route needs.
+// Cookie-authenticated mutations also pass the CSRF Origin check.
 func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	requiredScope := requiredAdminScope(r)
-	// First try API key authentication
-	providedKey := strings.TrimSpace(r.Header.Get("X-API-Key"))
-	if providedKey != "" {
-		if len(s.legacyAPIKeyHashes) > 0 {
-			providedHash := sha256.Sum256([]byte(providedKey))
-			for _, allowed := range s.legacyAPIKeyHashes {
-				if subtle.ConstantTimeCompare(providedHash[:], allowed) == 1 {
-					return true
-				}
+	actor := s.actorFromRequest(r)
+	if actor != nil {
+		if actor.Via == "api_key" {
+			// Key must also satisfy its own IP/origin restrictions, and
+			// empty scopes deny (legacy empty-scope keys no longer pass).
+			record := &APIKeyRecord{ID: actor.KeyID, Scopes: actor.Scopes}
+			if full, err := s.apiKeyRecordByID(r.Context(), actor.KeyID); err == nil && full != nil {
+				record = full
 			}
-		}
-		if _, record, err := s.lm.ValidateAPIKeyRecord(r.Context(), providedKey); err == nil && s.apiKeyAllowedForRequest(record, r, requiredScope) {
+			if !s.apiKeyAllowedForRequest(record, r, requiredScope) {
+				s.respondError(w, http.StatusForbidden, "Forbidden: insufficient scope")
+				s.auditUnauthorized(r, requiredScope)
+				return false
+			}
 			return true
 		}
-	}
-
-	// If Authorization header is present, allow bearer admin API keys as well
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if auth != "" {
-		parts := strings.SplitN(auth, " ", 2)
-		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-			token := strings.TrimSpace(parts[1])
-			if token != "" {
-				if _, record, err := s.lm.ValidateAPIKeyRecord(r.Context(), token); err == nil && s.apiKeyAllowedForRequest(record, r, requiredScope) {
-					return true
-				}
-			}
+		if !auth.ScopesAllow(actor.Scopes, requiredScope) {
+			s.respondError(w, http.StatusForbidden, "Forbidden: insufficient scope")
+			s.auditUnauthorized(r, requiredScope)
+			return false
 		}
-	}
-
-	// Then try session-based authentication (if validator is available)
-	if s.sessionValidator != nil {
-		cookie, err := r.Cookie("session_id")
-		if err == nil && cookie.Value != "" {
-			if _, _, ok := s.sessionValidator.ValidateSession(cookie.Value); ok {
-				return true
-			}
+		if actor.Via == "session" && !csrfCheck(r) {
+			s.respondError(w, http.StatusForbidden, "Forbidden: origin check failed")
+			s.auditUnauthorized(r, requiredScope)
+			return false
 		}
+		return true
 	}
-
 	s.respondError(w, http.StatusUnauthorized, "Unauthorized")
+	s.auditUnauthorized(r, requiredScope)
+	return false
+}
+
+func (s *Server) auditUnauthorized(r *http.Request, requiredScope string) {
 	actorID, actorType := s.resolveAuditActor(r)
 	s.auditLog(r.Context(), audit.NewEvent(audit.EventSecurityUnauthorized, audit.SeverityWarning, "admin_authorize", fmt.Sprintf("unauthorized admin request: %s %s", r.Method, r.URL.Path)).
 		WithActor(actorID, actorType, clientIP(r)).
 		WithResult("failure").
 		WithMetadata("path", r.URL.Path).
 		WithMetadata("required_scope", requiredScope))
-	return false
 }
 
+// apiKeyRecordByID finds a key record by ID via its owner listing.
+// INTEGRATOR: add Storage.GetAPIKeyByID; this scan is O(keys of owner).
+func (s *Server) apiKeyRecordByID(ctx context.Context, keyID string) (*APIKeyRecord, error) {
+	users, err := s.lm.ListAdminUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, user := range users {
+		keys, err := s.lm.Storage().ListAPIKeysByUser(ctx, user.ID)
+		if err != nil {
+			continue
+		}
+		for _, key := range keys {
+			if key.ID == keyID {
+				return key, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("api key not found")
+}
+
+// requiredAdminScope maps every admin route to the scope it needs.
+// Billing, signing-key and admin-user routes have their own scopes —
+// they no longer fall back to generic admin:read/write.
 func requiredAdminScope(r *http.Request) string {
-	if r == nil {
+	if r == nil || r.URL == nil {
 		return "admin:*"
 	}
 	path := strings.TrimSpace(r.URL.Path)
 	method := strings.ToUpper(strings.TrimSpace(r.Method))
-	if method == http.MethodGet || method == http.MethodHead {
-		switch {
-		case strings.HasPrefix(path, "/api/licenses"):
-			return "licenses:read"
-		case strings.HasPrefix(path, "/api/subscriptions"):
-			return "subscriptions:read"
-		case strings.HasPrefix(path, "/api/clients"):
-			return "clients:read"
-		case strings.HasPrefix(path, "/api/products"), strings.HasPrefix(path, "/api/entitlements"):
-			return "catalog:read"
-		case strings.HasPrefix(path, "/api/coupons"):
-			return "coupons:read"
-		case strings.HasPrefix(path, "/api/admin/audit"):
-			return "audit:read"
-		case strings.HasPrefix(path, "/api/admin"):
-			return "admin:read"
-		default:
-			return "admin:read"
-		}
+	read := method == http.MethodGet || method == http.MethodHead
+	verb := "write"
+	if read {
+		verb = "read"
 	}
 	switch {
+	case strings.HasPrefix(path, "/api/billing/gateways"):
+		if read {
+			return "billing:read"
+		}
+		return "billing:gateway"
+	case strings.HasPrefix(path, "/api/billing/approvals"):
+		if read {
+			return "billing:read"
+		}
+		return "billing:approval"
+	case strings.HasPrefix(path, "/api/billing/"):
+		return "billing:" + verb
+	case strings.HasPrefix(path, "/api/admin/signing-keys"):
+		return "signing:" + verb
+	case strings.HasPrefix(path, "/api/admin/audit"):
+		return "audit:read"
+	case strings.HasPrefix(path, "/api/admin/"):
+		return "admin:" + verb
+	case strings.HasPrefix(path, "/api/licenses/offline-token"), strings.HasPrefix(path, "/api/licenses/offline-validate"), strings.HasPrefix(path, "/api/licenses/offline-tokens"), strings.HasPrefix(path, "/api/licenses/offline-logs"):
+		return "licenses:" + verb
 	case strings.HasPrefix(path, "/api/licenses"):
-		return "licenses:write"
-	case strings.HasPrefix(path, "/api/subscriptions"):
-		return "subscriptions:write"
+		return "licenses:" + verb
+	case strings.HasPrefix(path, "/api/subscriptions"), path == "/api/subscribe":
+		return "subscriptions:" + verb
 	case strings.HasPrefix(path, "/api/clients"):
-		return "clients:write"
+		return "clients:" + verb
 	case strings.HasPrefix(path, "/api/products"), strings.HasPrefix(path, "/api/entitlements"):
-		return "catalog:write"
+		return "catalog:" + verb
 	case strings.HasPrefix(path, "/api/coupons"):
-		return "coupons:write"
-	case strings.HasPrefix(path, "/api/admin"):
-		return "admin:write"
+		return "coupons:" + verb
 	default:
-		return "admin:write"
+		return "admin:" + verb
 	}
 }
 
 func scopeMatches(granted, required string) bool {
-	granted = strings.TrimSpace(strings.ToLower(granted))
-	required = strings.TrimSpace(strings.ToLower(required))
-	if granted == "" || required == "" {
-		return false
-	}
-	if granted == "*" || granted == "admin:*" || granted == required {
-		return true
-	}
-	if strings.HasSuffix(granted, ":*") {
-		prefix := strings.TrimSuffix(granted, "*")
-		return strings.HasPrefix(required, prefix)
-	}
-	if strings.HasSuffix(required, ":read") && strings.HasSuffix(granted, ":write") {
-		return strings.TrimSuffix(required, ":read") == strings.TrimSuffix(granted, ":write")
-	}
-	return false
+	return auth.ScopeMatches(granted, required)
 }
 
 func (s *Server) apiKeyAllowedForRequest(record *APIKeyRecord, r *http.Request, requiredScope string) bool {
 	if record == nil {
 		return false
 	}
-	if len(record.Scopes) > 0 {
-		matched := false
-		for _, scope := range record.Scopes {
-			if scopeMatches(scope, requiredScope) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
+	// Empty scopes deny. Expiry is enforced here too (defense in depth;
+	// ValidateAPIKeyRecord also checks it).
+	if len(record.Scopes) == 0 {
+		return false
+	}
+	if !record.ExpiresAt.IsZero() && time.Now().After(record.ExpiresAt) {
+		return false
+	}
+	if !auth.ScopesAllow(record.Scopes, requiredScope) {
+		return false
 	}
 	if len(record.AllowedOrigins) > 0 {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -523,8 +539,7 @@ func (s *Server) apiKeyAllowedForRequest(record *APIKeyRecord, r *http.Request, 
 				continue
 			}
 			if strings.Contains(raw, "/") {
-				_, network, err := net.ParseCIDR(raw)
-				if err == nil && network.Contains(ip) {
+				if _, network, err := net.ParseCIDR(raw); err == nil && network.Contains(ip) {
 					matched = true
 					break
 				}
@@ -542,17 +557,15 @@ func (s *Server) apiKeyAllowedForRequest(record *APIKeyRecord, r *http.Request, 
 	return true
 }
 
+// decodeJSONBody decodes exactly one JSON object with unknown fields
+// rejected (mass-assignment guard) under a size limit.
 func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}, limit int64) bool {
 	body := http.MaxBytesReader(w, r.Body, limit)
 	defer body.Close()
 	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {
-		s.respondError(w, http.StatusBadRequest, "Invalid request body", map[string]interface{}{
-			"expected":         "Valid JSON object",
-			"error_type":       "json_decode_failed",
-			"parse_error":      err.Error(),
-			"suggested_action": "Ensure the request body contains valid JSON",
-		})
+		s.respondError(w, http.StatusBadRequest, "Invalid request body")
 		return false
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
@@ -665,10 +678,12 @@ func (s *Server) EmailTemplateLoader() *EmailTemplateLoader {
 
 // sendEmailNow sends an email immediately using the first active SMTP provider
 func (s *Server) sendEmailNow(ctx context.Context, to, subject, htmlBody, textBody string, attachments []*email.EmailAttachment) (*emailDispatchResult, error) {
-	to = strings.TrimSpace(to)
-	if to == "" {
-		return nil, fmt.Errorf("recipient email is required")
+	validatedTo, err := validateMailbox(to)
+	if err != nil {
+		return nil, err
 	}
+	to = validatedTo
+	subject = sanitizeEmailHeader(subject)
 
 	storage := s.lm.Storage()
 	if storage == nil {
@@ -728,6 +743,15 @@ func (s *Server) sendEmailNow(ctx context.Context, to, subject, htmlBody, textBo
 	if fromEmail == "" {
 		return nil, fmt.Errorf("from_email not configured")
 	}
+	if validatedFrom, err := validateMailbox(fromEmail); err == nil {
+		fromEmail = validatedFrom
+	} else {
+		return nil, fmt.Errorf("from_email is invalid")
+	}
+	fromName = sanitizeEmailHeader(fromName)
+	if port <= 0 || port > 65535 {
+		return nil, fmt.Errorf("SMTP port is invalid")
+	}
 
 	// Build the email message
 	msgID := uuid.New().String()
@@ -773,9 +797,9 @@ func (s *Server) sendEmailNow(ctx context.Context, to, subject, htmlBody, textBo
 		// Attachments
 		for _, att := range attachments {
 			msgBuilder.WriteString(fmt.Sprintf("--%s\r\n", boundary))
-			msgBuilder.WriteString(fmt.Sprintf("Content-Type: %s; name=\"%s\"\r\n", att.ContentType, att.Filename))
+			msgBuilder.WriteString(fmt.Sprintf("Content-Type: %s; name=\"%s\"\r\n", sanitizeEmailHeader(att.ContentType), sanitizeEmailHeader(att.Filename)))
 			msgBuilder.WriteString("Content-Transfer-Encoding: base64\r\n")
-			msgBuilder.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=\"%s\"\r\n\r\n", att.Filename))
+			msgBuilder.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=\"%s\"\r\n\r\n", sanitizeEmailHeader(att.Filename)))
 			msgBuilder.WriteString(base64.StdEncoding.EncodeToString(att.Data))
 			msgBuilder.WriteString("\r\n")
 		}
@@ -804,19 +828,23 @@ func (s *Server) sendEmailNow(ctx context.Context, to, subject, htmlBody, textBo
 		msgBuilder.WriteString(fmt.Sprintf("--%s--\r\n", altBoundary))
 	}
 
-	// Connect to SMTP server
-	addr := fmt.Sprintf("%s:%d", host, port)
-	dialer := &net.Dialer{Timeout: timeout}
-
-	var conn net.Conn
-	if useTLS {
-		tlsCfg := &tls.Config{ServerName: host, InsecureSkipVerify: skipVerify}
-		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	// Connect to SMTP server (egress policy + validated-IP dial).
+	tlsCfg, err := smtpTLSConfig(host, skipVerify)
+	if err != nil {
+		return nil, err
 	}
+	rawConn, err := dialSMTP(ctx, host, port, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("SMTP dial failed: %w", err)
+	}
+	var conn net.Conn = rawConn
+	if useTLS {
+		tlsConn := tls.Client(rawConn, tlsCfg)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			rawConn.Close()
+			return nil, fmt.Errorf("SMTP TLS handshake failed: %w", err)
+		}
+		conn = tlsConn
 	}
 	defer conn.Close()
 
@@ -826,14 +854,19 @@ func (s *Server) sendEmailNow(ctx context.Context, to, subject, htmlBody, textBo
 	}
 	defer client.Close()
 
-	// STARTTLS if needed
+	// STARTTLS is fail-closed when configured: no plaintext fallback,
+	// and credentials are never sent over an unencrypted connection
+	// unless the operator explicitly opted into plaintext SMTP.
 	if !useTLS && startTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			tlsCfg := &tls.Config{ServerName: host, InsecureSkipVerify: skipVerify}
-			if err := client.StartTLS(tlsCfg); err != nil {
-				log.Printf("Warning: STARTTLS failed: %v", err)
-			}
+		if ok, _ := client.Extension("STARTTLS"); !ok {
+			return nil, fmt.Errorf("SMTP server does not advertise STARTTLS")
 		}
+		if err := client.StartTLS(tlsCfg); err != nil {
+			return nil, fmt.Errorf("SMTP STARTTLS failed: %w", err)
+		}
+	}
+	if !useTLS && !startTLS && username != "" && !envBoolDefault("LICENSE_SMTP_ALLOW_PLAINTEXT_AUTH", false) {
+		return nil, fmt.Errorf("refusing to send SMTP credentials without TLS; enable use_tls/start_tls or set LICENSE_SMTP_ALLOW_PLAINTEXT_AUTH=1 for a trusted internal relay")
 	}
 
 	// Auth if credentials provided
@@ -889,8 +922,15 @@ func (s *Server) startEmailQueueWorker() {
 		interval = 15 * time.Second
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	s.emailMu.Lock()
+	if s.emailStopped {
+		s.emailMu.Unlock()
+		cancel()
+		return
+	}
 	s.emailQueueCancel = cancel
 	s.emailQueueWG.Add(1)
+	s.emailMu.Unlock()
 	go func() {
 		defer s.emailQueueWG.Done()
 		ticker := time.NewTicker(interval)
@@ -908,13 +948,93 @@ func (s *Server) startEmailQueueWorker() {
 	}()
 }
 
+// stopEmailQueueWorker is idempotent and concurrency-safe: the first
+// caller cancels and waits, concurrent callers wait for that to finish,
+// and a worker started after stop is refused (see startEmailQueueWorker).
 func (s *Server) stopEmailQueueWorker() {
-	if s.emailQueueCancel == nil {
+	s.emailMu.Lock()
+	if s.emailStopped {
+		done := s.emailStopDone
+		s.emailMu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return
 	}
-	s.emailQueueCancel()
-	s.emailQueueWG.Wait()
+	s.emailStopped = true
+	s.emailStopDone = make(chan struct{})
+	done := s.emailStopDone
+	cancel := s.emailQueueCancel
 	s.emailQueueCancel = nil
+	s.emailMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.emailQueueWG.Wait()
+	close(done)
+}
+
+// Shutdown drains in-flight HTTP requests and stops the email queue
+// worker. It is safe to call before Start (Start then returns nil
+// without serving) and more than once. Audit/email flushing is Flush.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.httpMu.Lock()
+	s.shuttingDown = true
+	srv := s.httpServer
+	s.httpMu.Unlock()
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	}
+	s.stopEmailQueueWorker()
+	return err
+}
+
+// Flush processes one bounded drain of due queued email, stops the
+// email worker, and flushes the audit logger. Call after Shutdown;
+// queued-but-not-due or failed mail stays persisted for the next start
+// (never silently dropped). Safe to call when no worker/audit logger
+// is configured.
+func (s *Server) Flush(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var errs []error
+	if s.lm != nil && s.lm.Storage() != nil && envBoolDefault("LICENSE_SERVER_EMAIL_QUEUE_ENABLED", true) {
+		// Bounded drain: at most 10 batches (each capped by
+		// LICENSE_SERVER_EMAIL_QUEUE_MAX_PER_TICK) or ctx expiry.
+		for i := 0; i < 10 && ctx.Err() == nil; i++ {
+			before := uint64(0)
+			if s.metrics != nil {
+				before = s.metrics.emailQueueSent.Load() + s.metrics.emailQueueFailures.Load() + s.metrics.emailQueueRetries.Load()
+			}
+			s.processQueuedEmailBatch(ctx)
+			if s.metrics == nil {
+				break
+			}
+			after := s.metrics.emailQueueSent.Load() + s.metrics.emailQueueFailures.Load() + s.metrics.emailQueueRetries.Load()
+			if after == before {
+				break // queue empty (or lease failed; logged by batch)
+			}
+		}
+	}
+	s.stopEmailQueueWorker()
+	if s.auditLogger != nil {
+		if err := s.auditLogger.Flush(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("flush audit logger: %w", err))
+		}
+	}
+	// The server owns the audit DB handle it opened in initAuditLogger.
+	if s.auditDB != nil {
+		if err := s.auditDB.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close audit db: %w", err))
+		}
+		s.auditDB = nil
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Server) processQueuedEmailBatch(ctx context.Context) {
@@ -1189,19 +1309,28 @@ func (s *Server) decodeClientJSONBody(w http.ResponseWriter, r *http.Request, ds
 			s.respondClientError(w, http.StatusBadRequest, "Secure payload missing fingerprint or license key", nil)
 			return nil, false
 		}
-		key, err := s.lm.getDeviceTransportKey(r.Context(), licenseKey, fingerprint)
-		if err != nil {
+		// Try current then previous transport key: if a verify response
+		// carrying the rotated key was lost, the client still holds the
+		// previous key and must not desync permanently. The response is
+		// encrypted with whichever key decrypted the request.
+		keys, err := s.lm.getDeviceTransportKeys(r.Context(), licenseKey, fingerprint)
+		if err != nil || len(keys) == 0 {
 			s.respondClientError(w, http.StatusUnauthorized, "Device not authorized for secure transport", nil)
 			return nil, false
 		}
-		transportKey = key
 		var envelope utils.SecureEnvelope
 		if err := json.Unmarshal(payload, &envelope); err != nil {
 			s.respondClientError(w, http.StatusBadRequest, "Invalid secure envelope", nil)
 			return nil, false
 		}
-		payload, err = utils.DecryptEnvelope(transportKey, &envelope)
-		if err != nil {
+		decrypted := false
+		for _, key := range keys {
+			if plain, err := utils.DecryptEnvelope(key, &envelope); err == nil {
+				payload, transportKey, decrypted = plain, key, true
+				break
+			}
+		}
+		if !decrypted {
 			s.respondClientError(w, http.StatusBadRequest, "Failed to decrypt payload", nil)
 			return nil, false
 		}
@@ -1226,6 +1355,10 @@ func normalizeDeviceProofPurpose(purpose string) string {
 		return DeviceProofPurposeVerify
 	case DeviceProofPurposeTrial:
 		return DeviceProofPurposeTrial
+	case appVaultProofPurpose:
+		return appVaultProofPurpose
+	case couponProofPurpose:
+		return couponProofPurpose
 	default:
 		return ""
 	}
@@ -1269,6 +1402,12 @@ func (s *Server) handleDeviceChallenge(w http.ResponseWriter, r *http.Request) {
 			delete(s.deviceChallenges, id)
 		}
 	}
+	if len(s.deviceChallenges) >= 10000 {
+		s.deviceChallengeMu.Unlock()
+		w.Header().Set("Retry-After", "60")
+		s.respondError(w, http.StatusTooManyRequests, "Too many outstanding device challenges")
+		return
+	}
 	s.deviceChallenges[challenge.ID] = challenge
 	s.deviceChallengeMu.Unlock()
 
@@ -1310,6 +1449,20 @@ func (s *Server) consumeDeviceChallenge(proof *DeviceProof, purpose string) erro
 	return nil
 }
 
+// withRecover turns handler panics into a generic 500 (never a dropped
+// connection or a stack trace to the client).
+func (s *Server) withRecover(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				log.Printf("panic recovered %s %s: %v", r.Method, r.URL.Path, recovered)
+				s.respondError(w, http.StatusInternalServerError, "internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
@@ -1348,7 +1501,10 @@ func (s *Server) initAuditLogger() error {
 	if err := os.MkdirAll(filepath.Dir(auditPath), 0o700); err != nil {
 		return fmt.Errorf("create audit directory: %w", err)
 	}
-	db, err := sql.Open("sqlite", auditPath)
+	// WAL + busy_timeout: concurrent servers/tests sharing one audit DB
+	// must wait briefly instead of failing SQLITE_BUSY on init.
+	auditDSN := "file:" + auditPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", auditDSN)
 	if err != nil {
 		return fmt.Errorf("open audit sqlite db: %w", err)
 	}
@@ -1366,10 +1522,13 @@ func (s *Server) initAuditLogger() error {
 		}
 	}
 	logger, err := audit.NewAuditLogger(&audit.AuditLoggerConfig{
-		Storage:        storage,
+		Storage: storage,
+		// Async is only a queue for non-security events; security events
+		// are always written synchronously by the logger (fail-closed).
 		Async:          envBoolDefault("LICENSE_SERVER_AUDIT_ASYNC", true),
 		BufferSize:     bufferSize,
-		EnableChaining: envBoolDefault("LICENSE_SERVER_AUDIT_CHAINING", true),
+		EnableChaining: true, // chaining is not optional in v0.2.0
+		Signer:         auditSignerFromEnv(),
 	})
 	if err != nil {
 		_ = db.Close()
@@ -1383,15 +1542,50 @@ func (s *Server) initAuditLogger() error {
 }
 
 func (s *Server) auditLog(ctx context.Context, event *audit.Event) {
-	if s.auditLogger == nil || event == nil {
-		return
+	_ = s.auditLogErr(ctx, event)
+}
+
+// auditLogErr writes an audit event and reports failure. Security events
+// are synchronous in the logger; callers performing security-sensitive
+// mutations must check this error and fail the operation closed.
+// A nil logger (audit disabled by env) is itself a failure for security
+// events in production.
+func (s *Server) auditLogErr(ctx context.Context, event *audit.Event) error {
+	if event == nil {
+		return nil
+	}
+	if s.auditLogger == nil {
+		if audit.IsSecurityEvent(event) && auth.IsProduction() {
+			return fmt.Errorf("audit logger is disabled; refusing security-sensitive operation in production")
+		}
+		return nil
 	}
 	if err := s.auditLogger.Log(ctx, event); err != nil {
 		if s.metrics != nil {
 			s.metrics.auditWriteFailures.Add(1)
 		}
 		log.Printf("failed to write audit event: %v", err)
+		return err
 	}
+	return nil
+}
+
+// auditSignerFromEnv builds an Ed25519 checkpoint signer from
+// LICENSE_AUDIT_SIGNING_KEY (base64 32-byte seed or 64-byte private key).
+// INTEGRATOR/cmd: provision this key from the same secret store as the
+// license signing key; without it events are hash-chained but unsigned
+// and VerifyChain reports that honestly.
+func auditSignerFromEnv() audit.Signer {
+	raw := strings.TrimSpace(os.Getenv("LICENSE_AUDIT_SIGNING_KEY"))
+	if raw == "" {
+		return nil
+	}
+	signer, err := audit.NewEd25519Signer(raw)
+	if err != nil {
+		log.Printf("WARNING: LICENSE_AUDIT_SIGNING_KEY is invalid (%v); audit events will be unsigned", err)
+		return nil
+	}
+	return signer
 }
 
 func (s *Server) resolveAuditActor(r *http.Request) (string, string) {
@@ -1475,13 +1669,13 @@ func auditClassification(r *http.Request, status int) (audit.EventType, string, 
 	}
 	method := strings.ToUpper(r.Method)
 	path := r.URL.Path
-	if path == "/api/auth/login" {
+	if path == "/api/auth/login" || path == "/api/client/auth/login" {
 		if status >= 400 {
 			return audit.EventAuthFailed, "auth", "auth_login"
 		}
 		return audit.EventAuthLogin, "auth", "auth_login"
 	}
-	if path == "/api/auth/logout" {
+	if path == "/api/auth/logout" || path == "/api/client/auth/logout" {
 		return audit.EventAuthLogout, "auth", "auth_logout"
 	}
 	if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
@@ -1611,14 +1805,20 @@ func metricsEnabled() bool {
 			return false
 		}
 	}
-	env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
-	if env == "prod" || env == "production" {
-		return false
-	}
+	// Enabled by default; access is gated in handleMetrics.
 	return true
 }
 
-func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	// /metrics requires an admin actor or a loopback peer in every
+	// environment (previously unauthenticated outside production).
+	if !auth.IsLoopbackRequest(r) {
+		actor := s.actorFromRequest(r)
+		if actor == nil || !auth.ScopesAllow(actor.Scopes, "audit:read") {
+			s.respondError(w, http.StatusUnauthorized, "Unauthorized")
+			return
+		}
+	}
 	if s.metrics == nil {
 		http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
 		return
@@ -1693,20 +1893,29 @@ type storageHealthChecker interface {
 	HealthCheck(context.Context) error
 }
 
+// sqliteHealthValue caches the storage health result for ~15s so
+// frequent /metrics scrapes never trigger a storage check per scrape
+// (the SQLite HealthCheck additionally caches quick_check itself).
 func (s *Server) sqliteHealthValue() int {
 	if s == nil || s.lm == nil || s.lm.storage == nil {
 		return 0
 	}
-	checker, ok := s.lm.storage.(storageHealthChecker)
-	if !ok {
-		return 0
+	s.healthCacheMu.Lock()
+	defer s.healthCacheMu.Unlock()
+	if !s.healthCacheAt.IsZero() && time.Since(s.healthCacheAt) < 15*time.Second {
+		return s.healthCacheValue
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := checker.HealthCheck(ctx); err != nil {
-		return 0
+	value := 0
+	if checker, ok := s.lm.storage.(storageHealthChecker); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := checker.HealthCheck(ctx); err == nil {
+			value = 1
+		}
+		cancel()
 	}
-	return 1
+	s.healthCacheValue = value
+	s.healthCacheAt = time.Now()
+	return value
 }
 
 func backupMarkerTimestamp() (int64, bool) {
@@ -1722,66 +1931,45 @@ func backupMarkerTimestamp() (int64, bool) {
 }
 
 func (s *Server) getAllowedOrigins() []string {
-	// Get allowed origins from environment variable
-	originsStr := strings.TrimSpace(os.Getenv("LICENSE_SERVER_ALLOWED_ORIGINS"))
-	if originsStr == "" {
-		// Default to common development origins
-		return []string{
-			"http://localhost:5173", // Vite default port
-			"http://localhost:3000", // Common React port
-			"http://localhost:8080", // Common development port
-		}
-	}
-
-	// Parse comma-separated origins
-	origins := strings.Split(originsStr, ",")
-	for i, origin := range origins {
-		origins[i] = strings.TrimSpace(origin)
-	}
-	return origins
+	return allowedOrigins()
 }
 
 func (s *Server) isOriginAllowed(origin string) bool {
-	if origin == "" {
-		return true
-	}
-
-	allowedOrigins := s.getAllowedOrigins()
-	for _, allowedOrigin := range allowedOrigins {
-		if allowedOrigin == origin {
-			return true
-		}
-	}
-	return false
+	return origin != "" && originAllowed(origin)
 }
 
+// withCORS rejects disallowed origins outright (handler not executed)
+// instead of running the mutation without CORS headers. No-Origin
+// requests (non-browser clients) pass without CORS headers; they still
+// need API-key/session auth in the handlers. Vary: Origin always.
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Handle CORS with proper origin handling for credentialed requests
-		origin := r.Header.Get("Origin")
-
-		// If no origin, allow any (for non-browser clients)
+		w.Header().Add("Vary", "Origin")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin == "" {
-			origin = "*"
-		} else if !s.isOriginAllowed(origin) {
-			// If origin is not allowed, don't set CORS headers
 			next.ServeHTTP(w, r)
 			return
 		}
-
-		// Set CORS headers
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Device-Fingerprint, X-License-Key, X-License-Secure, Cookie")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		w.Header().Set("Access-Control-Max-Age", "86400") // 24 hours
-
-		// Handle OPTIONS requests for CORS preflight
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
+		// Same-origin browser requests (the bundled admin UI) are not
+		// cross-origin and always pass; the allowlist governs
+		// cross-origin callers only.
+		sameOrigin := false
+		if parsed, err := url.Parse(origin); err == nil && parsed.Host == r.Host {
+			sameOrigin = true
+		}
+		if !sameOrigin && !s.isOriginAllowed(origin) {
+			s.respondError(w, http.StatusForbidden, "Origin not allowed")
 			return
 		}
-
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Device-Fingerprint, X-License-Key, X-License-Secure, X-CSRF-Token, Idempotency-Key")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -1850,7 +2038,7 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.lm.ActivateLicense(r.Context(), &req)
 	if err != nil {
-		s.respondClientError(w, http.StatusInternalServerError, err.Error(), transportKey)
+		s.respondClientError(w, http.StatusInternalServerError, "internal server error", transportKey)
 		return
 	}
 	s.respondClientJSON(w, http.StatusOK, resp, transportKey)
@@ -1922,51 +2110,71 @@ func (s *Server) revokeClientSession(sessionID string) {
 	}
 }
 
-// getClientFromRequest authenticates a client via Authorization:Bareer <session id>
+// getClientFromRequest authenticates a client via client API key,
+// Bearer session, or client_session cookie. Banned and unverified
+// clients are rejected on every path (sessions and keys included), and
+// expired client keys are refused even though the manager lookup
+// returns them.
 func (s *Server) getClientFromRequest(r *http.Request) (*Client, *ClientSession, error) {
-	// Prefer explicit client API key header
-	providedKey := strings.TrimSpace(r.Header.Get("X-API-Key"))
-	if providedKey != "" {
-		if client, _, err := s.lm.ValidateClientAPIKey(r.Context(), providedKey); err == nil {
-			return client, nil, nil
+	validateKey := func(token string) (*Client, error) {
+		client, record, err := s.lm.ValidateClientAPIKey(r.Context(), token)
+		if err != nil {
+			return nil, err
 		}
+		// v0.2.0: client keys must expire; legacy no-expiry keys deny.
+		if record == nil || record.ExpiresAt.IsZero() || time.Now().After(record.ExpiresAt) {
+			return nil, fmt.Errorf("api key expired")
+		}
+		if !clientUsable(client) {
+			return nil, fmt.Errorf("client account is not active")
+		}
+		return client, nil
+	}
+	if providedKey := strings.TrimSpace(r.Header.Get("X-API-Key")); providedKey != "" {
+		client, err := validateKey(providedKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		return client, nil, nil
 	}
 
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if auth == "" {
-		// try cookie
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if authHeader == "" {
 		cookie, err := r.Cookie("client_session")
 		if err != nil || cookie.Value == "" {
 			return nil, nil, fmt.Errorf("missing auth")
 		}
-		auth = cookie.Value
-	} else {
-		// Expect: Bearer <token>
-		parts := strings.SplitN(auth, " ", 2)
-		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-			auth = parts[1]
-		}
+		authHeader = cookie.Value
+	} else if parts := strings.SplitN(authHeader, " ", 2); len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		authHeader = strings.TrimSpace(parts[1])
 	}
-	if auth == "" {
+	if authHeader == "" {
 		return nil, nil, fmt.Errorf("missing auth token")
 	}
-	// Try to interpret the auth token as a client session ID first; if that fails, try it as a client API key.
-	sess, ok := s.getClientSessionByID(auth)
-	if ok {
+	if sess, ok := s.getClientSessionByID(authHeader); ok {
 		client, err := s.lm.GetClient(r.Context(), sess.ClientID)
 		if err != nil {
 			return nil, nil, err
 		}
+		if !clientUsable(client) {
+			s.revokeClientSession(sess.ID)
+			return nil, nil, fmt.Errorf("client account is not active")
+		}
 		return client, sess, nil
 	}
-	// Try API key as fallback
-	if client, _, err := s.lm.ValidateClientAPIKey(r.Context(), auth); err == nil {
-		return client, nil, nil
+	client, err := validateKey(authHeader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid or expired session")
 	}
-	return nil, nil, fmt.Errorf("invalid or expired session")
+	return client, nil, nil
 }
 
 // --- Client auth handlers ---
+// handleClientRegister creates an UNVERIFIED client and mails a
+// verification token. No session is issued: unverified accounts cannot
+// log in or transact, which also neutralizes account pre-hijacking (an
+// attacker registering someone else's email gains nothing; the mailbox
+// owner verifies and sets the password via the token).
 func (s *Server) handleClientRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -1985,29 +2193,156 @@ func (s *Server) handleClientRegister(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
 		return
 	}
-	if req.Email == "" || req.Password == "" {
+	emailAddr := strings.ToLower(strings.TrimSpace(req.Email))
+	if emailAddr == "" || req.Password == "" {
 		s.respondError(w, http.StatusBadRequest, "email and password are required")
 		return
 	}
-	// Create client with password
-	client, err := s.lm.CreateClientWithPassword(r.Context(), strings.TrimSpace(req.Email), req.Password, strings.TrimSpace(req.Username), req.Name, req.Company)
-	if err != nil {
+	if err := auth.ValidatePassword(req.Password); err != nil {
 		s.respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Create session for the newly registered client
-	cp := clientIP(r)
-	sess, err := s.createClientSession(r.Context(), client.ID, cp, r.UserAgent())
-	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, "failed to create session")
+	// Uniform response whether or not the email already exists, so
+	// registration cannot enumerate accounts. An existing unverified
+	// account simply gets a fresh verification token.
+	if existing, err := s.lm.GetClientByEmail(r.Context(), emailAddr); err == nil && existing != nil {
+		resp := map[string]interface{}{
+			"verification_required": true,
+			"message":               "If this email can be registered, a verification link has been sent.",
+		}
+		if existing.Status == ClientStatusUnverified {
+			if devExposeVerificationToken() {
+				if token, err := s.issueVerificationToken(r.Context(), existing); err == nil {
+					resp["dev_verification_token"] = token
+				}
+			} else {
+				_ = s.sendVerificationEmail(r.Context(), existing)
+			}
+		}
+		s.respondJSON(w, http.StatusAccepted, resp)
 		return
 	}
-	// Set cookie
-	http.SetCookie(w, &http.Cookie{Name: "client_session", Value: sess.ID, Path: "/", HttpOnly: true, Secure: isSecureRequest(r), Expires: sess.ExpiresAt})
-	// Return client with session info
-	s.respondJSON(w, http.StatusCreated, map[string]interface{}{"client": client, "session": sess})
+	client, err := s.lm.CreateClientWithPassword(r.Context(), emailAddr, req.Password, strings.TrimSpace(req.Username), req.Name, req.Company)
+	if err != nil {
+		s.respondJSON(w, http.StatusAccepted, map[string]interface{}{
+			"verification_required": true,
+			"message":               "If this email can be registered, a verification link has been sent.",
+		})
+		return
+	}
+	client.Status = ClientStatusUnverified
+	client.UpdatedAt = time.Now()
+	if err := s.lm.Storage().UpdateClient(r.Context(), client); err != nil {
+		s.respondInternalError(w, "mark client unverified", err)
+		return
+	}
+	resp := map[string]interface{}{
+		"verification_required": true,
+		"message":               "If this email can be registered, a verification link has been sent.",
+	}
+	if devExposeVerificationToken() {
+		if token, err := s.issueVerificationToken(r.Context(), client); err == nil {
+			resp["dev_verification_token"] = token
+		}
+	} else {
+		_ = s.sendVerificationEmail(r.Context(), client)
+	}
+	s.respondJSON(w, http.StatusAccepted, resp)
 }
 
+// handleClientVerifyEmail consumes a verification token, activates the
+// account, and optionally sets a new password (the pre-hijack defense:
+// whoever controls the mailbox controls the password).
+func (s *Server) handleClientVerifyEmail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	if !s.enforceRateLimit(w, r) {
+		return
+	}
+	var req struct {
+		Token       string `json:"token"`
+		NewPassword string `json:"new_password,omitempty"`
+	}
+	if !s.decodeJSONBody(w, r, &req, maxActivationPayloadBytes) {
+		return
+	}
+	clientID, ok := s.consumeVerificationToken(r.Context(), req.Token)
+	if !ok {
+		s.respondError(w, http.StatusBadRequest, "invalid or expired verification token")
+		return
+	}
+	client, err := s.lm.GetClient(r.Context(), clientID)
+	if err != nil || client == nil {
+		s.respondError(w, http.StatusBadRequest, "invalid or expired verification token")
+		return
+	}
+	if client.Status == ClientStatusBanned {
+		s.respondError(w, http.StatusForbidden, "account is banned")
+		return
+	}
+	if req.NewPassword != "" {
+		if err := auth.ValidatePassword(req.NewPassword); err != nil {
+			s.respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		hash, err := hashClientPassword(req.NewPassword)
+		if err != nil {
+			s.respondInternalError(w, "hash client password", err)
+			return
+		}
+		client.PasswordHash = hash
+		// Password set via mailbox token: kill any sessions/keys an
+		// attacker may have created pre-verification.
+		s.revokeClientSessionsAndKeys(r.Context(), client.ID)
+	}
+	client.Status = ClientStatusActive
+	client.LoginAttempts = 0
+	client.AccountLockedUntil = time.Time{}
+	client.UpdatedAt = time.Now()
+	if err := s.lm.Storage().UpdateClient(r.Context(), client); err != nil {
+		s.respondInternalError(w, "activate verified client", err)
+		return
+	}
+	s.respondJSON(w, http.StatusOK, map[string]interface{}{"verified": true, "client": newClientResponse(client)})
+}
+
+// handleClientResendVerification re-mails a verification token with a
+// uniform response (no enumeration).
+func (s *Server) handleClientResendVerification(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	if !s.enforceRateLimit(w, r) {
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+	}
+	if !s.decodeJSONBody(w, r, &req, maxActivationPayloadBytes) {
+		return
+	}
+	if client, err := s.lm.GetClientByEmail(r.Context(), strings.ToLower(strings.TrimSpace(req.Email))); err == nil && client != nil && client.Status == ClientStatusUnverified {
+		_ = s.sendVerificationEmail(r.Context(), client)
+	}
+	s.respondJSON(w, http.StatusAccepted, map[string]interface{}{
+		"message": "If this email needs verification, a link has been sent.",
+	})
+}
+
+func (s *Server) setClientSessionCookie(w http.ResponseWriter, r *http.Request, sess *ClientSession) {
+	http.SetCookie(w, &http.Cookie{
+		Name: "client_session", Value: sess.ID, Path: "/",
+		HttpOnly: true, Secure: isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode, Expires: sess.ExpiresAt,
+	})
+}
+
+// handleClientLogin enforces lockout (per-account + per-IP, persisted on
+// the client record), banned/unverified rejection, and constant-shape
+// failures with a dummy bcrypt compare for unknown accounts.
 func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -2024,27 +2359,86 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeJSONBody(w, r, &req, maxActivationPayloadBytes) {
 		return
 	}
-	client, err := func() (*Client, error) {
+	account := strings.ToLower(strings.TrimSpace(req.Email))
+	if account == "" {
+		account = strings.ToLower(strings.TrimSpace(req.Username))
+	}
+	ip := clientIP(r)
+	if locked, retry := auth.DefaultLoginGuard.Locked("client:"+account, ip); locked {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		s.respondError(w, http.StatusTooManyRequests, "Too many failed login attempts; try again later")
+		return
+	}
+	// Resolve the account first so lockout/ban/verification state and
+	// timing are uniform.
+	var client *Client
+	var lookupErr error
+	if strings.TrimSpace(req.Username) != "" {
+		client, lookupErr = s.lm.GetClientByUsername(r.Context(), strings.TrimSpace(req.Username))
+	} else {
+		client, lookupErr = s.lm.GetClientByEmail(r.Context(), account)
+	}
+	fail := func() {
+		auth.DefaultLoginGuard.RecordFailure("client:"+account, ip)
+		if client != nil {
+			client.LoginAttempts++
+			if client.LoginAttempts >= 5 {
+				client.AccountLockedUntil = time.Now().Add(15 * time.Minute)
+			}
+			client.UpdatedAt = time.Now()
+			_ = s.lm.Storage().UpdateClient(r.Context(), client)
+		}
+		s.auditLog(r.Context(), audit.NewEvent(audit.EventAuthFailed, audit.SeverityWarning, "client_login", "client login failed").
+			WithActor(account, "client", ip).WithResult("failure"))
+		s.respondError(w, http.StatusUnauthorized, "invalid credentials")
+	}
+	if lookupErr != nil || client == nil || len(client.PasswordHash) == 0 {
+		auth.DummyBcryptCompare(req.Password)
+		fail()
+		return
+	}
+	if !client.AccountLockedUntil.IsZero() && time.Now().Before(client.AccountLockedUntil) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(time.Until(client.AccountLockedUntil).Seconds())+1))
+		s.respondError(w, http.StatusTooManyRequests, "Too many failed login attempts; try again later")
+		return
+	}
+	verified, err := func() (*Client, error) {
 		if strings.TrimSpace(req.Username) != "" {
 			return s.lm.VerifyClientPasswordByUsername(r.Context(), strings.TrimSpace(req.Username), req.Password)
 		}
-		return s.lm.VerifyClientPassword(r.Context(), strings.TrimSpace(req.Email), req.Password)
+		return s.lm.VerifyClientPassword(r.Context(), account, req.Password)
 	}()
-	if err != nil {
-		s.respondError(w, http.StatusUnauthorized, "invalid credentials")
+	if err != nil || verified == nil {
+		fail()
 		return
 	}
-	cp := clientIP(r)
-	sess, err := s.createClientSession(r.Context(), client.ID, cp, r.UserAgent())
-	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, "failed to create session")
+	if !clientUsable(verified) {
+		// Correct password but banned/unverified: say so plainly (the
+		// caller proved credential knowledge; this is not enumeration).
+		if verified.Status == ClientStatusUnverified {
+			s.respondError(w, http.StatusForbidden, "email verification required")
+		} else {
+			s.respondError(w, http.StatusForbidden, "account is not active")
+		}
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "client_session", Value: sess.ID, Path: "/", HttpOnly: true, Secure: isSecureRequest(r), Expires: sess.ExpiresAt})
-	// Response includes a refresh token that can be used by the client (if desired)
-	s.respondJSON(w, http.StatusOK, map[string]interface{}{"client": client, "session": sess})
+	auth.DefaultLoginGuard.RecordSuccess("client:"+account, ip)
+	verified.LoginAttempts = 0
+	verified.AccountLockedUntil = time.Time{}
+	verified.LastLogin = time.Now()
+	verified.UpdatedAt = time.Now()
+	_ = s.lm.Storage().UpdateClient(r.Context(), verified)
+	sess, err := s.createClientSession(r.Context(), verified.ID, ip, r.UserAgent())
+	if err != nil {
+		s.respondInternalError(w, "create client session", err)
+		return
+	}
+	s.setClientSessionCookie(w, r, sess)
+	s.respondJSON(w, http.StatusOK, map[string]interface{}{"client": newClientResponse(verified), "session": sess})
 }
 
+// handleClientLogout revokes the session when there is one. API-key
+// callers have no session (previously this panicked on a nil session).
 func (s *Server) handleClientLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -2055,14 +2449,68 @@ func (s *Server) handleClientLogout(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	s.revokeClientSession(sess.ID)
-	// Clear cookie
-	http.SetCookie(w, &http.Cookie{Name: "client_session", Value: "", Path: "/", HttpOnly: true, Secure: isSecureRequest(r), Expires: time.Now().Add(-1 * time.Hour)})
+	if sess != nil {
+		s.revokeClientSession(sess.ID)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: "client_session", Value: "", Path: "/", HttpOnly: true,
+		Secure: isSecureRequest(r), SameSite: http.SameSiteLaxMode,
+		Expires: time.Now().Add(-1 * time.Hour), MaxAge: -1,
+	})
 	s.respondJSON(w, http.StatusOK, map[string]interface{}{"message": "logged out", "client": client.ID})
 }
 
+// handleClientChangePassword changes the password and revokes every
+// other session and API key for the account.
+func (s *Server) handleClientChangePassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	if !csrfCheck(r) {
+		s.respondError(w, http.StatusForbidden, "Forbidden: origin check failed")
+		return
+	}
+	client, sess, err := s.getClientFromRequest(r)
+	if err != nil || sess == nil {
+		s.respondError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if !s.decodeJSONBody(w, r, &req, maxActivationPayloadBytes) {
+		return
+	}
+	if _, err := s.lm.VerifyClientPassword(r.Context(), client.Email, req.CurrentPassword); err != nil {
+		s.respondError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+	if err := auth.ValidatePassword(req.NewPassword); err != nil {
+		s.respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	hash, err := hashClientPassword(req.NewPassword)
+	if err != nil {
+		s.respondInternalError(w, "hash client password", err)
+		return
+	}
+	client.PasswordHash = hash
+	client.UpdatedAt = time.Now()
+	if err := s.lm.Storage().UpdateClient(r.Context(), client); err != nil {
+		s.respondInternalError(w, "update client password", err)
+		return
+	}
+	s.revokeClientSessionsAndKeys(r.Context(), client.ID)
+	s.respondJSON(w, http.StatusOK, map[string]string{"message": "password updated; all sessions and API keys revoked"})
+}
+
 func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
-	// Authenticate client
+	if r.Method != http.MethodGet && !csrfCheck(r) {
+		s.respondError(w, http.StatusForbidden, "Forbidden: origin check failed")
+		return
+	}
 	client, _, err := s.getClientFromRequest(r)
 	if err != nil {
 		s.respondError(w, http.StatusUnauthorized, "unauthorized")
@@ -2077,7 +2525,7 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 		// list keys for this client
 		keys, err := s.lm.ListAPIKeysByClient(r.Context(), client.ID)
 		if err != nil {
-			s.respondClientError(w, http.StatusInternalServerError, err.Error(), nil)
+			s.respondClientError(w, http.StatusInternalServerError, "internal server error", nil)
 			return
 		}
 		resp := make([]apiKeyMetadata, 0, len(keys))
@@ -2093,7 +2541,7 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 		// create a new key for this client
 		token, record, err := s.lm.GenerateClientAPIKey(r.Context(), client.ID)
 		if err != nil {
-			s.respondClientError(w, http.StatusBadRequest, err.Error(), nil)
+			s.respondClientError(w, http.StatusBadRequest, "api key could not be created", nil)
 			return
 		}
 		s.respondClientJSON(w, http.StatusCreated, map[string]interface{}{"token": token, "metadata": newAPIKeyMetadata(record)}, nil)
@@ -2108,7 +2556,7 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 		// First fetch key by checking ListAPIKeysByClient
 		keys, err := s.lm.ListAPIKeysByClient(r.Context(), client.ID)
 		if err != nil {
-			s.respondClientError(w, http.StatusInternalServerError, err.Error(), nil)
+			s.respondClientError(w, http.StatusInternalServerError, "internal server error", nil)
 			return
 		}
 		found := false
@@ -2123,7 +2571,7 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.lm.DeleteAPIKey(r.Context(), keyID); err != nil {
-			s.respondClientError(w, http.StatusInternalServerError, err.Error(), nil)
+			s.respondClientError(w, http.StatusInternalServerError, "internal server error", nil)
 			return
 		}
 		s.respondClientJSON(w, http.StatusOK, map[string]string{"message": "api key deleted"}, nil)
@@ -2144,7 +2592,7 @@ func (s *Server) handleClientProfile(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	s.respondJSON(w, http.StatusOK, client)
+	s.respondJSON(w, http.StatusOK, newClientResponse(client))
 }
 
 func (s *Server) handleClientRefresh(w http.ResponseWriter, r *http.Request) {
@@ -2170,6 +2618,11 @@ func (s *Server) handleClientRefresh(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, http.StatusUnauthorized, "invalid refresh token")
 		return
 	}
+	if client, err := s.lm.GetClient(r.Context(), oldSess.ClientID); err != nil || !clientUsable(client) {
+		s.revokeClientSession(oldSess.ID)
+		s.respondError(w, http.StatusUnauthorized, "invalid refresh token")
+		return
+	}
 	// Create a new session (rotate)
 	newSess, err := s.createClientSession(r.Context(), oldSess.ClientID, clientIP(r), r.UserAgent())
 	if err != nil {
@@ -2179,10 +2632,13 @@ func (s *Server) handleClientRefresh(w http.ResponseWriter, r *http.Request) {
 	// Revoke old session
 	s.revokeClientSession(oldSess.ID)
 	// Return new session details
-	http.SetCookie(w, &http.Cookie{Name: "client_session", Value: newSess.ID, Path: "/", HttpOnly: true, Secure: isSecureRequest(r), Expires: newSess.ExpiresAt})
+	s.setClientSessionCookie(w, r, newSess)
 	client, _ := s.lm.GetClient(r.Context(), newSess.ClientID)
-	s.respondJSON(w, http.StatusOK, map[string]interface{}{"client": client, "session": newSess})
+	s.respondJSON(w, http.StatusOK, map[string]interface{}{"client": newClientResponse(client), "session": newSess})
 }
+
+// Client API keys are minted with least scope + expiry by the manager
+// (GenerateClientAPIKey); no server-side hardening workaround remains.
 
 // Offline token generation - admin-only for now
 func (s *Server) handleGenerateOfflineToken(w http.ResponseWriter, r *http.Request) {
@@ -2208,29 +2664,34 @@ func (s *Server) handleGenerateOfflineToken(w http.ResponseWriter, r *http.Reque
 	if req.ValidityDays <= 0 {
 		req.ValidityDays = 30
 	}
+	if req.ValidityDays > 365 {
+		s.respondError(w, http.StatusBadRequest, "validity_days must be at most 365")
+		return
+	}
 	if req.MaxUses <= 0 {
 		req.MaxUses = 30
+	}
+	if req.MaxUses > 10000 {
+		s.respondError(w, http.StatusBadRequest, "max_uses must be at most 10000")
+		return
 	}
 	token, signedBundle, err := s.lm.GenerateOfflineValidationToken(r.Context(), req.LicenseKey, req.DeviceFingerprint, req.MaxUses, req.ValidityDays)
 	if err != nil {
 		s.respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Return the offline token object at the top-level. If a signed bundle was
-	// generated, include it as `signed_bundle` alongside the token fields so
-	// callers that unmarshal directly into OfflineValidationToken continue to
-	// work and callers that want the signed bundle can read it too.
-	if signedBundle == "" {
-		s.respondJSON(w, http.StatusCreated, token)
+	// Fail closed: an unsigned offline token must never be issued.
+	if strings.TrimSpace(signedBundle) == "" || token == nil {
+		s.respondError(w, http.StatusServiceUnavailable, "signed offline bundle unavailable")
 		return
 	}
-
-	// Merge token fields and the signed bundle into a single top-level object
-	var tokenMap map[string]interface{}
-	tb, _ := json.Marshal(token)
-	_ = json.Unmarshal(tb, &tokenMap)
-	tokenMap["signed_bundle"] = json.RawMessage(signedBundle)
-	s.respondJSON(w, http.StatusCreated, tokenMap)
+	// signed_bundle is the credential clients must store/present; the
+	// embedded token fields are metadata only (token value is the
+	// stored SHA-256 identifier, not a usable credential).
+	s.respondJSON(w, http.StatusCreated, struct {
+		SignedBundle json.RawMessage `json:"signed_bundle"`
+		*OfflineValidationToken
+	}{SignedBundle: json.RawMessage(signedBundle), OfflineValidationToken: token})
 }
 
 // Public endpoint exposing the active offline signing public key
@@ -2309,8 +2770,13 @@ func (s *Server) handleGetSigningPublicKeyByID(w http.ResponseWriter, r *http.Re
 	s.respondJSON(w, http.StatusOK, resp)
 }
 
-// handleGetRevocationManifest returns a signed revocation manifest clients can use
-// Manifest includes revoked offline tokens and revoked license keys, optionally filtered by 'since' ISO timestamp
+// handleGetRevocationManifest serves the canonical signed revocation
+// manifest from lm.BuildRevocationManifest: the exact signed bytes as
+// "manifest", plus "signature" and "signing_key_id". There is no
+// plaintext, no "since" filtering (a filtered manifest cannot be
+// verified against the full-manifest signature/serial), and no
+// unsigned fallback: if signing is unavailable the endpoint fails
+// closed with 503.
 func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -2319,106 +2785,25 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 	if !s.enforceRateLimit(w, r) {
 		return
 	}
-
-	since := strings.TrimSpace(r.URL.Query().Get("since"))
-	var sinceTime time.Time
-	var err error
-	if since != "" {
-		sinceTime, err = time.Parse(time.RFC3339, since)
-		if err != nil {
-			s.respondError(w, http.StatusBadRequest, "invalid since timestamp")
-			return
-		}
-	}
-
-	storage := s.lm.Storage()
-	if storage == nil {
-		s.respondError(w, http.StatusInternalServerError, "storage backend unavailable")
+	if strings.TrimSpace(r.URL.Query().Get("since")) != "" {
+		s.respondError(w, http.StatusBadRequest, "since filtering is not supported for signed revocation manifests; fetch the full manifest")
 		return
 	}
-
-	// collect revoked offline tokens
-	tokens, err := storage.ListOfflineValidationTokens(r.Context())
-	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+	manifest, err := s.lm.BuildRevocationManifest(r.Context())
+	if err != nil || manifest == nil || len(manifest.ManifestRaw) == 0 || manifest.Signature == "" || manifest.SigningKeyID == "" {
+		log.Printf("revocation manifest unavailable: %v", err)
+		s.respondError(w, http.StatusServiceUnavailable, "signed revocation manifest unavailable")
 		return
 	}
-	revokedTokens := make([]map[string]interface{}, 0)
-	for _, t := range tokens {
-		if t.IsRevoked {
-			if !sinceTime.IsZero() && t.RevokedAt.IsZero() {
-				continue
-			}
-			if !sinceTime.IsZero() && t.RevokedAt.Before(sinceTime) {
-				continue
-			}
-			revokedTokens = append(revokedTokens, map[string]interface{}{
-				"token":       t.Token,
-				"license_key": t.LicenseKey,
-				"revoked_at":  t.RevokedAt,
-			})
-		}
-	}
-
-	// collect revoked licenses
-	licenses, err := s.lm.ListLicenses(r.Context())
-	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	revokedLicenses := make([]map[string]interface{}, 0)
-	for _, lic := range licenses {
-		if lic.IsRevoked {
-			if !sinceTime.IsZero() && lic.RevokedAt.IsZero() {
-				continue
-			}
-			if !sinceTime.IsZero() && lic.RevokedAt.Before(sinceTime) {
-				continue
-			}
-			revokedLicenses = append(revokedLicenses, map[string]interface{}{
-				"license_key": lic.LicenseKey,
-				"revoked_at":  lic.RevokedAt,
-			})
-		}
-	}
-
-	manifest := map[string]interface{}{
-		"version":                "1",
-		"generated_at":           time.Now().UTC().Format(time.RFC3339),
-		"revoked_offline_tokens": revokedTokens,
-		"revoked_licenses":       revokedLicenses,
-	}
-
-	// Sign manifest if possible using offline signer
-	var signature string
-	var keyID string
-	if s.lm != nil && s.lm.offlineSigner != nil {
-		if id, err := s.lm.offlineSigner.ActiveKeyID(); err == nil {
-			keyID = id
-			payload, _ := json.Marshal(manifest)
-			if sig, err := s.lm.offlineSigner.Sign(id, payload); err == nil {
-				signature = base64.StdEncoding.EncodeToString(sig)
-			}
-		}
-	} else {
-		// fallback to storage stored keys
-		if activeKey, err := s.lm.Storage().GetActiveSigningKey(r.Context()); err == nil && len(activeKey.PrivateKey) > 0 {
-			p, _ := json.Marshal(manifest)
-			sig := ed25519.Sign(ed25519.PrivateKey(activeKey.PrivateKey), p)
-			signature = base64.StdEncoding.EncodeToString(sig)
-			keyID = activeKey.ID
-		}
-	}
-
-	resp := map[string]interface{}{
-		"manifest": manifest,
-	}
-	if signature != "" {
-		resp["signature"] = signature
-		resp["signing_key_id"] = keyID
-	}
-
-	s.respondJSON(w, http.StatusOK, resp)
+	s.respondJSON(w, http.StatusOK, struct {
+		Manifest     json.RawMessage `json:"manifest"`
+		Signature    string          `json:"signature"`
+		SigningKeyID string          `json:"signing_key_id"`
+	}{
+		Manifest:     json.RawMessage(manifest.ManifestRaw),
+		Signature:    manifest.Signature,
+		SigningKeyID: manifest.SigningKeyID,
+	})
 }
 
 // Admin endpoints to manage signing keys
@@ -2434,7 +2819,7 @@ func (s *Server) handleAdminSigningKeys(w http.ResponseWriter, r *http.Request) 
 	case http.MethodGet:
 		keys, err := s.lm.Storage().ListSigningKeys(r.Context())
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		// Respond with public info only
@@ -2460,7 +2845,7 @@ func (s *Server) handleAdminSigningKeys(w http.ResponseWriter, r *http.Request) 
 		// Generate an ed25519 key pair
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		key := &SigningKey{
@@ -2472,12 +2857,12 @@ func (s *Server) handleAdminSigningKeys(w http.ResponseWriter, r *http.Request) 
 			CreatedAt:  time.Now().UTC(),
 		}
 		if err := s.lm.Storage().SaveSigningKey(r.Context(), key); err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		if req.Activate {
 			if err := s.lm.Storage().SetActiveSigningKey(r.Context(), key.ID); err != nil {
-				s.respondError(w, http.StatusInternalServerError, err.Error())
+				s.respondInternalError(w, "request failed", err)
 				return
 			}
 		}
@@ -2514,7 +2899,7 @@ func (s *Server) handleAdminSigningKeyActions(w http.ResponseWriter, r *http.Req
 		q := strings.TrimSpace(r.URL.Query().Get("action"))
 		if q == "activate" {
 			if err := s.lm.Storage().SetActiveSigningKey(r.Context(), id); err != nil {
-				s.respondError(w, http.StatusInternalServerError, err.Error())
+				s.respondInternalError(w, "request failed", err)
 				return
 			}
 			s.respondJSON(w, http.StatusOK, map[string]string{"message": "activated"})
@@ -2528,7 +2913,12 @@ func (s *Server) handleAdminSigningKeyActions(w http.ResponseWriter, r *http.Req
 	}
 }
 
-// Offline token validation - open endpoint that validates a provided token
+// handleValidateOfflineToken validates (and consumes one use of) a
+// signed offline bundle. It requires either an authorized admin actor
+// or a fresh device proof (purpose "verify", challenge consumed)
+// verified against the license's pinned device key BEFORE the use is
+// consumed. The response is minimal: validity and remaining uses only,
+// never the license or token records.
 func (s *Server) handleValidateOfflineToken(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -2538,23 +2928,112 @@ func (s *Server) handleValidateOfflineToken(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var req struct {
-		OfflineToken      string `json:"offline_token"`
-		DeviceFingerprint string `json:"device_fingerprint"`
+		OfflineToken      string       `json:"offline_token"`
+		DeviceFingerprint string       `json:"device_fingerprint"`
+		LicenseKey        string       `json:"license_key,omitempty"`
+		ClientID          string       `json:"client_id,omitempty"`
+		Email             string       `json:"email,omitempty"`
+		DeviceProof       *DeviceProof `json:"device_proof,omitempty"`
 	}
 	if !s.decodeJSONBody(w, r, &req, maxActivationPayloadBytes) {
 		return
 	}
-	license, token, err := s.lm.ValidateOfflineToken(r.Context(), strings.TrimSpace(req.OfflineToken), strings.TrimSpace(req.DeviceFingerprint))
-	if err != nil {
-		s.respondError(w, http.StatusBadRequest, err.Error())
+	req.OfflineToken = strings.TrimSpace(req.OfflineToken)
+	req.DeviceFingerprint = strings.TrimSpace(req.DeviceFingerprint)
+	if req.OfflineToken == "" || req.DeviceFingerprint == "" {
+		s.respondError(w, http.StatusBadRequest, "offline_token and device_fingerprint are required")
 		return
 	}
-	resp := map[string]interface{}{
-		"license": license,
-		"token":   token,
-		"success": true,
+	if s.actorFromRequest(r) != nil {
+		if !s.authorizeAdmin(w, r) {
+			return
+		}
+	} else {
+		if err := s.verifyOfflineValidateDeviceProof(r, &req); err != nil {
+			s.respondError(w, http.StatusUnauthorized, "device proof verification failed")
+			return
+		}
 	}
-	s.respondJSON(w, http.StatusOK, resp)
+	license, token, err := s.lm.ValidateOfflineToken(r.Context(), req.OfflineToken, req.DeviceFingerprint)
+	if err != nil {
+		s.respondError(w, http.StatusBadRequest, "offline token validation failed")
+		return
+	}
+	remaining := token.MaxUses - token.UsageCount
+	if remaining < 0 {
+		remaining = 0
+	}
+	s.respondJSON(w, http.StatusOK, map[string]any{
+		"success":        true,
+		"valid":          true,
+		"license_id":     license.ID,
+		"valid_until":    token.ValidUntil,
+		"remaining_uses": remaining,
+	})
+}
+
+// verifyOfflineValidateDeviceProof binds the caller to the bundle's
+// license/device via a consumed challenge + pinned-key signature,
+// without consuming an offline use.
+func (s *Server) verifyOfflineValidateDeviceProof(r *http.Request, req *struct {
+	OfflineToken      string       `json:"offline_token"`
+	DeviceFingerprint string       `json:"device_fingerprint"`
+	LicenseKey        string       `json:"license_key,omitempty"`
+	ClientID          string       `json:"client_id,omitempty"`
+	Email             string       `json:"email,omitempty"`
+	DeviceProof       *DeviceProof `json:"device_proof,omitempty"`
+}) error {
+	if req.DeviceProof == nil {
+		return fmt.Errorf("device proof required")
+	}
+	_, _, payload, err := licensingcrypto.ParseSignedOfflineBundle(req.OfflineToken)
+	if err != nil || payload == nil || payload.LicenseID == "" {
+		return fmt.Errorf("invalid offline bundle")
+	}
+	if payload.DeviceFingerprint != req.DeviceFingerprint {
+		return fmt.Errorf("device fingerprint does not match offline bundle")
+	}
+	license, err := s.lm.storage.GetLicense(r.Context(), payload.LicenseID)
+	if err != nil || license == nil {
+		return fmt.Errorf("license not found")
+	}
+	if license.IsRevoked || (!license.ExpiresAt.IsZero() && time.Now().After(license.ExpiresAt)) {
+		return fmt.Errorf("license is not active")
+	}
+	// Any identity material supplied must match the license exactly;
+	// omitted fields fall back to the stored values the device signed.
+	licenseKey := normalizeLicenseKey(req.LicenseKey)
+	if licenseKey == "" {
+		licenseKey = normalizeLicenseKey(license.LicenseKey)
+	} else if subtle.ConstantTimeCompare([]byte(licenseKey), []byte(normalizeLicenseKey(license.LicenseKey))) != 1 {
+		return fmt.Errorf("license key mismatch")
+	}
+	clientID := strings.TrimSpace(req.ClientID)
+	if clientID == "" {
+		clientID = license.ClientID
+	} else if clientID != license.ClientID {
+		return fmt.Errorf("client mismatch")
+	}
+	email := normalizeEmail(req.Email)
+	if email == "" {
+		email = normalizeEmail(license.Email)
+	} else if email != normalizeEmail(license.Email) {
+		return fmt.Errorf("email mismatch")
+	}
+	device := license.Devices[req.DeviceFingerprint]
+	if device == nil || !deviceCanVerify(device) {
+		return fmt.Errorf("device is not trusted for this license")
+	}
+	if err := s.consumeDeviceChallenge(req.DeviceProof, DeviceProofPurposeVerify); err != nil {
+		return err
+	}
+	proofReq := &ActivationRequest{
+		LicenseKey: licenseKey, ClientID: clientID, Email: email,
+		ProductID: license.ProductID, DeviceFingerprint: req.DeviceFingerprint,
+		DeviceProof: req.DeviceProof,
+	}
+	_, err = verifyRequestDeviceProof(proofReq, DeviceProofPurposeVerify, device)
+	return err
 }
 
 // List offline tokens - admin-only. Optional query params: license_key or client_id
@@ -2582,7 +3061,7 @@ func (s *Server) handleListOfflineTokens(w http.ResponseWriter, r *http.Request)
 		tokens, err = s.lm.Storage().ListOfflineValidationTokens(r.Context())
 	}
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 	if tokens == nil {
@@ -2620,7 +3099,7 @@ func (s *Server) handleListOfflineLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 	if logs == nil {
@@ -2659,12 +3138,17 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	req.AppVersion = strings.TrimSpace(r.Header.Get("X-App-Version"))
 	resp, err := s.lm.VerifyLicense(r.Context(), &req)
 	if err != nil {
-		s.respondClientError(w, http.StatusInternalServerError, err.Error(), transportKey)
+		s.respondClientError(w, http.StatusInternalServerError, "internal server error", transportKey)
 		return
 	}
 	s.respondClientJSON(w, http.StatusOK, resp, transportKey)
 }
 
+// handleTrial issues a trial license. Duration is server-capped
+// (LICENSE_TRIAL_MAX_DAYS, hard ceiling 90) regardless of the request;
+// over-cap requests are rejected, not silently honored. Features and
+// device count come from the product's trial plan in the manager —
+// the request cannot widen them. Rate-limited per IP and per email.
 func (s *Server) handleTrial(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		s.respondClientError(w, http.StatusMethodNotAllowed, "Method not allowed", nil)
@@ -2673,31 +3157,47 @@ func (s *Server) handleTrial(w http.ResponseWriter, r *http.Request) {
 	if !s.enforceClientRateLimit(w, r) {
 		return
 	}
-
 	var req trialLicenseAPIRequest
 	if !s.decodeJSONBody(w, r, &req, maxActivationPayloadBytes) {
 		return
+	}
+	if req.TrialDurationDays < 0 || req.TrialDurationDays > trialCapDays() {
+		s.respondError(w, http.StatusBadRequest, fmt.Sprintf("trial_duration_days must be between 1 and %d", trialCapDays()))
+		return
+	}
+	if s.rateLimiter != nil {
+		emailKey := "trial:" + strings.ToLower(strings.TrimSpace(req.Email))
+		if allowed, retry := s.rateLimiter.AllowWithRetryAfter(emailKey, 3); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+			s.respondError(w, http.StatusTooManyRequests, "Too many trial requests")
+			return
+		}
 	}
 	if err := s.consumeDeviceChallenge(req.DeviceProof, DeviceProofPurposeTrial); err != nil {
 		s.respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	trialReq := &TrialLicenseRequest{
-		Email:             req.Email,
-		DeviceFingerprint: req.DeviceFingerprint,
-		ProductID:         req.ProductID,
-		TrialDurationDays: req.TrialDurationDays,
-		SubscriptionURL:   req.SubscriptionURL,
-		DeviceProof:       req.DeviceProof,
-	}
-
-	resp, err := s.lm.GenerateTrialLicense(r.Context(), trialReq)
-	if err != nil {
+	if _, err := validateReturnURL(req.SubscriptionURL); err != nil {
 		s.respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
+	// Omitted duration stays 0 = trial-plan default; the manager caps
+	// it. Defaulting to the cap here would widen a shorter trial plan.
+	durationDays := req.TrialDurationDays
+	trialReq := &TrialLicenseRequest{
+		Email:             strings.ToLower(strings.TrimSpace(req.Email)),
+		DeviceFingerprint: req.DeviceFingerprint,
+		ProductID:         req.ProductID,
+		TrialDurationDays: durationDays,
+		SubscriptionURL:   req.SubscriptionURL,
+		DeviceProof:       req.DeviceProof,
+	}
+	resp, err := s.lm.GenerateTrialLicense(r.Context(), trialReq)
+	if err != nil {
+		s.respondError(w, http.StatusBadRequest, "trial could not be issued")
+		log.Printf("trial issuance failed: %v", err)
+		return
+	}
 	if !resp.Success {
 		status := http.StatusOK
 		if resp.AlreadyUsed {
@@ -2706,7 +3206,6 @@ func (s *Server) handleTrial(w http.ResponseWriter, r *http.Request) {
 		s.respondJSON(w, status, resp)
 		return
 	}
-
 	s.respondJSON(w, http.StatusCreated, resp)
 }
 
@@ -2739,7 +3238,7 @@ func (s *Server) handleTrialCheck(w http.ResponseWriter, r *http.Request) {
 
 	hasUsed, err := s.lm.HasDeviceUsedTrial(r.Context(), fingerprint)
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 
@@ -2826,15 +3325,39 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get or create client
+	// Get or create client. An existing unverified (possibly
+	// pre-registered by an attacker) account is never silently adopted:
+	// it stays unverified and the mailbox owner gets a verification /
+	// password-set token. Banned clients cannot subscribe.
 	client, err := s.lm.GetClientByEmail(ctx, email)
+	clientCreated := false
 	if err != nil {
-		// Create new client
 		client, err = s.lm.CreateClient(ctx, email)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create client: %v", err))
+			s.respondInternalError(w, "create subscribe client", err)
 			return
 		}
+		clientCreated = true
+	}
+	if client.Status == ClientStatusBanned {
+		s.respondError(w, http.StatusForbidden, "client is banned")
+		return
+	}
+	if client.Status == ClientStatusUnverified {
+		_ = s.sendVerificationEmail(ctx, client)
+	}
+	_ = clientCreated
+	if req.DurationDays < 0 || req.DurationDays > 3660 {
+		s.respondError(w, http.StatusBadRequest, "duration_days out of range")
+		return
+	}
+	if req.MaxDevices < 0 || req.MaxDevices > 10000 || req.Quantity < 0 || req.Quantity > 10000 {
+		s.respondError(w, http.StatusBadRequest, "max_devices/quantity out of range")
+		return
+	}
+	if plan.MaxDevices > 0 && req.MaxDevices > plan.MaxDevices {
+		s.respondError(w, http.StatusBadRequest, "max_devices exceeds plan limit")
+		return
 	}
 
 	// Parse start date
@@ -2899,7 +3422,38 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		gracePeriodDays = 7
 	}
 
-	// Create subscription record
+	// Payment/approval gating (v0.2.0): a paid plan starts PENDING with
+	// an open invoice; the license is issued expired and only becomes
+	// usable when MarkInvoicePaid extends it after verified payment.
+	// Free plans and plan trials activate immediately. Approval-required
+	// subscriptions additionally wait for a billing approval decision.
+	actor := s.actorFromRequest(r)
+	requestedBy := ""
+	if actor != nil {
+		requestedBy = actor.UserID
+	}
+	planPrice := plan.PricePerDevice
+	if planPrice <= 0 {
+		planPrice = plan.Price
+	}
+	isTrial := req.IsTrial || plan.IsTrial
+	requiresApproval := collectionMethod == CollectionMethodManual
+	var gateway *PaymentGatewayConfig
+	if strings.TrimSpace(req.GatewayID) != "" {
+		gateway, err = s.lm.Storage().GetPaymentGateway(ctx, strings.TrimSpace(req.GatewayID))
+		if err != nil {
+			s.respondError(w, http.StatusBadRequest, "payment gateway not found")
+			return
+		}
+		if !gateway.Enabled {
+			s.respondError(w, http.StatusBadRequest, "payment gateway is disabled")
+			return
+		}
+		if gateway.RequiresApproval {
+			requiresApproval = true
+		}
+	}
+	paymentRequired := !isTrial && planPrice > 0
 	now := time.Now()
 	subscription := &Subscription{
 		ID:               uuid.New().String(),
@@ -2921,75 +3475,108 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
-	if collectionMethod == CollectionMethodManual {
+	if paymentRequired || requiresApproval {
+		subscription.Status = SubscriptionStatusPending
+	}
+	if requiresApproval {
 		subscription.ApprovalStatus = ApprovalStatusPending
 	}
-	if subscription.GatewayID != "" {
-		if gateway, err := s.lm.Storage().GetPaymentGateway(ctx, subscription.GatewayID); err == nil {
-			if gateway.RequiresApproval {
-				subscription.ApprovalStatus = ApprovalStatusPending
-			}
-		}
-	}
 
-	// Generate license for the subscription
 	duration := endDate.Sub(startDate)
 	mode, interval := s.lm.DefaultCheckPolicy()
-	opts := &GenerateLicenseOptions{
-		ProductID: productID,
-		PlanID:    planID,
-		IsTrial:   req.IsTrial,
-	}
-
+	opts := &GenerateLicenseOptions{ProductID: productID, PlanID: planID, IsTrial: isTrial}
 	license, err := s.lm.GenerateLicenseWithOptions(ctx, client.ID, duration, maxDevices, plan.Slug, mode, interval, opts)
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to generate license: %v", err))
+		s.respondInternalError(w, "generate subscription license", err)
 		return
 	}
-
+	if subscription.Status == SubscriptionStatusPending {
+		// Expired until paid/approved: activation checks expiry, and
+		// MarkInvoicePaid extends ExpiresAt to the invoice period end.
+		license.ExpiresAt = now
+		if err := s.lm.Storage().UpdateLicense(ctx, license); err != nil {
+			s.respondInternalError(w, "park pending license", err)
+			return
+		}
+	}
 	subscription.LicenseID = license.ID
-
-	// Save subscription
 	if err := s.lm.Storage().SaveSubscription(ctx, subscription); err != nil {
-		s.respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to save subscription: %v", err))
+		s.respondInternalError(w, "save subscription", err)
 		return
 	}
 
-	// Build response
+	var invoice *BillingInvoice
+	if paymentRequired {
+		invoice, err = s.billingManager().NewInvoiceFromSubscription(ctx, subscription)
+		if err != nil {
+			s.respondInternalError(w, "create subscription invoice", err)
+			return
+		}
+		// Bind the initial invoice to this exact period/amount/gateway.
+		invoice.PeriodStart = startDate
+		invoice.PeriodEnd = endDate
+		invoice.DueAt = now
+		invoice.GatewayID = subscription.GatewayID
+		if requiresApproval {
+			invoice.Status = InvoiceStatusPendingPayment
+		} else {
+			invoice.Status = InvoiceStatusOpen
+		}
+		if err := s.lm.Storage().SaveBillingInvoice(ctx, invoice); err != nil {
+			s.respondInternalError(w, "save subscription invoice", err)
+			return
+		}
+	}
+	var approval *BillingApprovalRequest
+	if requiresApproval {
+		approval = &BillingApprovalRequest{
+			ID: uuid.New().String(), SubjectType: "subscription", SubjectID: subscription.ID,
+			ClientID: client.ID, Status: ApprovalStatusPending,
+			RequestedBy: requestedBy, RequestedAt: now, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := s.lm.Storage().SaveBillingApprovalRequest(ctx, approval); err != nil {
+			s.respondInternalError(w, "save billing approval", err)
+			return
+		}
+		_ = s.queueBillingApprovalNotification(ctx, approval, "requested")
+	}
+	_ = s.auditLogErr(ctx, audit.NewEvent(audit.EventBillingSubscriptionChanged, audit.SeverityInfo, "subscription_create", "subscription created").
+		WithActor(requestedBy, "admin", clientIP(r)).WithResource(subscription.ID, "subscription").
+		WithResult(subscription.Status).
+		WithMetadata("payment_required", paymentRequired).
+		WithMetadata("approval_required", requiresApproval))
+
 	resp := map[string]interface{}{
-		"success":      true,
-		"message":      "Subscription created successfully",
-		"subscription": subscription,
-		"license": map[string]interface{}{
-			"id":          license.ID,
-			"license_key": license.LicenseKey,
-			"plan_slug":   license.PlanSlug,
-			"expires_at":  license.ExpiresAt,
+		"success":           true,
+		"message":           "Subscription created",
+		"subscription":      subscription,
+		"payment_required":  paymentRequired,
+		"approval_required": requiresApproval,
+		"client":            map[string]interface{}{"id": client.ID, "email": client.Email},
+		"product":           map[string]interface{}{"id": product.ID, "name": product.Name, "slug": product.Slug},
+		"plan":              map[string]interface{}{"id": plan.ID, "name": plan.Name, "slug": plan.Slug, "billing_cycle": plan.BillingCycle},
+	}
+	if subscription.Status == SubscriptionStatusActive {
+		resp["license"] = map[string]interface{}{
+			"id": license.ID, "license_key": license.LicenseKey,
+			"plan_slug": license.PlanSlug, "expires_at": license.ExpiresAt,
 			"max_devices": license.MaxDevices,
-		},
-		"client": map[string]interface{}{
-			"id":    client.ID,
-			"email": client.Email,
-		},
-		"product": map[string]interface{}{
-			"id":   product.ID,
-			"name": product.Name,
-			"slug": product.Slug,
-		},
-		"plan": map[string]interface{}{
-			"id":            plan.ID,
-			"name":          plan.Name,
-			"slug":          plan.Slug,
-			"billing_cycle": plan.BillingCycle,
-		},
+		}
+		if req.SendEmail {
+			emails := s.sendSubscriptionEmails(ctx, client, product, plan, subscription, license)
+			resp["emails"] = emails
+			resp["email_sent"] = emailResultsSent(emails)
+		}
+	} else {
+		// No license key disclosure before payment/approval.
+		resp["license"] = map[string]interface{}{"id": license.ID, "status": "pending_payment_or_approval"}
 	}
-
-	if req.SendEmail {
-		emails := s.sendSubscriptionEmails(ctx, client, product, plan, subscription, license)
-		resp["emails"] = emails
-		resp["email_sent"] = emailResultsSent(emails)
+	if invoice != nil {
+		resp["invoice"] = invoice
 	}
-
+	if approval != nil {
+		resp["approval"] = approval
+	}
 	s.respondJSON(w, http.StatusCreated, resp)
 }
 
@@ -3127,15 +3714,34 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+		page, paginated, pageErr := parseAdminPage(r)
+		if pageErr != nil {
+			s.respondError(w, http.StatusBadRequest, pageErr.Error())
+			return
+		}
 		var subs []*Subscription
 		var err error
 		if clientID != "" {
 			subs, err = s.lm.Storage().ListSubscriptionsByClient(ctx, clientID)
+			if err == nil && paginated {
+				subs = setPageHeaders(w, page, slicePage(page, subs))
+			}
+		} else if paginated {
+			if atomic, ok := s.lm.storage.(AtomicStorage); ok {
+				subs, err = atomic.ListSubscriptionsPage(ctx, Page{Limit: page.Limit + 1, Offset: page.Offset})
+			} else if all, listErr := s.lm.Storage().ListSubscriptions(ctx); listErr != nil {
+				err = listErr
+			} else {
+				subs = slicePage(page, all)
+			}
+			if err == nil {
+				subs = setPageHeaders(w, page, subs)
+			}
 		} else {
 			subs, err = s.lm.Storage().ListSubscriptions(ctx)
 		}
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		if subs == nil {
@@ -3362,6 +3968,53 @@ func (s *Server) billingManager() *BillingManager {
 	return NewBillingManager(s.lm.Storage(), nil)
 }
 
+// gatewayConfigAllowlist: only these config keys may be stored. Secrets
+// are write-only — responses use redactPaymentGateway (allowlist DTO).
+var gatewayConfigAllowlist = map[string]bool{
+	"account_id": true, "api_key": true, "webhook_secret": true,
+	"webhook_signing_secret": true, "signing_secret": true,
+	"checkout_url": true, "setup_url": true, "invoice_url": true,
+	"payment_instructions_url": true, "publishable_key": true,
+}
+
+type gatewayRequest struct {
+	Name              string            `json:"name"`
+	Provider          string            `json:"provider"`
+	Environment       string            `json:"environment,omitempty"`
+	Enabled           *bool             `json:"enabled,omitempty"`
+	IsDefault         bool              `json:"is_default,omitempty"`
+	SupportsRecurring bool              `json:"supports_recurring,omitempty"`
+	RequiresApproval  bool              `json:"requires_approval,omitempty"`
+	Config            map[string]string `json:"config,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty"`
+}
+
+func (req *gatewayRequest) validate() error {
+	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
+	switch req.Provider {
+	case BillingGatewayStripe, BillingGatewayManual, BillingGatewayPayPal:
+	default:
+		return fmt.Errorf("provider must be stripe, manual, or paypal")
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		return fmt.Errorf("name is required")
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Environment)) {
+	case "", "test", "live", "production", "sandbox":
+	default:
+		return fmt.Errorf("environment must be test or live")
+	}
+	for key := range req.Config {
+		if !gatewayConfigAllowlist[strings.ToLower(strings.TrimSpace(key))] {
+			return fmt.Errorf("config key %q is not allowed", key)
+		}
+	}
+	if len(req.Metadata) > 32 {
+		return fmt.Errorf("metadata is limited to 32 entries")
+	}
+	return nil
+}
+
 func (s *Server) handleBillingGateways(w http.ResponseWriter, r *http.Request) {
 	if !s.enforceRateLimit(w, r) {
 		return
@@ -3374,7 +4027,7 @@ func (s *Server) handleBillingGateways(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		gateways, err := s.lm.Storage().ListPaymentGateways(ctx)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "list gateways", err)
 			return
 		}
 		if gateways == nil {
@@ -3382,27 +4035,47 @@ func (s *Server) handleBillingGateways(w http.ResponseWriter, r *http.Request) {
 		}
 		s.respondJSON(w, http.StatusOK, redactPaymentGateways(gateways))
 	case http.MethodPost:
-		var gateway PaymentGatewayConfig
-		if !s.decodeJSONBody(w, r, &gateway, maxAdminPayloadBytes) {
+		var req gatewayRequest
+		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
 			return
 		}
-		if gateway.ID == "" {
-			gateway.ID = uuid.New().String()
-		}
-		if gateway.Provider == "" || gateway.Name == "" {
-			s.respondError(w, http.StatusBadRequest, "name and provider are required")
+		if err := req.validate(); err != nil {
+			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		now := time.Now()
+		gateway := &PaymentGatewayConfig{
+			ID: uuid.New().String(), Name: strings.TrimSpace(req.Name),
+			Provider: req.Provider, Environment: strings.ToLower(strings.TrimSpace(req.Environment)),
+			IsDefault: req.IsDefault, SupportsRecurring: req.SupportsRecurring,
+			RequiresApproval: req.RequiresApproval, Config: req.Config, Metadata: req.Metadata,
+			CreatedAt: now, UpdatedAt: now,
 		}
 		if gateway.Environment == "" {
 			gateway.Environment = "test"
 		}
-		if err := s.lm.Storage().SavePaymentGateway(ctx, &gateway); err != nil {
-			s.respondError(w, http.StatusBadRequest, err.Error())
+		// New gateways start disabled unless explicitly enabled, and a
+		// webhook-capable gateway cannot be enabled without a secret.
+		gateway.Enabled = req.Enabled != nil && *req.Enabled
+		if gateway.Enabled && gatewayWebhookSecret(gateway) == "" {
+			s.respondError(w, http.StatusBadRequest, "webhook_secret is required to enable a gateway")
 			return
 		}
-		s.auditLog(ctx, audit.NewEvent(audit.EventBillingGatewayChanged, audit.SeverityInfo, "billing_gateway_create", "billing gateway created").
-			WithResource(gateway.ID, "billing_gateway").WithResult("success"))
-		s.respondJSON(w, http.StatusCreated, redactPaymentGateway(&gateway))
+		if err := s.lm.Storage().SavePaymentGateway(ctx, gateway); err != nil {
+			s.respondInternalError(w, "save gateway", err)
+			return
+		}
+		actor := s.actorFromRequest(r)
+		actorID := ""
+		if actor != nil {
+			actorID = actor.UserID
+		}
+		if err := s.auditLogErr(ctx, audit.NewEvent(audit.EventBillingGatewayChanged, audit.SeverityInfo, "billing_gateway_create", "billing gateway created").
+			WithActor(actorID, "admin", clientIP(r)).WithResource(gateway.ID, "billing_gateway").WithResult("success")); err != nil {
+			s.respondInternalError(w, "audit gateway create", err)
+			return
+		}
+		s.respondJSON(w, http.StatusCreated, redactPaymentGateway(gateway))
 	default:
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
@@ -3420,7 +4093,7 @@ func (s *Server) handleBillingGatewayActions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	gatewayID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/billing/gateways/"), "/")
-	if gatewayID == "" {
+	if gatewayID == "" || strings.Contains(gatewayID, "/") {
 		http.NotFound(w, r)
 		return
 	}
@@ -3429,23 +4102,80 @@ func (s *Server) handleBillingGatewayActions(w http.ResponseWriter, r *http.Requ
 	case http.MethodGet:
 		gateway, err := s.lm.Storage().GetPaymentGateway(ctx, gatewayID)
 		if err != nil {
-			s.respondError(w, http.StatusNotFound, err.Error())
+			s.respondError(w, http.StatusNotFound, "payment gateway not found")
 			return
 		}
 		s.respondJSON(w, http.StatusOK, redactPaymentGateway(gateway))
 	case http.MethodPut, http.MethodPatch:
-		var gateway PaymentGatewayConfig
-		if !s.decodeJSONBody(w, r, &gateway, maxAdminPayloadBytes) {
+		existing, err := s.lm.Storage().GetPaymentGateway(ctx, gatewayID)
+		if err != nil {
+			s.respondError(w, http.StatusNotFound, "payment gateway not found")
 			return
 		}
-		gateway.ID = gatewayID
-		if err := s.lm.Storage().UpdatePaymentGateway(ctx, &gateway); err != nil {
+		var req gatewayRequest
+		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
+			return
+		}
+		if req.Provider == "" {
+			req.Provider = existing.Provider
+		}
+		if req.Name == "" {
+			req.Name = existing.Name
+		}
+		if err := req.validate(); err != nil {
 			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.auditLog(ctx, audit.NewEvent(audit.EventBillingGatewayChanged, audit.SeverityInfo, "billing_gateway_update", "billing gateway updated").
-			WithResource(gateway.ID, "billing_gateway").WithResult("success"))
-		s.respondJSON(w, http.StatusOK, redactPaymentGateway(&gateway))
+		if req.Provider != existing.Provider {
+			s.respondError(w, http.StatusBadRequest, "gateway provider cannot be changed")
+			return
+		}
+		existing.Name = strings.TrimSpace(req.Name)
+		if req.Environment != "" {
+			existing.Environment = strings.ToLower(strings.TrimSpace(req.Environment))
+		}
+		if req.Enabled != nil {
+			existing.Enabled = *req.Enabled
+		}
+		existing.IsDefault = req.IsDefault
+		existing.SupportsRecurring = req.SupportsRecurring
+		existing.RequiresApproval = req.RequiresApproval
+		if req.Config != nil {
+			if existing.Config == nil {
+				existing.Config = map[string]string{}
+			}
+			for key, value := range req.Config {
+				// Masked placeholders from a redacted read must not
+				// overwrite the stored secret.
+				if value == "********" {
+					continue
+				}
+				existing.Config[key] = value
+			}
+		}
+		if req.Metadata != nil {
+			existing.Metadata = req.Metadata
+		}
+		if existing.Enabled && gatewayWebhookSecret(existing) == "" {
+			s.respondError(w, http.StatusBadRequest, "webhook_secret is required to enable a gateway")
+			return
+		}
+		existing.UpdatedAt = time.Now()
+		if err := s.lm.Storage().UpdatePaymentGateway(ctx, existing); err != nil {
+			s.respondInternalError(w, "update gateway", err)
+			return
+		}
+		actor := s.actorFromRequest(r)
+		actorID := ""
+		if actor != nil {
+			actorID = actor.UserID
+		}
+		if err := s.auditLogErr(ctx, audit.NewEvent(audit.EventBillingGatewayChanged, audit.SeverityInfo, "billing_gateway_update", "billing gateway updated").
+			WithActor(actorID, "admin", clientIP(r)).WithResource(existing.ID, "billing_gateway").WithResult("success")); err != nil {
+			s.respondInternalError(w, "audit gateway update", err)
+			return
+		}
+		s.respondJSON(w, http.StatusOK, redactPaymentGateway(existing))
 	default:
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
@@ -3494,7 +4224,7 @@ func (s *Server) handleBillingInvoices(w http.ResponseWriter, r *http.Request) {
 	if subscriptionID != "" {
 		invoices, err := s.lm.Storage().ListBillingInvoicesBySubscription(ctx, subscriptionID)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		if invoices == nil {
@@ -3506,7 +4236,7 @@ func (s *Server) handleBillingInvoices(w http.ResponseWriter, r *http.Request) {
 	if clientID != "" {
 		invoices, err := s.lm.Storage().ListBillingInvoicesByClient(ctx, clientID)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		if invoices == nil {
@@ -3560,7 +4290,9 @@ func (s *Server) handleBillingInvoiceActions(w http.ResponseWriter, r *http.Requ
 		var req struct {
 			GatewayPaymentIntentID string `json:"gateway_payment_intent_id,omitempty"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if r.ContentLength != 0 && !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
+			return
+		}
 		if err := s.billingManager().MarkInvoicePaid(ctx, invoiceID, req.GatewayPaymentIntentID); err != nil {
 			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
@@ -3576,7 +4308,7 @@ func (s *Server) handleBillingInvoiceActions(w http.ResponseWriter, r *http.Requ
 		}
 		attempts, err := s.lm.Storage().ListPaymentAttemptsByInvoice(ctx, invoiceID)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		if attempts == nil {
@@ -3606,7 +4338,7 @@ func (s *Server) handleBillingPaymentMethods(w http.ResponseWriter, r *http.Requ
 	}
 	methods, err := s.lm.Storage().ListPaymentMethodsByClient(r.Context(), clientID)
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 	if methods == nil {
@@ -3684,7 +4416,7 @@ func (s *Server) handleBillingApprovals(w http.ResponseWriter, r *http.Request) 
 		status := strings.TrimSpace(r.URL.Query().Get("status"))
 		approvals, err := s.lm.Storage().ListBillingApprovalRequests(ctx, status)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "list approvals", err)
 			return
 		}
 		if approvals == nil {
@@ -3692,27 +4424,48 @@ func (s *Server) handleBillingApprovals(w http.ResponseWriter, r *http.Request) 
 		}
 		s.respondJSON(w, http.StatusOK, approvals)
 	case http.MethodPost:
-		var approval BillingApprovalRequest
-		if !s.decodeJSONBody(w, r, &approval, maxAdminPayloadBytes) {
+		// Allowlist DTO: status/decided_by cannot be mass-assigned.
+		var req struct {
+			SubjectType string `json:"subject_type"`
+			SubjectID   string `json:"subject_id"`
+			ClientID    string `json:"client_id,omitempty"`
+			Reason      string `json:"reason,omitempty"`
+		}
+		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
 			return
 		}
-		if approval.ID == "" {
-			approval.ID = uuid.New().String()
-		}
-		if approval.Status == "" {
-			approval.Status = ApprovalStatusPending
-		}
-		if err := s.lm.Storage().SaveBillingApprovalRequest(ctx, &approval); err != nil {
-			s.respondError(w, http.StatusBadRequest, err.Error())
+		if strings.TrimSpace(req.SubjectType) == "" || strings.TrimSpace(req.SubjectID) == "" {
+			s.respondError(w, http.StatusBadRequest, "subject_type and subject_id are required")
 			return
 		}
-		_ = s.queueBillingApprovalNotification(ctx, &approval, "requested")
+		actor := s.actorFromRequest(r)
+		requestedBy := ""
+		if actor != nil {
+			requestedBy = actor.UserID
+		}
+		now := time.Now()
+		approval := &BillingApprovalRequest{
+			ID: uuid.New().String(), SubjectType: strings.TrimSpace(req.SubjectType),
+			SubjectID: strings.TrimSpace(req.SubjectID), ClientID: strings.TrimSpace(req.ClientID),
+			Status: ApprovalStatusPending, Reason: strings.TrimSpace(req.Reason),
+			RequestedBy: requestedBy, RequestedAt: now, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := s.lm.Storage().SaveBillingApprovalRequest(ctx, approval); err != nil {
+			s.respondInternalError(w, "save approval", err)
+			return
+		}
+		_ = s.queueBillingApprovalNotification(ctx, approval, "requested")
 		s.respondJSON(w, http.StatusCreated, approval)
 	default:
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
 }
 
+// handleBillingApprovalActions decides an approval. decided_by comes
+// from the authenticated session/key (never the body), separation of
+// duties forbids deciding your own request, and the decision gates the
+// subscription: approve + paid invoice activates; reject cancels and
+// voids open invoices.
 func (s *Server) handleBillingApprovalActions(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(r.URL.Path, "/api/billing/approvals/") {
 		http.NotFound(w, r)
@@ -3737,14 +4490,30 @@ func (s *Server) handleBillingApprovalActions(w http.ResponseWriter, r *http.Req
 	ctx := r.Context()
 	approval, err := s.lm.Storage().GetBillingApprovalRequest(ctx, parts[0])
 	if err != nil {
-		s.respondError(w, http.StatusNotFound, err.Error())
+		s.respondError(w, http.StatusNotFound, "approval not found")
+		return
+	}
+	if approval.Status != ApprovalStatusPending {
+		s.respondError(w, http.StatusConflict, "approval has already been decided")
+		return
+	}
+	actor := s.actorFromRequest(r)
+	if actor == nil {
+		s.respondError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	if approval.RequestedBy != "" && approval.RequestedBy == actor.UserID {
+		s.respondError(w, http.StatusForbidden, "separation of duties: requester cannot decide their own approval")
 		return
 	}
 	var req struct {
-		DecidedBy string `json:"decided_by,omitempty"`
-		Reason    string `json:"reason,omitempty"`
+		Reason string `json:"reason,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if r.ContentLength != 0 {
+		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
+			return
+		}
+	}
 	switch parts[1] {
 	case "approve":
 		approval.Status = ApprovalStatusApproved
@@ -3754,21 +4523,77 @@ func (s *Server) handleBillingApprovalActions(w http.ResponseWriter, r *http.Req
 		http.NotFound(w, r)
 		return
 	}
-	approval.DecidedBy = req.DecidedBy
-	if req.Reason != "" {
-		approval.Reason = req.Reason
+	approval.DecidedBy = actor.UserID
+	if strings.TrimSpace(req.Reason) != "" {
+		approval.Reason = strings.TrimSpace(req.Reason)
 	}
 	approval.DecidedAt = time.Now()
+	approval.UpdatedAt = time.Now()
 	if err := s.lm.Storage().UpdateBillingApprovalRequest(ctx, approval); err != nil {
-		s.respondError(w, http.StatusBadRequest, err.Error())
+		s.respondInternalError(w, "update approval", err)
 		return
 	}
-	s.auditLog(ctx, audit.NewEvent(audit.EventBillingApproval, audit.SeverityInfo, "billing_approval_decision", "billing approval decided").
-		WithResource(approval.ID, "billing_approval").WithResult(approval.Status))
+	// Gate the subscription transition on the decision.
+	if approval.SubjectType == "subscription" {
+		if sub, err := s.lm.Storage().GetSubscription(ctx, approval.SubjectID); err == nil && sub != nil {
+			if approval.Status == ApprovalStatusRejected {
+				sub.Status = SubscriptionStatusCancelled
+				sub.ApprovalStatus = ApprovalStatusRejected
+				sub.AutoRenew = false
+				sub.CancelledAt = time.Now()
+				sub.CancelReason = "billing approval rejected"
+				_ = s.lm.Storage().UpdateSubscription(ctx, sub)
+				if invoices, err := s.lm.Storage().ListBillingInvoicesBySubscription(ctx, sub.ID); err == nil {
+					for _, invoice := range invoices {
+						if invoice.Status == InvoiceStatusOpen || invoice.Status == InvoiceStatusPendingPayment {
+							invoice.Status = InvoiceStatusVoid
+							invoice.VoidedAt = time.Now()
+							_ = s.lm.Storage().UpdateBillingInvoice(ctx, invoice)
+						}
+					}
+				}
+			} else {
+				sub.ApprovalStatus = ApprovalStatusApproved
+				// Activate only when a paid invoice covers the period;
+				// otherwise payment (webhook/MarkInvoicePaid) activates.
+				paid := false
+				if invoices, err := s.lm.Storage().ListBillingInvoicesBySubscription(ctx, sub.ID); err == nil {
+					for _, invoice := range invoices {
+						if invoice.Status == InvoiceStatusPaid && invoice.PeriodEnd.After(time.Now()) {
+							paid = true
+						}
+						if invoice.Status == InvoiceStatusPendingPayment {
+							invoice.Status = InvoiceStatusOpen
+							_ = s.lm.Storage().UpdateBillingInvoice(ctx, invoice)
+						}
+					}
+				}
+				if paid && sub.Status == SubscriptionStatusPending {
+					sub.Status = SubscriptionStatusActive
+					if license, err := s.lm.Storage().GetLicense(ctx, sub.LicenseID); err == nil && license != nil && !license.IsRevoked && license.ExpiresAt.Before(sub.EndDate) {
+						license.ExpiresAt = sub.EndDate
+						_ = s.lm.Storage().UpdateLicense(ctx, license)
+					}
+				}
+				sub.UpdatedAt = time.Now()
+				_ = s.lm.Storage().UpdateSubscription(ctx, sub)
+			}
+		}
+	}
+	if err := s.auditLogErr(ctx, audit.NewEvent(audit.EventBillingApproval, audit.SeverityInfo, "billing_approval_decision", "billing approval decided").
+		WithActor(actor.UserID, "admin", clientIP(r)).WithResource(approval.ID, "billing_approval").WithResult(approval.Status)); err != nil {
+		s.respondInternalError(w, "audit approval decision", err)
+		return
+	}
 	_ = s.queueBillingApprovalNotification(ctx, approval, "decided")
 	s.respondJSON(w, http.StatusOK, approval)
 }
 
+// handleBillingWebhooks receives gateway webhooks. Fail-closed:
+// gateway must exist AND be enabled, signature must verify against the
+// configured secret (adapter), duplicates replay as no-op success only
+// when previously processed — a failed reconcile stays retryable and is
+// re-attempted on redelivery. Responses never echo payload/signature.
 func (s *Server) handleBillingWebhooks(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(r.URL.Path, "/api/billing/webhooks/") {
 		http.NotFound(w, r)
@@ -3782,7 +4607,7 @@ func (s *Server) handleBillingWebhooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gatewayID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/billing/webhooks/"), "/")
-	if gatewayID == "" {
+	if gatewayID == "" || strings.Contains(gatewayID, "/") {
 		http.NotFound(w, r)
 		return
 	}
@@ -3790,6 +4615,10 @@ func (s *Server) handleBillingWebhooks(w http.ResponseWriter, r *http.Request) {
 	gateway, err := s.lm.Storage().GetPaymentGateway(ctx, gatewayID)
 	if err != nil {
 		s.respondError(w, http.StatusNotFound, "payment gateway not found")
+		return
+	}
+	if !gateway.Enabled {
+		s.respondError(w, http.StatusForbidden, "payment gateway is disabled")
 		return
 	}
 	adapter := DefaultBillingAdapters()[gateway.Provider]
@@ -3808,46 +4637,68 @@ func (s *Server) handleBillingWebhooks(w http.ResponseWriter, r *http.Request) {
 	}
 	verified, err := adapter.VerifyWebhook(ctx, gateway, payload, signature)
 	if err != nil {
-		s.respondError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if existing, err := s.lm.Storage().GetBillingWebhookEventByProviderEvent(ctx, gateway.ID, verified.EventID); err == nil {
-		s.respondJSON(w, http.StatusOK, map[string]any{"duplicate": true, "event": existing})
+		s.auditLog(ctx, audit.NewEvent(audit.EventBillingWebhook, audit.SeverityWarning, "billing_webhook_rejected", "webhook signature verification failed").
+			WithActor(gateway.ID, "gateway", clientIP(r)).WithResult("failure"))
+		s.respondError(w, http.StatusBadRequest, "webhook verification failed")
 		return
 	}
 	now := time.Now()
-	event := &BillingWebhookEvent{
-		ID:            uuid.New().String(),
-		GatewayID:     gateway.ID,
-		Provider:      gateway.Provider,
-		EventID:       verified.EventID,
-		EventType:     verified.EventType,
-		Status:        WebhookStatusReceived,
-		Payload:       string(payload),
-		Signature:     signature,
-		CorrelationID: verified.CorrelationID,
-		Metadata:      verified.Metadata,
-		ReceivedAt:    now,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-	}
-	if err := s.lm.Storage().SaveBillingWebhookEvent(ctx, event); err != nil {
-		s.respondError(w, http.StatusBadRequest, err.Error())
-		return
+	var event *BillingWebhookEvent
+	if existing, err := s.lm.Storage().GetBillingWebhookEventByProviderEvent(ctx, gateway.ID, verified.EventID); err == nil && existing != nil {
+		if existing.Status == WebhookStatusProcessed {
+			s.respondJSON(w, http.StatusOK, map[string]any{"duplicate": true, "event_id": existing.EventID, "status": existing.Status})
+			return
+		}
+		// Failed/received: retry reconcile on redelivery instead of
+		// treating it as a processed duplicate forever.
+		event = existing
+		event.Payload = string(payload)
+		event.Metadata = verified.Metadata
+		event.UpdatedAt = now
+	} else {
+		event = &BillingWebhookEvent{
+			ID: uuid.New().String(), GatewayID: gateway.ID, Provider: gateway.Provider,
+			EventID: verified.EventID, EventType: verified.EventType,
+			Status: WebhookStatusReceived, Payload: string(payload),
+			// Signature is stored for forensics but never returned by APIs.
+			Signature: signature, CorrelationID: verified.CorrelationID,
+			Metadata: verified.Metadata, ReceivedAt: now, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := s.lm.Storage().SaveBillingWebhookEvent(ctx, event); err != nil {
+			// Concurrent redelivery may have inserted first; re-read and
+			// apply the same duplicate/retry logic.
+			if existing, lookupErr := s.lm.Storage().GetBillingWebhookEventByProviderEvent(ctx, gateway.ID, verified.EventID); lookupErr == nil && existing != nil {
+				if existing.Status == WebhookStatusProcessed {
+					s.respondJSON(w, http.StatusOK, map[string]any{"duplicate": true, "event_id": existing.EventID, "status": existing.Status})
+					return
+				}
+				event = existing
+			} else {
+				s.respondInternalError(w, "save webhook event", err)
+				return
+			}
+		}
 	}
 	if err := s.reconcileBillingWebhook(ctx, event); err != nil {
 		event.Status = WebhookStatusFailed
-		event.ErrorMessage = err.Error()
+		event.ErrorMessage = "reconciliation failed"
+		event.UpdatedAt = time.Now()
 		_ = s.lm.Storage().UpdateBillingWebhookEvent(ctx, event)
-		s.respondError(w, http.StatusBadRequest, err.Error())
+		log.Printf("webhook reconcile failed gateway=%s event=%s: %v", gateway.ID, event.EventID, err)
+		// 500 invites gateway retry; the event remains retryable.
+		s.respondError(w, http.StatusInternalServerError, "webhook reconciliation failed")
 		return
 	}
 	event.Status = WebhookStatusProcessed
 	event.ProcessedAt = time.Now()
+	event.ErrorMessage = ""
+	event.UpdatedAt = time.Now()
 	_ = s.lm.Storage().UpdateBillingWebhookEvent(ctx, event)
 	s.auditLog(ctx, audit.NewEvent(audit.EventBillingWebhook, audit.SeverityInfo, "billing_webhook_processed", "billing webhook processed").
-		WithResource(event.ID, "billing_webhook").WithResult("success"))
-	s.respondJSON(w, http.StatusAccepted, event)
+		WithActor(gateway.ID, "gateway", clientIP(r)).WithResource(event.ID, "billing_webhook").WithResult("success"))
+	s.respondJSON(w, http.StatusAccepted, map[string]any{
+		"event_id": event.EventID, "event_type": event.EventType, "status": event.Status,
+	})
 }
 
 func (s *Server) handleBillingJobs(w http.ResponseWriter, r *http.Request) {
@@ -3891,7 +4742,7 @@ func (s *Server) handleBillingJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 	s.auditLog(r.Context(), audit.NewEvent(audit.EventBillingJob, audit.SeverityInfo, "billing_job_run", "billing job completed").
@@ -3899,79 +4750,68 @@ func (s *Server) handleBillingJobs(w http.ResponseWriter, r *http.Request) {
 	s.respondJSON(w, http.StatusOK, result)
 }
 
+// reconcileBillingWebhook applies a verified webhook. Binding rules:
+// the invoice must belong to this gateway (or be unbound, then it binds
+// now), amount and currency must match the invoice exactly when the
+// event carries them, and the invoice state machine is enforced by
+// MarkInvoicePaid (already-paid = no-op, void = reject, never
+// un-revoke). Subscription cancellation only applies to subscriptions
+// bound to this gateway/customer.
 func (s *Server) reconcileBillingWebhook(ctx context.Context, event *BillingWebhookEvent) error {
 	if event == nil {
-		return nil
+		return fmt.Errorf("webhook event is nil")
 	}
 	metadata := cloneStringMap(event.Metadata)
 	if metadata == nil {
 		metadata = map[string]string{}
 	}
 	s.mergeBillingWebhookPayloadMetadata(event.Payload, metadata)
-	invoiceID := strings.TrimSpace(firstNonEmpty(metadata["invoice_id"], metadata["billing_invoice_id"], metadata["client_reference_id"]))
-	if invoiceID == "" {
-		return nil
+	// Stamp the originating webhook event so redelivery/reprocessing can
+	// recognize an already-recorded attempt and stay idempotent.
+	if event.EventID != "" {
+		metadata["webhook_event_id"] = event.EventID
 	}
 	eventType := strings.ToLower(event.EventType)
-	switch {
-	case strings.Contains(eventType, "paid") || strings.Contains(eventType, "succeeded"):
-		invoice, err := s.lm.Storage().GetBillingInvoice(ctx, invoiceID)
-		if err != nil {
-			return err
-		}
-		attempt := &PaymentAttempt{
-			ID:                     uuid.New().String(),
-			InvoiceID:              invoice.ID,
-			SubscriptionID:         invoice.SubscriptionID,
-			GatewayID:              event.GatewayID,
-			Status:                 PaymentAttemptStatusSucceeded,
-			Amount:                 invoice.TotalAmount,
-			Currency:               invoice.Currency,
-			GatewayPaymentIntentID: firstNonEmpty(metadata["payment_intent_id"], metadata["charge_id"], event.EventID),
-			AttemptedAt:            time.Now(),
-			Metadata:               metadata,
-			CreatedAt:              time.Now(),
-			UpdatedAt:              time.Now(),
-		}
-		_ = s.lm.Storage().SavePaymentAttempt(ctx, attempt)
-		return s.billingManager().MarkInvoicePaid(ctx, invoiceID, event.EventID)
-	case strings.Contains(eventType, "failed"):
-		invoice, err := s.lm.Storage().GetBillingInvoice(ctx, invoiceID)
-		if err != nil {
-			return err
-		}
-		invoice.Status = InvoiceStatusPaymentFailed
-		invoice.AttemptCount++
-		invoice.NextPaymentAttemptAt = time.Now().Add(24 * time.Hour)
-		if err := s.lm.Storage().UpdateBillingInvoice(ctx, invoice); err != nil {
-			return err
-		}
-		attempt := &PaymentAttempt{
-			ID:             uuid.New().String(),
-			InvoiceID:      invoice.ID,
-			SubscriptionID: invoice.SubscriptionID,
-			GatewayID:      event.GatewayID,
-			Status:         PaymentAttemptStatusFailed,
-			Amount:         invoice.TotalAmount,
-			Currency:       invoice.Currency,
-			ErrorCode:      metadata["failure_code"],
-			ErrorMessage:   firstNonEmpty(metadata["failure_message"], metadata["error_message"]),
-			AttemptedAt:    time.Now(),
-			NextRetryAt:    invoice.NextPaymentAttemptAt,
-			Metadata:       metadata,
-			CreatedAt:      time.Now(),
-			UpdatedAt:      time.Now(),
-		}
-		_ = s.lm.Storage().SavePaymentAttempt(ctx, attempt)
-		return s.billingManager().markSubscriptionPastDue(ctx, invoice.SubscriptionID)
-	case strings.Contains(eventType, "subscription") && (strings.Contains(eventType, "deleted") || strings.Contains(eventType, "canceled") || strings.Contains(eventType, "cancelled")):
+
+	isPaid := strings.Contains(eventType, "paid") || strings.Contains(eventType, "succeeded") || strings.Contains(eventType, "completed")
+	isFailed := strings.Contains(eventType, "failed")
+	isSubDeleted := strings.Contains(eventType, "subscription") &&
+		(strings.Contains(eventType, "deleted") || strings.Contains(eventType, "canceled") || strings.Contains(eventType, "cancelled"))
+
+	if isSubDeleted {
 		subID := strings.TrimSpace(firstNonEmpty(metadata["subscription_id"], metadata["local_subscription_id"]))
-		if subID == "" {
-			return nil
+		var sub *Subscription
+		var err error
+		if subID != "" {
+			sub, err = s.lm.Storage().GetSubscription(ctx, subID)
+			if err != nil {
+				return err
+			}
+		} else if gatewaySubID := strings.TrimSpace(metadata["gateway_subscription_id"]); gatewaySubID != "" {
+			subs, err := s.lm.Storage().ListSubscriptions(ctx)
+			if err != nil {
+				return err
+			}
+			for _, candidate := range subs {
+				if candidate.GatewaySubscriptionID == gatewaySubID {
+					sub = candidate
+					break
+				}
+			}
+			if sub == nil {
+				return fmt.Errorf("subscription not found for gateway subscription")
+			}
+		} else {
+			return nil // nothing identifiable to cancel; acknowledge
 		}
-		sub, err := s.lm.Storage().GetSubscription(ctx, subID)
-		if err != nil {
-			return err
+		if sub.Status == SubscriptionStatusCancelled {
+			return nil // idempotent redelivery/reprocess
+		}
+		if sub.GatewayID != "" && sub.GatewayID != event.GatewayID {
+			return fmt.Errorf("subscription is bound to a different gateway")
+		}
+		if customer := strings.TrimSpace(metadata["gateway_customer_id"]); customer != "" && sub.GatewayCustomerID != "" && sub.GatewayCustomerID != customer {
+			return fmt.Errorf("subscription is bound to a different gateway customer")
 		}
 		sub.Status = SubscriptionStatusCancelled
 		sub.AutoRenew = false
@@ -3979,10 +4819,97 @@ func (s *Server) reconcileBillingWebhook(ctx context.Context, event *BillingWebh
 		if sub.CancelReason == "" {
 			sub.CancelReason = "gateway webhook"
 		}
+		sub.UpdatedAt = time.Now()
 		return s.lm.Storage().UpdateSubscription(ctx, sub)
-	default:
+	}
+
+	if !isPaid && !isFailed {
+		return nil // verified but not actionable; acknowledge
+	}
+	invoiceID := strings.TrimSpace(firstNonEmpty(metadata["invoice_id"], metadata["billing_invoice_id"], metadata["client_reference_id"]))
+	if invoiceID == "" {
+		return fmt.Errorf("webhook event does not identify an invoice")
+	}
+	invoice, err := s.lm.Storage().GetBillingInvoice(ctx, invoiceID)
+	if err != nil {
+		return err
+	}
+	if invoice.GatewayID != "" && invoice.GatewayID != event.GatewayID {
+		return fmt.Errorf("invoice is bound to a different gateway")
+	}
+	if sub, err := s.lm.Storage().GetSubscription(ctx, invoice.SubscriptionID); err == nil && sub != nil {
+		if customer := strings.TrimSpace(metadata["gateway_customer_id"]); customer != "" && sub.GatewayCustomerID != "" && sub.GatewayCustomerID != customer {
+			return fmt.Errorf("invoice subscription is bound to a different gateway customer")
+		}
+	}
+	if amountRaw := strings.TrimSpace(metadata["amount"]); amountRaw != "" {
+		amount, err := strconv.ParseInt(amountRaw, 10, 64)
+		if err != nil || amount != invoice.TotalAmount {
+			return fmt.Errorf("webhook amount does not match invoice total")
+		}
+	} else if isPaid {
+		// A paid event without an amount cannot be bound to the invoice
+		// total; refuse rather than trusting the invoice ID alone.
+		return fmt.Errorf("paid webhook event carries no amount to bind")
+	}
+	if currency := strings.TrimSpace(metadata["currency"]); currency != "" &&
+		!strings.EqualFold(currency, invoice.Currency) {
+		return fmt.Errorf("webhook currency does not match invoice currency")
+	}
+
+	if isPaid {
+		if invoice.Status == InvoiceStatusPaid {
+			return nil // idempotent redelivery
+		}
+		attempt := &PaymentAttempt{
+			ID: uuid.New().String(), InvoiceID: invoice.ID,
+			SubscriptionID: invoice.SubscriptionID, GatewayID: event.GatewayID,
+			Status: PaymentAttemptStatusSucceeded, Amount: invoice.TotalAmount,
+			Currency:               invoice.Currency,
+			GatewayPaymentIntentID: firstNonEmpty(metadata["payment_intent_id"], metadata["charge_id"], event.EventID),
+			AttemptedAt:            time.Now(), Metadata: metadata,
+			CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		}
+		if err := s.lm.Storage().SavePaymentAttempt(ctx, attempt); err != nil {
+			return err
+		}
+		return s.billingManager().MarkInvoicePaid(ctx, invoiceID, attempt.GatewayPaymentIntentID)
+	}
+
+	// Payment failed: only open invoices transition; paid/void are final.
+	if invoice.Status == InvoiceStatusPaid || invoice.Status == InvoiceStatusVoid {
 		return nil
 	}
+	if event.EventID != "" {
+		if attempts, err := s.lm.Storage().ListPaymentAttemptsByInvoice(ctx, invoice.ID); err == nil {
+			for _, attempt := range attempts {
+				if attempt != nil && attempt.Status == PaymentAttemptStatusFailed &&
+					attempt.Metadata["webhook_event_id"] == event.EventID {
+					return nil // this webhook already applied; do not double-count
+				}
+			}
+		}
+	}
+	invoice.Status = InvoiceStatusPaymentFailed
+	invoice.AttemptCount++
+	invoice.NextPaymentAttemptAt = time.Now().Add(24 * time.Hour)
+	invoice.UpdatedAt = time.Now()
+	if err := s.lm.Storage().UpdateBillingInvoice(ctx, invoice); err != nil {
+		return err
+	}
+	attempt := &PaymentAttempt{
+		ID: uuid.New().String(), InvoiceID: invoice.ID,
+		SubscriptionID: invoice.SubscriptionID, GatewayID: event.GatewayID,
+		Status: PaymentAttemptStatusFailed, Amount: invoice.TotalAmount,
+		Currency: invoice.Currency, ErrorCode: metadata["failure_code"],
+		ErrorMessage: firstNonEmpty(metadata["failure_message"], metadata["error_message"]),
+		AttemptedAt:  time.Now(), NextRetryAt: invoice.NextPaymentAttemptAt,
+		Metadata: metadata, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}
+	if err := s.lm.Storage().SavePaymentAttempt(ctx, attempt); err != nil {
+		return err
+	}
+	return s.billingManager().markSubscriptionPastDue(ctx, invoice.SubscriptionID)
 }
 
 func (s *Server) mergeBillingWebhookPayloadMetadata(payload string, metadata map[string]string) {
@@ -4008,6 +4935,13 @@ func (s *Server) mergeBillingWebhookPayloadMetadata(payload string, metadata map
 		mergeStringValue(metadata, "charge_id", candidate["charge"])
 		mergeStringValue(metadata, "subscription_id", candidate["subscription_id"])
 		mergeStringValue(metadata, "local_subscription_id", candidate["local_subscription_id"])
+		mergeStringValue(metadata, "amount", candidate["amount_total"])
+		mergeStringValue(metadata, "amount", candidate["amount_paid"])
+		mergeStringValue(metadata, "amount", candidate["amount"])
+		mergeStringValue(metadata, "currency", candidate["currency"])
+		mergeStringValue(metadata, "gateway_customer_id", candidate["customer"])
+		mergeStringValue(metadata, "gateway_customer_id", candidate["customer_id"])
+		mergeStringValue(metadata, "gateway_subscription_id", candidate["subscription"])
 		mergeStringValue(metadata, "failure_code", candidate["failure_code"])
 		mergeStringValue(metadata, "failure_message", candidate["failure_message"])
 		if nested, ok := candidate["metadata"].(map[string]any); ok {
@@ -4072,25 +5006,57 @@ func (s *Server) queueBillingApprovalNotification(ctx context.Context, approval 
 	return s.lm.Storage().EnqueueEmail(ctx, msg)
 }
 
-func redactPaymentGateways(gateways []*PaymentGatewayConfig) []*PaymentGatewayConfig {
-	out := make([]*PaymentGatewayConfig, 0, len(gateways))
+// gatewayResponse is the allowlist DTO for gateways: only non-secret
+// config keys are ever returned, regardless of what is stored.
+type gatewayResponse struct {
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	Provider          string            `json:"provider"`
+	Environment       string            `json:"environment"`
+	Enabled           bool              `json:"enabled"`
+	IsDefault         bool              `json:"is_default"`
+	SupportsRecurring bool              `json:"supports_recurring"`
+	RequiresApproval  bool              `json:"requires_approval"`
+	Config            map[string]string `json:"config,omitempty"`
+	HasWebhookSecret  bool              `json:"has_webhook_secret"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+}
+
+var gatewayPublicConfigKeys = map[string]bool{
+	"account_id": true, "publishable_key": true, "checkout_url": true,
+	"setup_url": true, "invoice_url": true, "payment_instructions_url": true,
+}
+
+func redactPaymentGateways(gateways []*PaymentGatewayConfig) []gatewayResponse {
+	out := make([]gatewayResponse, 0, len(gateways))
 	for _, gateway := range gateways {
 		out = append(out, redactPaymentGateway(gateway))
 	}
 	return out
 }
 
-func redactPaymentGateway(gateway *PaymentGatewayConfig) *PaymentGatewayConfig {
-	clone := clonePaymentGatewayConfig(gateway)
-	if clone == nil || clone.Config == nil {
-		return clone
+func redactPaymentGateway(gateway *PaymentGatewayConfig) gatewayResponse {
+	if gateway == nil {
+		return gatewayResponse{}
 	}
-	for key, value := range clone.Config {
-		if isSensitiveConfigKey(key) && strings.TrimSpace(value) != "" {
-			clone.Config[key] = "********"
+	resp := gatewayResponse{
+		ID: gateway.ID, Name: gateway.Name, Provider: gateway.Provider,
+		Environment: gateway.Environment, Enabled: gateway.Enabled,
+		IsDefault: gateway.IsDefault, SupportsRecurring: gateway.SupportsRecurring,
+		RequiresApproval: gateway.RequiresApproval,
+		HasWebhookSecret: gatewayWebhookSecret(gateway) != "",
+		CreatedAt:        gateway.CreatedAt, UpdatedAt: gateway.UpdatedAt,
+	}
+	for key, value := range gateway.Config {
+		if gatewayPublicConfigKeys[strings.ToLower(key)] {
+			if resp.Config == nil {
+				resp.Config = map[string]string{}
+			}
+			resp.Config[key] = value
 		}
 	}
-	return clone
+	return resp
 }
 
 func isSensitiveConfigKey(key string) bool {
@@ -4119,7 +5085,7 @@ func (s *Server) handleClientBilling(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	subs, err := s.lm.Storage().ListSubscriptionsByClient(ctx, client.ID)
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 	var current *Subscription
@@ -4175,11 +5141,21 @@ func (s *Server) handleClientBillingActions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	ctx := r.Context()
+	if !csrfCheck(r) {
+		s.respondError(w, http.StatusForbidden, "Forbidden: origin check failed")
+		return
+	}
+	for _, raw := range []string{req.SuccessURL, req.CancelURL, req.ReturnURL} {
+		if _, err := validateReturnURL(raw); err != nil {
+			s.respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	switch action {
 	case "setup-payment-method":
 		gateway, err := s.lm.Storage().GetPaymentGateway(ctx, strings.TrimSpace(req.GatewayID))
-		if err != nil {
-			s.respondError(w, http.StatusBadRequest, "payment gateway not found")
+		if err != nil || !gateway.Enabled {
+			s.respondError(w, http.StatusBadRequest, "payment gateway not found or disabled")
 			return
 		}
 		adapter := DefaultBillingAdapters()[gateway.Provider]
@@ -4214,6 +5190,13 @@ func (s *Server) handleClientBillingActions(w http.ResponseWriter, r *http.Reque
 			s.respondError(w, http.StatusNotFound, "subscription not found")
 			return
 		}
+		// Client resume requires payment: a cancelled/expired
+		// subscription needs a paid invoice covering now (enforced in
+		// ResumeSubscription); an approval-rejected one needs an admin.
+		if sub.ApprovalStatus == ApprovalStatusRejected || sub.ApprovalStatus == ApprovalStatusPending {
+			s.respondError(w, http.StatusForbidden, "subscription requires admin approval to resume")
+			return
+		}
 		updated, err := s.billingManager().ResumeSubscription(ctx, sub.ID)
 		if err != nil {
 			s.respondError(w, http.StatusBadRequest, err.Error())
@@ -4225,6 +5208,14 @@ func (s *Server) handleClientBillingActions(w http.ResponseWriter, r *http.Reque
 		if err != nil {
 			s.respondError(w, http.StatusNotFound, "subscription not found")
 			return
+		}
+		if existing, err := s.lm.Storage().ListBillingInvoicesBySubscription(ctx, sub.ID); err == nil {
+			for _, candidate := range existing {
+				if candidate.Status == InvoiceStatusOpen || candidate.Status == InvoiceStatusPendingPayment {
+					s.respondJSON(w, http.StatusOK, candidate)
+					return
+				}
+			}
 		}
 		invoice, err := s.billingManager().NewInvoiceFromSubscription(ctx, sub)
 		if err != nil {
@@ -4247,8 +5238,8 @@ func (s *Server) handleClientBillingActions(w http.ResponseWriter, r *http.Reque
 			gatewayID = sub.GatewayID
 		}
 		gateway, err := s.lm.Storage().GetPaymentGateway(ctx, gatewayID)
-		if err != nil {
-			s.respondError(w, http.StatusBadRequest, "payment gateway not found")
+		if err != nil || !gateway.Enabled {
+			s.respondError(w, http.StatusBadRequest, "payment gateway not found or disabled")
 			return
 		}
 		adapter := DefaultBillingAdapters()[gateway.Provider]
@@ -4256,7 +5247,29 @@ func (s *Server) handleClientBillingActions(w http.ResponseWriter, r *http.Reque
 			s.respondError(w, http.StatusBadRequest, "payment gateway adapter is not registered")
 			return
 		}
-		invoice, err := s.billingManager().NewInvoiceFromSubscription(ctx, sub)
+		var invoice *BillingInvoice
+		if existing, err := s.lm.Storage().ListBillingInvoicesBySubscription(ctx, sub.ID); err == nil {
+			for _, candidate := range existing {
+				if (candidate.Status == InvoiceStatusOpen || candidate.Status == InvoiceStatusPendingPayment) &&
+					(candidate.GatewayID == "" || candidate.GatewayID == gateway.ID) {
+					invoice = candidate
+					break
+				}
+			}
+		}
+		if invoice != nil {
+			session, err := adapter.CreateCheckoutSession(ctx, gateway, CheckoutSessionRequest{
+				Subscription: sub, Invoice: invoice,
+				SuccessURL: req.SuccessURL, CancelURL: req.CancelURL,
+			})
+			if err != nil {
+				s.respondError(w, http.StatusBadRequest, "checkout could not be created")
+				return
+			}
+			s.respondJSON(w, http.StatusOK, map[string]any{"invoice": invoice, "checkout": session})
+			return
+		}
+		invoice, err = s.billingManager().NewInvoiceFromSubscription(ctx, sub)
 		if err != nil {
 			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
@@ -4442,12 +5455,22 @@ func (s *Server) handleProvisionLicense(w http.ResponseWriter, r *http.Request) 
 			}
 			clientCreated = true
 		} else {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 	} else {
+		if client.Status == ClientStatusBanned {
+			s.respondError(w, http.StatusForbidden, "client is banned")
+			return
+		}
+		if client.Status == ClientStatusUnverified {
+			// Admin-provisioned license for a possibly pre-registered
+			// account: mailbox owner gets the verification/password-set
+			// token; the account stays unverified until they use it.
+			_ = s.sendVerificationEmail(ctx, client)
+		}
 		if _, err := s.lm.UpdateClientProfile(ctx, client, req.Name, req.CompanyName); err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 	}
@@ -4584,15 +5607,31 @@ func (s *Server) handleLicenses(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		licenses, err := s.lm.ListLicenses(r.Context())
+		page, paginated, err := parseAdminPage(r)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if licenses == nil {
-			licenses = []*License{}
+		var licenses []*License
+		if paginated {
+			if atomic, ok := s.lm.storage.(AtomicStorage); ok {
+				licenses, err = atomic.ListLicensesPage(r.Context(), Page{Limit: page.Limit + 1, Offset: page.Offset})
+			} else if all, listErr := s.lm.ListLicenses(r.Context()); listErr != nil {
+				err = listErr
+			} else {
+				licenses = slicePage(page, all)
+			}
+			if err == nil {
+				licenses = setPageHeaders(w, page, licenses)
+			}
+		} else {
+			licenses, err = s.lm.ListLicenses(r.Context())
 		}
-		s.respondJSON(w, http.StatusOK, licenses)
+		if err != nil {
+			s.respondInternalError(w, "request failed", err)
+			return
+		}
+		s.respondJSON(w, http.StatusOK, newLicenseListResponses(licenses))
 	case http.MethodPost:
 		var req createLicenseRequest
 		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
@@ -4661,28 +5700,54 @@ func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		users, err := s.lm.ListAdminUsers(r.Context())
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		resp := make([]adminUserResponse, 0, len(users))
 		for _, user := range users {
-			resp = append(resp, newAdminUserResponse(user))
+			entry := newAdminUserResponse(user)
+			entry.Role = string(s.roleForAdmin(r.Context(), user.ID, user.Username))
+			resp = append(resp, entry)
 		}
 		if resp == nil {
 			resp = []adminUserResponse{}
 		}
 		s.respondJSON(w, http.StatusOK, resp)
 	case http.MethodPost:
-		var req createAdminUserRequest
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Role     string `json:"role,omitempty"`
+		}
 		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
 			return
 		}
-		user, err := s.lm.CreateAdminUser(r.Context(), req.Username, req.Password)
-		if err != nil {
+		if err := auth.ValidatePassword(req.Password); err != nil {
 			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.respondJSON(w, http.StatusCreated, newAdminUserResponse(user))
+		role := auth.NormalizeRole(req.Role)
+		if req.Role != "" && role == "" {
+			s.respondError(w, http.StatusBadRequest, "unknown role")
+			return
+		}
+		if role == "" {
+			role = auth.RoleAdmin
+		}
+		actor := s.actorFromRequest(r)
+		if role == auth.RoleSuperadmin && (actor == nil || actor.Role != auth.RoleSuperadmin) {
+			s.respondError(w, http.StatusForbidden, "only a superadmin can create a superadmin")
+			return
+		}
+		user, err := s.lm.CreateAdminUserWithRole(r.Context(), req.Username, req.Password, string(role))
+		if err != nil {
+			s.respondError(w, http.StatusBadRequest, "admin user could not be created")
+			return
+		}
+		auth.AssignRole(user.ID, user.Username, role) // in-process cache; persisted Role is authoritative
+		entry := newAdminUserResponse(user)
+		entry.Role = string(role)
+		s.respondJSON(w, http.StatusCreated, entry)
 	default:
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
@@ -4708,7 +5773,7 @@ func (s *Server) handleAdminAPIKeys(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, errUserMissing) {
 				s.respondError(w, http.StatusNotFound, "admin user not found")
 			} else {
-				s.respondError(w, http.StatusInternalServerError, err.Error())
+				s.respondInternalError(w, "request failed", err)
 			}
 			return
 		}
@@ -4734,6 +5799,18 @@ func (s *Server) handleAdminAPIKeys(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		actor := s.actorFromRequest(r)
+		for _, scope := range opts.Scopes {
+			if scope == "admin:*" && (actor == nil || actor.Role != auth.RoleSuperadmin) {
+				s.respondError(w, http.StatusForbidden, "only a superadmin can grant admin:* scope")
+				return
+			}
+			// A key cannot exceed its creator's own scopes.
+			if actor != nil && actor.Via == "api_key" && !auth.ScopesAllow(actor.Scopes, strings.Replace(scope, ":*", ":write", 1)) {
+				s.respondError(w, http.StatusForbidden, "api key scope exceeds creator scope")
+				return
+			}
 		}
 		token, record, err := s.lm.GenerateAPIKeyWithOptions(r.Context(), req.UserID, opts)
 		if err != nil {
@@ -4777,7 +5854,7 @@ func (s *Server) handleAdminAPIKeyActions(w http.ResponseWriter, r *http.Request
 			if errors.Is(err, errAPIKeyMissing) {
 				s.respondError(w, http.StatusNotFound, "API key not found")
 			} else {
-				s.respondError(w, http.StatusInternalServerError, err.Error())
+				s.respondInternalError(w, "request failed", err)
 			}
 			return
 		}
@@ -4787,8 +5864,31 @@ func (s *Server) handleAdminAPIKeyActions(w http.ResponseWriter, r *http.Request
 	}
 }
 
+// handleHealth is a readiness probe: it verifies storage answers
+// (ReadinessCheck, else Ping) and returns 503 when it does not. It is
+// exempt from rate limiting (no enforce* call) and from audit logging
+// unless LICENSE_SERVER_AUDIT_INCLUDE_HEALTH is set. Error details are
+// never exposed to unauthenticated probers.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if !s.enforceRateLimit(w, r) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	if s.lm == nil || s.lm.storage == nil {
+		s.respondJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	var err error
+	if checker, ok := s.lm.storage.(interface{ ReadinessCheck(context.Context) error }); ok {
+		err = checker.ReadinessCheck(ctx)
+	} else if pinger, ok := s.lm.storage.(interface{ Ping(context.Context) error }); ok {
+		err = pinger.Ping(ctx)
+	}
+	if err != nil {
+		log.Printf("health readiness check failed: %v", err)
+		s.respondJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 		return
 	}
 	s.respondJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -4811,8 +5911,11 @@ func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := 200
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 5000 {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 			limit = parsed
+			if limit > 1000 {
+				limit = 1000
+			}
 		}
 	}
 	offset := 0
@@ -4835,7 +5938,7 @@ func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	events, err := s.auditLogger.Query(r.Context(), filter)
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 	if events == nil {
@@ -4865,7 +5968,7 @@ func (s *Server) handleAuditComplianceReport(w http.ResponseWriter, r *http.Requ
 	}
 	framework := strings.TrimSpace(r.URL.Query().Get("framework"))
 	if framework == "" {
-		framework = "SOC2"
+		framework = "internal"
 	}
 	days := 30
 	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
@@ -4877,7 +5980,7 @@ func (s *Server) handleAuditComplianceReport(w http.ResponseWriter, r *http.Requ
 	start := end.AddDate(0, 0, -days)
 	report, err := s.auditLogger.GenerateComplianceReport(r.Context(), framework, start, end)
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 	if s.metrics != nil && s.metrics.auditWriteFailures.Load() > 0 {
@@ -4911,14 +6014,17 @@ func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := 5000
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 50000 {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 			limit = parsed
+			if limit > 50000 {
+				limit = 50000
+			}
 		}
 	}
 	filter := &audit.AuditFilter{Limit: limit}
 	events, err := s.auditLogger.Query(r.Context(), filter)
 	if err != nil {
-		s.respondError(w, http.StatusInternalServerError, err.Error())
+		s.respondInternalError(w, "request failed", err)
 		return
 	}
 	for i, j := 0, len(events)-1; i < j; i, j = i+1, j-1 {
@@ -4950,20 +6056,42 @@ func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		clients, err := s.lm.ListClients(r.Context())
+		page, paginated, err := parseAdminPage(r)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if clients == nil {
-			clients = []*Client{}
+		var clients []*Client
+		if paginated {
+			if atomic, ok := s.lm.storage.(AtomicStorage); ok {
+				clients, err = atomic.ListClientsPage(r.Context(), Page{Limit: page.Limit + 1, Offset: page.Offset})
+			} else if all, listErr := s.lm.ListClients(r.Context()); listErr != nil {
+				err = listErr
+			} else {
+				clients = slicePage(page, all)
+			}
+			if err == nil {
+				clients = setPageHeaders(w, page, clients)
+			}
+		} else {
+			clients, err = s.lm.ListClients(r.Context())
 		}
-		s.respondJSON(w, http.StatusOK, clients)
+		if err != nil {
+			s.respondInternalError(w, "request failed", err)
+			return
+		}
+		s.respondJSON(w, http.StatusOK, newClientResponses(clients))
 
 	case http.MethodPost:
 		var req createClientRequest
 		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
 			return
+		}
+		if strings.TrimSpace(req.Password) != "" {
+			if err := auth.ValidatePassword(req.Password); err != nil {
+				s.respondError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		var client *Client
 		var err error
@@ -4973,10 +6101,17 @@ func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
 			client, err = s.lm.CreateClientWithProfile(r.Context(), req.Email, req.Username, req.Name, req.CompanyName)
 		}
 		if err != nil {
-			s.respondError(w, http.StatusBadRequest, err.Error())
+			s.respondError(w, http.StatusBadRequest, "client could not be created")
 			return
 		}
-		s.respondJSON(w, http.StatusCreated, client)
+		// Admin-provisioned accounts get a verification/password-set
+		// token by email instead of relying on an admin-chosen password
+		// alone; the account is unverified until the mailbox owner acts.
+		client.Status = ClientStatusUnverified
+		client.UpdatedAt = time.Now()
+		_ = s.lm.Storage().UpdateClient(r.Context(), client)
+		_ = s.sendVerificationEmail(r.Context(), client)
+		s.respondJSON(w, http.StatusCreated, newClientResponse(client))
 	default:
 		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
@@ -5015,7 +6150,7 @@ func (s *Server) handleClientActions(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, http.StatusNotFound, "Client not found")
 			return
 		}
-		s.respondJSON(w, http.StatusOK, client)
+		s.respondJSON(w, http.StatusOK, newClientResponse(client))
 		return
 	}
 
@@ -5035,7 +6170,7 @@ func (s *Server) handleClientActions(w http.ResponseWriter, r *http.Request) {
 		}
 		allLicenses, err := s.lm.ListLicenses(r.Context())
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		// Filter licenses by client ID
@@ -5045,10 +6180,7 @@ func (s *Server) handleClientActions(w http.ResponseWriter, r *http.Request) {
 				licenses = append(licenses, lic)
 			}
 		}
-		if licenses == nil {
-			licenses = []*License{}
-		}
-		s.respondJSON(w, http.StatusOK, licenses)
+		s.respondJSON(w, http.StatusOK, newLicenseListResponses(licenses))
 	case "ban":
 		if r.Method != http.MethodPost {
 			s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -5060,11 +6192,12 @@ func (s *Server) handleClientActions(w http.ResponseWriter, r *http.Request) {
 		}
 		client, err := s.lm.BanClient(r.Context(), clientID, req.Reason)
 		if err != nil {
-			s.respondError(w, http.StatusBadRequest, err.Error())
+			s.respondError(w, http.StatusBadRequest, "client could not be banned")
 			return
 		}
-		log.Printf("Client %s banned", clientID)
-		s.respondJSON(w, http.StatusOK, client)
+		// Ban immediately revokes sessions and API keys.
+		s.revokeClientSessionsAndKeys(r.Context(), clientID)
+		s.respondJSON(w, http.StatusOK, newClientResponse(client))
 	case "unban":
 		if r.Method != http.MethodPost {
 			s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -5072,30 +6205,30 @@ func (s *Server) handleClientActions(w http.ResponseWriter, r *http.Request) {
 		}
 		client, err := s.lm.UnbanClient(r.Context(), clientID)
 		if err != nil {
-			s.respondError(w, http.StatusBadRequest, err.Error())
+			s.respondError(w, http.StatusBadRequest, "client could not be unbanned")
 			return
 		}
-		log.Printf("Client %s unbanned", clientID)
-		s.respondJSON(w, http.StatusOK, client)
+		s.respondJSON(w, http.StatusOK, newClientResponse(client))
 	case "keys":
 		// Admin operations for client API keys
 		if r.Method == http.MethodGet {
 			keys, err := s.lm.ListAPIKeysByClient(r.Context(), clientID)
 			if err != nil {
-				s.respondError(w, http.StatusInternalServerError, err.Error())
+				s.respondInternalError(w, "request failed", err)
 				return
 			}
-			if keys == nil {
-				keys = []*APIKeyRecord{}
+			resp := make([]apiKeyMetadata, 0, len(keys))
+			for _, key := range keys {
+				resp = append(resp, newAPIKeyMetadata(key))
 			}
-			s.respondJSON(w, http.StatusOK, keys)
+			s.respondJSON(w, http.StatusOK, resp)
 			return
 		}
 		if r.Method == http.MethodPost {
 			// Create a client API key (admin)
 			token, record, err := s.lm.GenerateClientAPIKey(r.Context(), clientID)
 			if err != nil {
-				s.respondError(w, http.StatusBadRequest, err.Error())
+				s.respondError(w, http.StatusBadRequest, "api key could not be created")
 				return
 			}
 			s.respondJSON(w, http.StatusCreated, map[string]interface{}{"token": token, "metadata": newAPIKeyMetadata(record)})
@@ -5111,7 +6244,7 @@ func (s *Server) handleClientActions(w http.ResponseWriter, r *http.Request) {
 				if errors.Is(err, errAPIKeyMissing) {
 					s.respondError(w, http.StatusNotFound, "API key not found")
 				} else {
-					s.respondError(w, http.StatusInternalServerError, err.Error())
+					s.respondInternalError(w, "request failed", err)
 				}
 				return
 			}
@@ -5145,6 +6278,45 @@ func (s *Server) handleLicenseActions(w http.ResponseWriter, r *http.Request) {
 	licenseID := parts[0]
 
 	if !s.enforceRateLimit(w, r) {
+		return
+	}
+	// Coupon redemption is the one license action a license owner may
+	// perform without admin credentials, with full client + device-proof
+	// authentication (see verifyCouponClientAuth). An admin actor, when
+	// present, must still pass authorizeAdmin; insufficient admin
+	// credentials never fall through to the client path. All other
+	// actions (including listing redemptions) stay admin-only.
+	if len(parts) == 2 && parts[1] == "coupons" && r.Method == http.MethodPost {
+		var req redeemCouponRequest
+		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
+			return
+		}
+		if strings.TrimSpace(req.Code) == "" {
+			s.respondError(w, http.StatusBadRequest, "code is required")
+			return
+		}
+		redeemedBy := strings.TrimSpace(req.RedeemedBy)
+		if s.actorFromRequest(r) != nil {
+			if !s.authorizeAdmin(w, r) {
+				return
+			}
+		} else {
+			email, err := s.verifyCouponClientAuth(r, licenseID, &req)
+			if err != nil {
+				s.respondError(w, http.StatusUnauthorized, "coupon redemption authentication failed")
+				return
+			}
+			redeemedBy = email
+		}
+		license, redemption, err := s.lm.RedeemCouponCode(r.Context(), licenseID, req.Code, redeemedBy)
+		if err != nil {
+			s.respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.respondJSON(w, http.StatusOK, map[string]any{
+			"license":    license,
+			"redemption": redemption,
+		})
 		return
 	}
 	if !s.authorizeAdmin(w, r) {
@@ -5284,7 +6456,7 @@ func (s *Server) handleLicenseActions(w http.ResponseWriter, r *http.Request) {
 		}
 		activations, err := s.lm.ListActivations(r.Context(), licenseID)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		if activations == nil {
@@ -5298,7 +6470,7 @@ func (s *Server) handleLicenseActions(w http.ResponseWriter, r *http.Request) {
 		}
 		tokens, err := s.lm.ListDeviceReplacementTokens(r.Context(), licenseID)
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		if tokens == nil {
@@ -5346,7 +6518,7 @@ func (s *Server) handleLicenseActions(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			items, err := s.lm.storage.ListCouponRedemptionsByLicense(r.Context(), licenseID)
 			if err != nil {
-				s.respondError(w, http.StatusInternalServerError, err.Error())
+				s.respondInternalError(w, "request failed", err)
 				return
 			}
 			if items == nil {
@@ -5355,23 +6527,9 @@ func (s *Server) handleLicenseActions(w http.ResponseWriter, r *http.Request) {
 			s.respondJSON(w, http.StatusOK, items)
 			return
 		}
-		if r.Method != http.MethodPost {
-			s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
-			return
-		}
-		var req redeemCouponRequest
-		if !s.decodeJSONBody(w, r, &req, maxAdminPayloadBytes) {
-			return
-		}
-		license, redemption, err := s.lm.RedeemCouponCode(r.Context(), licenseID, req.Code, req.RedeemedBy)
-		if err != nil {
-			s.respondError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.respondJSON(w, http.StatusOK, map[string]any{
-			"license":    license,
-			"redemption": redemption,
-		})
+		// POST redemption is handled before authorizeAdmin above
+		// (admin or device-proof client auth); reaching here is a bug.
+		s.respondError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	default:
 		http.NotFound(w, r)
 	}
@@ -5388,7 +6546,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/verify", s.handleVerify)
 	mux.HandleFunc("/api/trial", s.handleTrial)
 	mux.HandleFunc("/api/trial/check", s.handleTrialCheck)
-	mux.HandleFunc("/api/subscribe", s.handleSubscribe)
+	mux.HandleFunc("/api/subscribe", s.withIdempotency("subscribe", s.handleSubscribe))
 	mux.HandleFunc("/api/subscriptions", s.handleSubscriptions)
 	mux.HandleFunc("/api/subscriptions/", s.handleSubscriptionActions)
 	mux.HandleFunc("/api/billing/gateways", s.handleBillingGateways)
@@ -5436,12 +6594,15 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/licenses/offline-logs", s.handleListOfflineLogs)
 	// Client auth endpoints
 	mux.HandleFunc("/api/client/auth/register", s.handleClientRegister)
+	mux.HandleFunc("/api/client/auth/verify-email", s.handleClientVerifyEmail)
+	mux.HandleFunc("/api/client/auth/resend-verification", s.handleClientResendVerification)
+	mux.HandleFunc("/api/client/auth/change-password", s.handleClientChangePassword)
 	mux.HandleFunc("/api/client/auth/login", s.handleClientLogin)
 	mux.HandleFunc("/api/client/auth/logout", s.handleClientLogout)
 	mux.HandleFunc("/api/client/auth/refresh", s.handleClientRefresh)
 	mux.HandleFunc("/api/client/profile", s.handleClientProfile)
 	mux.HandleFunc("/api/client/billing", s.handleClientBilling)
-	mux.HandleFunc("/api/client/billing/", s.handleClientBillingActions)
+	mux.HandleFunc("/api/client/billing/", s.withIdempotency("client-billing", s.handleClientBillingActions))
 	// Client keys for managing API keys bound to their client account
 	mux.HandleFunc("/api/client/keys", s.handleClientKeys)
 	mux.HandleFunc("/api/client/keys/", s.handleClientKeys)
@@ -5461,7 +6622,7 @@ func (s *Server) Start() error {
 
 	server := &http.Server{
 		Addr:              s.port,
-		Handler:           s.withMetrics(s.withAudit(s.withCORS(s.withSecurityHeaders(mux)))),
+		Handler:           s.withRecover(s.withMetrics(s.withAudit(s.withCORS(s.withSecurityHeaders(mux))))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -5483,21 +6644,106 @@ func (s *Server) Start() error {
 	} else if !s.allowInsecureHTTP {
 		return fmt.Errorf("tls required: set LICENSE_SERVER_TLS_CERT/KEY or start with --allow-insecure-http for development")
 	}
+	s.httpMu.Lock()
+	s.httpServer = server
+	alreadyShuttingDown := s.shuttingDown
+	s.httpMu.Unlock()
+	if alreadyShuttingDown {
+		log.Printf("server Start called after Shutdown; not serving")
+		return nil
+	}
 	log.Printf("🌐 Listening on %s://%s", scheme, displayAddr)
 	s.startEmailQueueWorker()
 	defer s.stopEmailQueueWorker()
+	var serveErr error
 	if useTLS {
 		tlsConfig, err := s.buildTLSConfig()
 		if err != nil {
 			return err
 		}
 		server.TLSConfig = tlsConfig
-		return server.ListenAndServeTLS(s.tlsCertPath, s.tlsKeyPath)
-	}
-	if envBoolDefault("LICENSE_SERVER_TLS_TERMINATED_BY_PROXY", false) {
-		log.Printf("🌐 Local TLS disabled because LICENSE_SERVER_TLS_TERMINATED_BY_PROXY=true; ensure NPM forwards only trusted HTTPS traffic")
+		serveErr = server.ListenAndServeTLS(s.tlsCertPath, s.tlsKeyPath)
 	} else {
-		log.Printf("WARNING: starting licensing server without TLS; traffic will be unencrypted")
+		if envBoolDefault("LICENSE_SERVER_TLS_TERMINATED_BY_PROXY", false) {
+			log.Printf("🌐 Local TLS disabled because LICENSE_SERVER_TLS_TERMINATED_BY_PROXY=true; ensure NPM forwards only trusted HTTPS traffic")
+		} else {
+			log.Printf("WARNING: starting licensing server without TLS; traffic will be unencrypted")
+		}
+		serveErr = server.ListenAndServe()
 	}
-	return server.ListenAndServe()
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		return nil // graceful Shutdown
+	}
+	return serveErr
+}
+
+// --- admin list pagination ---
+//
+// limit/offset are opt-in: without them list endpoints keep returning
+// the full array (response shape unchanged). With either parameter the
+// storage Page methods are used (limit default 50, cap 200; offset
+// default 0, cap 1_000_000) and X-Limit/X-Offset/X-Has-More headers are
+// set. X-Total-Count is set only when the exact total is known (last
+// page); storage exposes no count methods yet (integrator follow-up),
+// so a fabricated total is never sent.
+const (
+	adminPageDefaultLimit = 50
+	adminPageMaxLimit     = 200
+	adminPageMaxOffset    = 1000000
+)
+
+func parseAdminPage(r *http.Request) (page Page, paginated bool, err error) {
+	q := r.URL.Query()
+	rawLimit, rawOffset := strings.TrimSpace(q.Get("limit")), strings.TrimSpace(q.Get("offset"))
+	if rawLimit == "" && rawOffset == "" {
+		return Page{}, false, nil
+	}
+	page = Page{Limit: adminPageDefaultLimit}
+	if rawLimit != "" {
+		parsed, convErr := strconv.Atoi(rawLimit)
+		if convErr != nil || parsed <= 0 {
+			return Page{}, false, fmt.Errorf("limit must be a positive integer")
+		}
+		page.Limit = parsed
+		if page.Limit > adminPageMaxLimit {
+			page.Limit = adminPageMaxLimit
+		}
+	}
+	if rawOffset != "" {
+		parsed, convErr := strconv.Atoi(rawOffset)
+		if convErr != nil || parsed < 0 {
+			return Page{}, false, fmt.Errorf("offset must be a non-negative integer")
+		}
+		page.Offset = parsed
+		if page.Offset > adminPageMaxOffset {
+			page.Offset = adminPageMaxOffset
+		}
+	}
+	return page, true, nil
+}
+
+// setPageHeaders trims a limit+1 probe row and sets pagination headers.
+func setPageHeaders[T any](w http.ResponseWriter, page Page, items []T) []T {
+	hasMore := len(items) > page.Limit
+	if hasMore {
+		items = items[:page.Limit]
+	}
+	w.Header().Set("X-Limit", strconv.Itoa(page.Limit))
+	w.Header().Set("X-Offset", strconv.Itoa(page.Offset))
+	w.Header().Set("X-Has-More", strconv.FormatBool(hasMore))
+	if !hasMore {
+		w.Header().Set("X-Total-Count", strconv.Itoa(page.Offset+len(items)))
+	}
+	return items
+}
+
+func slicePage[T any](page Page, items []T) []T {
+	if page.Offset >= len(items) {
+		return []T{}
+	}
+	end := page.Offset + page.Limit + 1 // +1 probe row for X-Has-More
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[page.Offset:end]
 }

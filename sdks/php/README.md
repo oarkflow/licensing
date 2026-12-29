@@ -1,6 +1,8 @@
+> **0.2.0 (breaking):** `trusted_signing_public_keys_pem` is REQUIRED — the server RSA signing public key(s) provisioned with your application, never fetched from the server or license file. Activation responses are signature-verified against the trusted set before anything is persisted; envelope decryption then fails closed in PHP (see limit below), so online activation currently requires the Go/TypeScript SDK. Package publication (npm/Packagist) is not verified — install from this repository until a signed release is published. No compliance certification is claimed.
+
 # PHP Licensing SDK
 
-A PHP SDK for integrating hardware-bound software licensing into PHP applications with enterprise-grade security features. This SDK provides secure license validation, signature verification, encrypted license storage, and comprehensive cryptographic utilities.
+A PHP SDK for integrating hardware-bound software licensing into PHP applications with signature verification against caller-provisioned trusted keys. **Limit (0.2.0): online v2 device-sealed envelope decryption is not yet implemented in PHP — `License::decrypt` verifies the envelope signature and then fails closed with an unsupported-envelope error; legacy v1 licenses are rejected. Offline v2 bundle/manifest verification is implemented. Use the Go or TypeScript SDK for online activation.**
 
 ## Features
 
@@ -230,7 +232,7 @@ The decrypted license contains:
     'expires_at' => '2026-01-01T00:00:00Z',
     'last_activated_at' => '2025-01-01T00:00:00Z',
     'current_activations' => 2,
-    'max_devices' => 5,
+    'max_devices' => 5, // 0 is normalized to 1 by the server, never unlimited
     'device_count' => 2,
     'is_revoked' => false,
     'revoked_at' => null,

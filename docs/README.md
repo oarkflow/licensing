@@ -87,7 +87,7 @@ For due online checks, the Go client permits cached use during a server outage f
    > Upgrading from an older release? Follow the SQLite migration guide in `docs/sqlite_migration.md` after deploying the new binaries.
 3. **Run the server:**
    ```bash
-   go run .
+   go run ./cmd server --allow-insecure-http   # local dev; production needs TLS + APP_ENV=production
    ```
    On startup the server logs the active storage backend, TLS mode, and the location of the exported public key (`~/.licensing/server_public_key.pem`).
 4. **Use the admin APIs:** include `X-API-Key: <key>` on every request.
@@ -227,7 +227,7 @@ With this flow, spoofing the device identity requires stealing or using the regi
 
 1. **(Optional) Point to a remote server:**
    ```bash
-   go run ./client --server-url "https://licensing.example.com"
+   go run ./client --server-url "https://licensing.example.com" --trusted-signing-key /path/to/server_signing_public_key.pem
    ```
    Defaults to `https://localhost:6601`.
 2. **Seed activation data (optional):** Place the credentials you want to reuse into a JSON file and pass it with `--license-file`. The file must include `email`, `client_id`, and `license_key`.
@@ -468,3 +468,6 @@ storage.go          # in-memory + persistent storage backends
 client/app.go       # CLI activation + runtime verification
 README.md           # this file
 ```
+
+
+> Sample client status endpoint: loopback-only (127.0.0.1:8081), requires `LICENSE_STATUS_TOKEN` bearer auth, returns a redacted summary only — never the license key.

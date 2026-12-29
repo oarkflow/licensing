@@ -1,4 +1,9 @@
-# Production Device Management Tasks
+# Tasks
+
+> 0.2.0 audit note: a checked box below is a historical claim, not verified
+> evidence. Billing/RBAC/approval/audit items were unchecked in 0.2.0 until
+> re-verified end-to-end. Do not cite this file as compliance evidence.
+
 
 ## Protocol and Documentation
 - [x] Document canonical device fingerprint as `fp:v2:<alg>:SHA256(device_proof_public_key)`.
@@ -66,7 +71,7 @@
 ## Payment Gateway Abstraction
 - [x] Define a provider adapter interface for checkout/session creation, payment method setup, recurring subscription sync, payment capture, cancellation, and webhook verification.
 - [x] Implement a manual/offline gateway for clients that require bank transfer, purchase order, or approval-before-payment workflows.
-- [x] Implement Stripe adapter support.
+- [ ] Implement Stripe adapter support.
 - [x] Add extension points for PayPal/Razorpay/eSewa/Khalti or client-specific gateways without changing subscription lifecycle logic.
 
 ## Recurring Billing Automation
@@ -88,16 +93,16 @@
 - [x] Queue reminder emails from billing scheduler using the existing email queue.
 
 ## Approval System
-- [x] Add approval request lifecycle APIs for pending, approved, rejected, and expired decisions.
+- [ ] Add approval request lifecycle APIs for pending, approved, rejected, and expired decisions.
 - [x] Support payment method approvals and manual invoice/payment approvals.
-- [x] Record approval decisions in audit events.
+- [ ] Record approval decisions in audit events.
 - [x] Notify customers/admins when approvals are requested or decided.
 
 ## Admin UI
 - [x] Add billing gateway configuration screens.
 - [x] Add subscription detail billing timeline with invoices, attempts, reminders, and approvals.
 - [x] Add invoice list and invoice detail screens.
-- [x] Add approval queue with approve/reject actions.
+- [ ] Add approval queue with approve/reject actions.
 - [x] Add customer payment method visibility and administrative disable controls.
 
 ## Webhooks and Reconciliation
@@ -108,6 +113,6 @@
 
 ## Security, Compliance, and Operations
 - [x] Store gateway credentials securely and avoid persisting raw card/bank details.
-- [x] Add RBAC permissions for billing read/write, gateway admin, approval decisions, and refund/cancel actions.
-- [x] Add audit events for billing configuration, invoice, payment, subscription, and approval changes.
+- [ ] Add RBAC permissions for billing read/write, gateway admin, approval decisions, and refund/cancel actions.
+- [ ] Add audit events for billing configuration, invoice, payment, subscription, and approval changes.
 - [x] Add operational runbook for failed billing jobs, webhook replay, gateway outage, and manual collection fallback.

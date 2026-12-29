@@ -21,7 +21,7 @@ func TestSQLiteAPIKeysPersistNullableOwnerForeignKeys(t *testing.T) {
 	}
 	defer lm.Close()
 
-	admin, err := lm.CreateAdminUser(ctx, "admin", "password123")
+	admin, err := lm.CreateAdminUser(ctx, "admin", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestSQLiteAPIKeyRestrictionsPersist(t *testing.T) {
 	}
 	defer lm.Close()
 
-	admin, err := lm.CreateAdminUser(ctx, "restricted", "password123")
+	admin, err := lm.CreateAdminUser(ctx, "restricted", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}

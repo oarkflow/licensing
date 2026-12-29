@@ -10,15 +10,31 @@ import (
 	"strings"
 )
 
-// NIST SP 800-57: Device fingerprint is not a cryptographic key, but is used to bind
-// secrets to a specific device as an additional security control. It is not used for
-// encryption or key derivation.
+// The hardware fingerprint in this package is a diagnostic signal only.
+// It is derived from OS-reported identifiers that any local process can
+// read or spoof, so it is NOT proof of device possession and must never
+// be used for encryption, key derivation, seat enforcement, or trial
+// eligibility on its own. Device identity for licensing decisions comes
+// from the enrolled device proof key (see pkg/client device providers
+// and pkg/licensing device proof). The fingerprint is useful for
+// support/diagnostics and as one weak repeat-trial signal among several.
 
-// Security constants
-const (
-	// Application-specific salt to prevent cross-application correlation
-	appSalt = "licensing-system-v1-2025"
-)
+// defaultAppSalt is used when the operator does not set a per-deployment
+// salt. A shared constant salt lets the same machine be correlated
+// across vendors using this library; set FingerprintSaltEnv to a unique
+// per-product value to prevent that. Changing the salt changes every
+// fingerprint.
+const defaultAppSalt = "licensing-system-v1-2025"
+
+// FingerprintSaltEnv names the env var for a per-deployment salt.
+const FingerprintSaltEnv = "LICENSE_DEVICE_FINGERPRINT_SALT"
+
+func appSalt() string {
+	if salt := strings.TrimSpace(os.Getenv(FingerprintSaltEnv)); salt != "" {
+		return salt
+	}
+	return defaultAppSalt
+}
 
 // Identifier represents a device identifier with priority for stability
 type Identifier struct {
@@ -194,7 +210,7 @@ func generateFingerprint(ids map[string]string) (string, error) {
 		parts = append(parts, id.Key+"="+id.Value)
 	}
 
-	data := strings.Join(append([]string{appSalt}, parts...), "|")
+	data := strings.Join(append([]string{appSalt()}, parts...), "|")
 	hash := sha256.Sum256([]byte(data))
 	return "hw:v1:" + fmt.Sprintf("%x", hash), nil
 }
@@ -366,20 +382,17 @@ func getWindowsIdentifiers(isContainer bool) (map[string]string, error) {
 
 	}
 
-	// BIOS/UEFI UUID - survives reboots, restarts, hardware upgrades
-	cmd := exec.Command("wmic", "csproduct", "get", "UUID")
-	if output, err := cmd.Output(); err == nil {
-		lines := strings.Split(string(output), "\n")
-		if len(lines) >= 2 {
-			uuid := strings.TrimSpace(lines[1])
-			if uuid != "" && !isPlaceholderSerial(uuid) {
-				ids["bios_uuid"] = uuid
-			}
-		}
+	// BIOS/UEFI UUID - survives reboots, restarts, hardware upgrades.
+	// PowerShell CIM is primary; wmic is deprecated/removed on newer
+	// Windows and is only a fallback.
+	if uuid := windowsCIMValue("Win32_ComputerSystemProduct", "UUID"); uuid != "" && !isPlaceholderSerial(uuid) {
+		ids["bios_uuid"] = uuid
+	} else if uuid := windowsWMICValue("csproduct", "UUID"); uuid != "" && !isPlaceholderSerial(uuid) {
+		ids["bios_uuid"] = uuid
 	}
 
 	// Windows Machine GUID - stable, survives reboots and most changes
-	cmd = exec.Command("reg", "query",
+	cmd := exec.Command("reg", "query",
 		"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography",
 		"/v", "MachineGuid")
 	if output, err := cmd.Output(); err == nil {
@@ -813,8 +826,20 @@ func GetDeviceFingerPrint() (string, error) {
 	return deviceInfo.Fingerprint, nil
 }
 
-func getWindowsSystemSerial() string {
-	output, err := exec.Command("wmic", "bios", "get", "SerialNumber").Output()
+// windowsCIMValue reads one property via PowerShell Get-CimInstance.
+// Class/property names are fixed internal constants, never user input.
+func windowsCIMValue(class, property string) string {
+	script := "(Get-CimInstance -ClassName " + class + ")." + property
+	output, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(output))
+}
+
+// windowsWMICValue is the legacy fallback for old Windows versions.
+func windowsWMICValue(alias, property string) string {
+	output, err := exec.Command("wmic", alias, "get", property).Output()
 	if err != nil {
 		return ""
 	}
@@ -825,16 +850,18 @@ func getWindowsSystemSerial() string {
 	return strings.TrimSpace(lines[1])
 }
 
+func getWindowsSystemSerial() string {
+	if serial := windowsCIMValue("Win32_BIOS", "SerialNumber"); serial != "" {
+		return serial
+	}
+	return windowsWMICValue("bios", "SerialNumber")
+}
+
 func getWindowsBoardSerial() string {
-	output, err := exec.Command("wmic", "baseboard", "get", "SerialNumber").Output()
-	if err != nil {
-		return ""
+	if serial := windowsCIMValue("Win32_BaseBoard", "SerialNumber"); serial != "" {
+		return serial
 	}
-	lines := strings.Split(string(output), "\n")
-	if len(lines) < 2 {
-		return ""
-	}
-	return strings.TrimSpace(lines[1])
+	return windowsWMICValue("baseboard", "SerialNumber")
 }
 
 // isPlaceholderSerial checks if a serial is a common placeholder value

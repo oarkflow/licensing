@@ -27,6 +27,7 @@ func (s *InMemoryStorage) SaveCouponCode(_ context.Context, coupon *CouponCode) 
 	if _, exists := s.couponsByCode[code]; exists {
 		return errCouponExists
 	}
+	coupon.Version = 1
 	copy := cloneCouponCode(coupon)
 	copy.Code = code
 	s.coupons[copy.ID] = copy
@@ -44,6 +45,10 @@ func (s *InMemoryStorage) UpdateCouponCode(_ context.Context, coupon *CouponCode
 	if !exists {
 		return errCouponMissing
 	}
+	if coupon.Version > 0 && coupon.Version != current.Version {
+		return ErrVersionConflict
+	}
+	coupon.Version = current.Version + 1
 	oldCode := normalizeCouponCode(current.Code)
 	newCode := normalizeCouponCode(coupon.Code)
 	if newCode == "" {
@@ -101,6 +106,11 @@ func (s *InMemoryStorage) SaveCouponRedemption(_ context.Context, redemption *Co
 	defer s.mu.Unlock()
 	if _, exists := s.couponRedemptions[redemption.ID]; exists {
 		return errCouponRedemptionExists
+	}
+	for _, existing := range s.couponRedemptions {
+		if existing.CouponID == redemption.CouponID && existing.LicenseID == redemption.LicenseID {
+			return ErrCouponAlreadyRedeemed
+		}
 	}
 	copy := cloneCouponRedemption(redemption)
 	s.couponRedemptions[copy.ID] = copy

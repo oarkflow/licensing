@@ -2,6 +2,22 @@
 
 Deterministic fixtures keep every client SDK aligned with the Go reference implementation. Each bundle captures the exact activation, response, and on-disk artifacts for a known license so other runtimes can replay the crypto without a running server.
 
+## v2 fixtures (0.2.0, current)
+
+`v2/` contains Go-produced fixtures (pkg/crypto
+`MarshalRevocationManifest` / `MarshalAndSignOfflineBundle` /
+`SealToDevice`, generated 2026-12-29): revocation manifest response + raw
+bytes, offline bundle, v2 activation response, fixture metadata, and a
+**test-only** device key (`test_only_device_key.pem` — never use in
+production; the fixture signing key is likewise test-only). Manifest and
+bundle signatures cover a domain prefix plus the exact raw payload bytes;
+SDK verifiers must not re-marshal. TypeScript verifies all three
+(`sdks/typescript/scripts/verifyFixtures.ts`, test suite); PHP verifies
+signatures and fails closed on envelope decryption
+(`sdks/php/scripts/verify-fixtures.php`, not run in the audit environment
+— php absent). The v1 bundle below is retained only to prove legacy
+rejection.
+
 ## Directory layout
 
 ```

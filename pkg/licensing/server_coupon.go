@@ -1,10 +1,16 @@
 package licensing
 
 import (
+	"crypto/subtle"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// couponProofPurpose is the device-proof challenge purpose for
+// client-authenticated coupon redemption.
+const couponProofPurpose = "coupon"
 
 type saveCouponRequest struct {
 	Code                    string               `json:"code"`
@@ -25,6 +31,73 @@ type redeemCouponRequest struct {
 	Code       string            `json:"code"`
 	RedeemedBy string            `json:"redeemed_by,omitempty"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
+	// Client-authentication material (required on the non-admin path;
+	// licensing-go sends these in body and headers). DeviceProof must
+	// be a fresh proof for purpose "coupon" from the activated device.
+	LicenseKey        string       `json:"license_key,omitempty"`
+	ClientID          string       `json:"client_id,omitempty"`
+	Email             string       `json:"email,omitempty"`
+	DeviceFingerprint string       `json:"device_fingerprint,omitempty"`
+	DeviceProof       *DeviceProof `json:"device_proof,omitempty"`
+}
+
+// verifyCouponClientAuth authenticates a non-admin coupon redemption
+// BEFORE anything is applied: license key (constant-time), client,
+// email/identity, an activated trusted device, and a consumed-challenge
+// device proof verified against the device's pinned key. Returns the
+// authenticated email to record as redeemed_by (never caller-supplied).
+func (s *Server) verifyCouponClientAuth(r *http.Request, licenseID string, req *redeemCouponRequest) (string, error) {
+	if req.LicenseKey == "" {
+		req.LicenseKey = strings.TrimSpace(r.Header.Get("X-License-Key"))
+	}
+	if req.ClientID == "" {
+		req.ClientID = strings.TrimSpace(r.Header.Get("X-Client-ID"))
+	}
+	if req.DeviceFingerprint == "" {
+		req.DeviceFingerprint = strings.TrimSpace(r.Header.Get("X-Device-Fingerprint"))
+	}
+	licenseKey := normalizeLicenseKey(req.LicenseKey)
+	clientID := strings.TrimSpace(req.ClientID)
+	email := normalizeEmail(req.Email)
+	fingerprint := strings.TrimSpace(req.DeviceFingerprint)
+	if licenseKey == "" || clientID == "" || email == "" || fingerprint == "" {
+		return "", fmt.Errorf("license_key, client_id, email and device_fingerprint are required")
+	}
+	if req.DeviceProof == nil {
+		return "", fmt.Errorf("device proof is required")
+	}
+	license, err := s.lm.storage.GetLicense(r.Context(), licenseID)
+	if err != nil || license == nil {
+		return "", fmt.Errorf("license not found")
+	}
+	if subtle.ConstantTimeCompare([]byte(licenseKey), []byte(normalizeLicenseKey(license.LicenseKey))) != 1 {
+		return "", fmt.Errorf("license key mismatch")
+	}
+	if license.IsRevoked {
+		return "", fmt.Errorf("license has been revoked")
+	}
+	if !license.ExpiresAt.IsZero() && time.Now().After(license.ExpiresAt) {
+		return "", fmt.Errorf("license has expired")
+	}
+	if _, _, err := s.lm.resolveLicenseIdentity(license, &ActivationRequest{Email: email, ClientID: clientID}, false); err != nil {
+		return "", err
+	}
+	device := license.Devices[fingerprint]
+	if device == nil || !deviceCanVerify(device) {
+		return "", fmt.Errorf("device is not activated for this license")
+	}
+	if err := s.consumeDeviceChallenge(req.DeviceProof, couponProofPurpose); err != nil {
+		return "", err
+	}
+	proofReq := &ActivationRequest{
+		LicenseKey: licenseKey, ClientID: clientID, Email: email,
+		ProductID: license.ProductID, DeviceFingerprint: fingerprint,
+		DeviceProof: req.DeviceProof,
+	}
+	if _, err := verifyRequestDeviceProof(proofReq, couponProofPurpose, device); err != nil {
+		return "", err
+	}
+	return email, nil
 }
 
 func (s *Server) handleCoupons(w http.ResponseWriter, r *http.Request) {

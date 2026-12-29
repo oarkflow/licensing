@@ -15,8 +15,19 @@ import (
 )
 
 // tpmDeviceKeyProvider communicates with a hardware TPM 2.0 device through the
-// go-tpm library. It lazily creates a primary RSA key for signing
-// (TPM_ALG_RSAPSS + SHA256) and keeps the handle until Close is invoked.
+// go-tpm library. It creates a general-purpose primary RSA key
+// (sign + decrypt, unrestricted, TPM_ALG_NULL scheme) so the same
+// enrolled device key can sign device proofs (RSA-PSS-SHA256, scheme
+// chosen at sign time) and unwrap license envelopes (RSA-OAEP-SHA256,
+// scheme chosen at decrypt time). The handle is kept until Close.
+//
+// Honest limits: the primary is recreated deterministically from the
+// TPM seed with empty auth and no PCR policy, so any local process
+// with TPM access can recreate and use the same key; this binds the
+// license to the machine/TPM, not to a user or application. There is
+// no EK/AK attestation: the server cannot verify the key really lives
+// in a TPM. Changing the template in 0.2.0 changes the derived key, so
+// devices enrolled with the old sign-only template must re-activate.
 type tpmDeviceKeyProvider struct {
 	path   string
 	rwc    io.ReadWriteCloser
@@ -42,11 +53,12 @@ func NewTPMDeviceKeyProvider(device string) (SigningProvider, error) {
 		return nil, fmt.Errorf("open tpm at %s: %w", path, err)
 	}
 	template := tpm2.Public{
-		Type:       tpm2.AlgRSA,
-		NameAlg:    tpm2.AlgSHA256,
-		Attributes: tpm2.FlagSignerDefault,
+		Type:    tpm2.AlgRSA,
+		NameAlg: tpm2.AlgSHA256,
+		Attributes: tpm2.FlagSign | tpm2.FlagDecrypt | tpm2.FlagFixedTPM |
+			tpm2.FlagFixedParent | tpm2.FlagSensitiveDataOrigin | tpm2.FlagUserWithAuth,
 		RSAParameters: &tpm2.RSAParams{
-			Sign:        &tpm2.SigScheme{Alg: tpm2.AlgRSAPSS, Hash: tpm2.AlgSHA256},
+			Sign:        &tpm2.SigScheme{Alg: tpm2.AlgNull},
 			KeyBits:     2048,
 			ExponentRaw: 0,
 		},
@@ -86,6 +98,23 @@ func (p *tpmDeviceKeyProvider) Sign(digest []byte) ([]byte, error) {
 		return nil, fmt.Errorf("tpm sign failed: %w", err)
 	}
 	return sig.RSA.Signature, nil
+}
+
+// DecryptOAEP unwraps an RSA-OAEP-SHA256 ciphertext with the TPM key.
+// label is passed without a trailing NUL; the TPM appends one, matching
+// crypto.RSAOAEPUnwrapLabel on the encrypting side.
+func (p *tpmDeviceKeyProvider) DecryptOAEP(ciphertext []byte, label string) ([]byte, error) {
+	if len(ciphertext) == 0 {
+		return nil, fmt.Errorf("ciphertext required")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	plaintext, err := tpm2.RSADecrypt(p.rwc, p.handle, "", ciphertext,
+		&tpm2.AsymScheme{Alg: tpm2.AlgOAEP, Hash: tpm2.AlgSHA256}, label)
+	if err != nil {
+		return nil, fmt.Errorf("tpm rsa decrypt failed: %w", err)
+	}
+	return plaintext, nil
 }
 
 func (p *tpmDeviceKeyProvider) Close() error {

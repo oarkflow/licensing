@@ -47,6 +47,13 @@ type Signer interface {
 	KeyID() string
 }
 
+// Verifier is implemented by signers that can also verify signatures
+// (Ed25519Signer does). VerifyChain uses it when available and reports
+// unsigned/unverifiable events honestly when it is not.
+type Verifier interface {
+	Verify(data []byte, signature string) bool
+}
+
 // AuditLoggerConfig configures the audit logger
 type AuditLoggerConfig struct {
 	Storage        Storage
@@ -133,7 +140,9 @@ func (l *AuditLogger) Log(ctx context.Context, event *Event) error {
 		event.Timestamp = time.Now().UTC()
 	}
 
-	if l.async {
+	// Security events are always synchronous, even in async mode: a
+	// queued-then-lost auth/billing event is a silent audit gap.
+	if l.async && !IsSecurityEvent(event) {
 		select {
 		case l.eventChan <- event:
 			return nil
@@ -215,225 +224,215 @@ func (l *AuditLogger) Query(ctx context.Context, filter *AuditFilter) ([]*Event,
 
 // GetStatistics retrieves aggregated statistics for audit events
 func (l *AuditLogger) GetStatistics(ctx context.Context, filter *AuditFilter) (*EventStatistics, error) {
-	events, err := l.Query(ctx, filter)
+	if filter == nil {
+		filter = &AuditFilter{}
+	}
+	bounded := *filter
+	if bounded.Limit <= 0 || bounded.Limit > 50000 {
+		bounded.Limit = 50000
+	}
+	events, err := l.Query(ctx, &bounded)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query events: %w", err)
 	}
-
+	total, err := l.storage.Count(ctx, filter)
+	if err != nil {
+		total = int64(len(events))
+	}
 	stats := &EventStatistics{
-		TotalEvents:      int64(len(events)),
+		TotalEvents:      total,
 		EventsByType:     make(map[EventType]int64),
 		EventsBySeverity: make(map[Severity]int64),
 	}
-
-	if len(events) > 0 {
-		stats.TimeRange.Start = events[0].Timestamp
-		stats.TimeRange.End = events[len(events)-1].Timestamp
-	}
-
 	for _, event := range events {
+		if stats.TimeRange.Start.IsZero() || event.Timestamp.Before(stats.TimeRange.Start) {
+			stats.TimeRange.Start = event.Timestamp
+		}
+		if event.Timestamp.After(stats.TimeRange.End) {
+			stats.TimeRange.End = event.Timestamp
+		}
 		stats.EventsByType[event.Type]++
 		stats.EventsBySeverity[event.Severity]++
-
 		if event.Result == "failure" {
 			stats.FailedEvents++
 		}
-
-		// Count security events
-		if event.Type == EventSecurityIntrusion ||
-			event.Type == EventSecurityTampering ||
-			event.Type == EventSecurityUnauthorized ||
-			event.Type == EventSecurityBruteForce ||
-			event.Type == EventSecurityAnomaly {
+		if IsSecurityEvent(event) {
 			stats.SecurityEvents++
 		}
 	}
-
 	return stats, nil
 }
 
-// VerifyChain verifies the integrity of the event chain
-func (l *AuditLogger) VerifyChain(ctx context.Context, events []*Event) (bool, []string) {
-	if !l.enableChaining {
-		return true, []string{"Event chaining not enabled"}
+// HeadHash returns the current chain head (last event hash), or "".
+func (l *AuditLogger) HeadHash() string {
+	l.hashMutex.Lock()
+	defer l.hashMutex.Unlock()
+	return l.lastEventHash
+}
+
+// Checkpoint returns the chain head and, when a signer is configured, a
+// signature over it. Persist checkpoints outside the audit database:
+// comparing a later chain against an earlier checkpoint is what makes
+// tail truncation detectable (a slice alone cannot prove completeness).
+func (l *AuditLogger) Checkpoint() (head string, signature string, err error) {
+	head = l.HeadHash()
+	if l.signer == nil {
+		return head, "", nil
 	}
+	signature, err = l.signer.Sign([]byte("audit-checkpoint:" + head))
+	return head, signature, err
+}
 
+// VerifyChain verifies hashes, linkage, and signatures of events in
+// ascending chain order. It reports (as errors) unsigned events when a
+// signer is configured, and notes when the slice is a partial chain
+// whose anchor cannot be verified from the slice alone.
+func (l *AuditLogger) VerifyChain(ctx context.Context, events []*Event) (bool, []string) {
+	return l.verifyChain(events, "", -1)
+}
+
+// VerifyChainWithHead additionally checks the slice ends at the
+// expected head hash (and count when >= 0), detecting tail truncation
+// relative to a previously recorded checkpoint.
+func (l *AuditLogger) VerifyChainWithHead(ctx context.Context, events []*Event, expectedHead string, expectedCount int) (bool, []string) {
+	return l.verifyChain(events, expectedHead, expectedCount)
+}
+
+func (l *AuditLogger) verifyChain(events []*Event, expectedHead string, expectedCount int) (bool, []string) {
+	if !l.enableChaining {
+		return false, []string{"event chaining is disabled; chain integrity cannot be verified"}
+	}
 	var errors []string
+	verifier, canVerify := l.signer.(Verifier)
+	unsigned := 0
 	var prevHash string
-
 	for i, event := range events {
-		// Verify hash
 		calculatedHash, err := l.calculateEventHash(event)
 		if err != nil {
 			errors = append(errors, fmt.Sprintf("Event %d: failed to calculate hash: %v", i, err))
 			continue
 		}
-
 		if calculatedHash != event.Hash {
-			errors = append(errors, fmt.Sprintf("Event %d: hash mismatch (expected: %s, got: %s)",
-				i, event.Hash, calculatedHash))
+			errors = append(errors, fmt.Sprintf("Event %d: hash mismatch", i))
 		}
-
-		// Verify chain linkage
+		if i == 0 && event.PrevHash != "" {
+			errors = append(errors, "partial chain: first event anchors to an event outside this slice; anchor not verified")
+		}
 		if i > 0 && event.PrevHash != prevHash {
-			errors = append(errors, fmt.Sprintf("Event %d: chain broken (expected prev_hash: %s, got: %s)",
-				i, prevHash, event.PrevHash))
+			errors = append(errors, fmt.Sprintf("Event %d: chain broken (prev_hash mismatch)", i))
 		}
-
-		// Verify signature if present
-		if event.Signature != "" && l.signer != nil {
-			// Signature verification would go here
-			// This would require a verifier interface
+		if event.Signature == "" {
+			unsigned++
+		} else if canVerify {
+			if !verifier.Verify([]byte(event.Hash), event.Signature) {
+				errors = append(errors, fmt.Sprintf("Event %d: signature verification failed", i))
+			}
 		}
-
 		prevHash = event.Hash
 	}
-
+	if l.signer != nil && unsigned > 0 {
+		errors = append(errors, fmt.Sprintf("%d event(s) are unsigned although a signer is configured", unsigned))
+	}
+	if expectedHead != "" && prevHash != expectedHead {
+		errors = append(errors, "chain head does not match expected checkpoint (possible tail truncation)")
+	}
+	if expectedCount >= 0 && len(events) != expectedCount {
+		errors = append(errors, fmt.Sprintf("event count %d does not match expected %d (possible truncation)", len(events), expectedCount))
+	}
 	return len(errors) == 0, errors
 }
 
-// GenerateComplianceReport generates a compliance-focused audit report
+// GenerateComplianceReport produces an internal audit summary. It is
+// NOT a SOC 2, HIPAA, or GDPR attestation and makes no such claim; the
+// framework argument is recorded as a label only. Events are bounded.
 func (l *AuditLogger) GenerateComplianceReport(ctx context.Context, compliance string, startTime, endTime time.Time) (*ComplianceReport, error) {
-	filter := &AuditFilter{
-		StartTime: &startTime,
-		EndTime:   &endTime,
-	}
-
+	const maxReportEvents = 5000
+	filter := &AuditFilter{StartTime: &startTime, EndTime: &endTime, Limit: maxReportEvents}
 	events, err := l.Query(ctx, filter)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query events: %w", err)
 	}
-
-	stats, err := l.GetStatistics(ctx, filter)
+	total, err := l.storage.Count(ctx, &AuditFilter{StartTime: &startTime, EndTime: &endTime})
+	if err != nil {
+		total = int64(len(events))
+	}
+	stats, err := l.GetStatistics(ctx, &AuditFilter{StartTime: &startTime, EndTime: &endTime})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get statistics: %w", err)
 	}
-
-	report := &ComplianceReport{
-		ReportID:    fmt.Sprintf("compliance-%d", time.Now().Unix()),
-		GeneratedAt: time.Now().UTC(),
-		TimeRange: TimeRange{
-			Start: startTime,
-			End:   endTime,
-		},
-		TotalEvents: int64(len(events)),
-		Compliance:  compliance,
-		Events:      events,
-		Statistics:  stats,
-		Violations:  []ComplianceViolation{},
+	if compliance == "" {
+		compliance = "internal"
 	}
-
-	// Check for compliance violations
-	report.Violations = l.checkComplianceViolations(events, compliance)
-
-	// Generate recommendations
-	report.Recommendations = l.generateRecommendations(events, stats, compliance)
-
+	report := &ComplianceReport{
+		ReportID:    fmt.Sprintf("audit-summary-%d", time.Now().Unix()),
+		GeneratedAt: time.Now().UTC(),
+		TimeRange:   TimeRange{Start: startTime, End: endTime},
+		TotalEvents: total,
+		Compliance:  compliance,
+		Disclaimer: "Internal audit summary only. This report is not a SOC 2, HIPAA, or GDPR " +
+			"attestation, certification, or compliance determination; it summarizes audit " +
+			"events recorded by this system for the stated period.",
+		Truncated:  total > int64(len(events)),
+		Events:     events,
+		Statistics: stats,
+		Violations: []ComplianceViolation{},
+	}
+	report.Violations = l.checkViolations(events)
+	report.Recommendations = l.generateRecommendations(events, stats)
 	return report, nil
 }
 
-// checkComplianceViolations checks for compliance violations
-func (l *AuditLogger) checkComplianceViolations(events []*Event, compliance string) []ComplianceViolation {
+// checkViolations flags concrete audit signals. Failed authentication
+// counts every auth-failure event type the server actually emits.
+func (l *AuditLogger) checkViolations(events []*Event) []ComplianceViolation {
 	var violations []ComplianceViolation
-
-	switch compliance {
-	case "SOC2":
-		violations = append(violations, l.checkSOC2Violations(events)...)
-	case "GDPR":
-		violations = append(violations, l.checkGDPRViolations(events)...)
-	case "HIPAA":
-		violations = append(violations, l.checkHIPAAViolations(events)...)
-	}
-
-	return violations
-}
-
-// checkSOC2Violations checks for SOC2 compliance violations
-func (l *AuditLogger) checkSOC2Violations(events []*Event) []ComplianceViolation {
-	var violations []ComplianceViolation
-
-	// Check for excessive failed authentication attempts
-	failedAuthCount := 0
+	failedAuth := 0
 	for _, event := range events {
-		if event.Type == EventAdminLogin && event.Result == "failure" {
-			failedAuthCount++
-		}
-	}
-
-	if failedAuthCount > 10 {
-		violations = append(violations, ComplianceViolation{
-			ID:          fmt.Sprintf("soc2-%d", time.Now().Unix()),
-			Type:        "excessive_failed_auth",
-			Severity:    SeverityWarning,
-			Description: fmt.Sprintf("Excessive failed authentication attempts detected: %d", failedAuthCount),
-			Timestamp:   time.Now().UTC(),
-			Remediation: "Review authentication mechanisms and implement account lockout policies",
-		})
-	}
-
-	return violations
-}
-
-// checkGDPRViolations checks for GDPR compliance violations
-func (l *AuditLogger) checkGDPRViolations(events []*Event) []ComplianceViolation {
-	var violations []ComplianceViolation
-
-	// Check for data access without proper authorization
-	for _, event := range events {
-		if event.Type == EventSecurityUnauthorized && event.ResourceType == "license" {
+		switch {
+		case event.Type == EventAuthFailed || (event.Type == EventAdminLogin && event.Result == "failure"):
+			failedAuth++
+		case event.Type == EventSecurityUnauthorized:
 			violations = append(violations, ComplianceViolation{
-				ID:          fmt.Sprintf("gdpr-%s", event.ID),
-				Type:        "unauthorized_data_access",
-				Severity:    SeverityCritical,
-				Description: "Unauthorized access to personal data detected",
-				EventID:     event.ID,
-				Timestamp:   event.Timestamp,
-				Remediation: "Review access controls and implement stricter authorization policies",
+				ID: "unauthorized-" + event.ID, Type: "unauthorized_access",
+				Severity: SeverityCritical, Description: "Unauthorized access attempt recorded",
+				EventID: event.ID, Timestamp: event.Timestamp,
+				Remediation: "Review access controls and the actor involved",
+			})
+		case event.Type == EventSecurityTampering || event.Type == EventVerificationTampered:
+			violations = append(violations, ComplianceViolation{
+				ID: "tampering-" + event.ID, Type: "tampering_detected",
+				Severity: SeverityCritical, Description: "Tampering signal recorded",
+				EventID: event.ID, Timestamp: event.Timestamp,
+				Remediation: "Investigate immediately and verify the audit chain against a checkpoint",
 			})
 		}
 	}
-
-	return violations
-}
-
-// checkHIPAAViolations checks for HIPAA compliance violations
-func (l *AuditLogger) checkHIPAAViolations(events []*Event) []ComplianceViolation {
-	var violations []ComplianceViolation
-
-	// HIPAA-specific checks would go here
-	// This is a placeholder for healthcare-specific compliance
-
-	return violations
-}
-
-// generateRecommendations generates security and compliance recommendations
-func (l *AuditLogger) generateRecommendations(events []*Event, stats *EventStatistics, compliance string) []string {
-	var recommendations []string
-
-	// Check for high rate of failed verifications
-	if stats.FailedEvents > stats.TotalEvents/10 {
-		recommendations = append(recommendations,
-			"High failure rate detected. Consider reviewing license verification logic and client implementations.")
+	if failedAuth > 10 {
+		violations = append(violations, ComplianceViolation{
+			ID: fmt.Sprintf("failed-auth-%d", time.Now().Unix()), Type: "excessive_failed_auth",
+			Severity:    SeverityWarning,
+			Description: fmt.Sprintf("Excessive failed authentication attempts: %d", failedAuth),
+			Timestamp:   time.Now().UTC(),
+			Remediation: "Review source IPs/accounts; lockout and rate limiting are enforced in v0.2.0",
+		})
 	}
+	return violations
+}
 
-	// Check for security events
+func (l *AuditLogger) generateRecommendations(events []*Event, stats *EventStatistics) []string {
+	var recommendations []string
+	if stats.TotalEvents > 0 && stats.FailedEvents > stats.TotalEvents/10 {
+		recommendations = append(recommendations,
+			"High failure rate detected. Review license verification and client implementations.")
+	}
 	if stats.SecurityEvents > 0 {
 		recommendations = append(recommendations,
-			"Security events detected. Review and investigate all security incidents immediately.")
+			"Security events recorded. Review and investigate each incident.")
 	}
-
-	// Compliance-specific recommendations
-	switch compliance {
-	case "SOC2":
-		if stats.EventsByType[EventAdminAction] > 100 {
-			recommendations = append(recommendations,
-				"High volume of administrative actions. Consider implementing change approval workflows.")
-		}
-	case "GDPR":
+	if l.signer == nil {
 		recommendations = append(recommendations,
-			"Ensure all personal data access is logged and users can request data deletion.")
+			"No audit signing key configured (LICENSE_AUDIT_SIGNING_KEY); events are hash-chained but unsigned, and tail truncation is only detectable against an externally stored checkpoint.")
 	}
-
 	return recommendations
 }
 

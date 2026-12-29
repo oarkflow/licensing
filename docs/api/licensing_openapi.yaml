@@ -114,9 +114,6 @@ components:
         password:
           type: string
           format: password
-        mfa_code:
-          type: string
-          description: Optional TOTP or magic-link code when the account enforces MFA.
         device_id:
           type: string
           description: Client-generated identifier used for risk analysis and session binding.
@@ -265,7 +262,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: Invalid credentials, MFA failure, or suspended tenant.
+          description: Invalid credentials or suspended tenant. (MFA/WebAuthn/OIDC are not implemented in 0.2.0.)
           content:
             application/json:
               schema:

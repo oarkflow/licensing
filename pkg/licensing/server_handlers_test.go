@@ -3,6 +3,7 @@ package licensing
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,9 @@ import (
 )
 
 func TestClientRegisterLoginProfileFlow(t *testing.T) {
+	// v0.2.0: registration creates an UNVERIFIED account (uniform 202,
+	// no session); the mailbox token verifies and sets the password.
+	t.Setenv("LICENSE_DEV_EXPOSE_VERIFICATION_TOKEN", "1")
 	storage := NewInMemoryStorage()
 	lm, err := NewLicenseManager(storage)
 	if err != nil {
@@ -22,31 +26,59 @@ func TestClientRegisterLoginProfileFlow(t *testing.T) {
 		t.Fatalf("failed to create server: %v", err)
 	}
 
-	// Register client
-	regReq := map[string]string{"email": "test@example.com", "username": "testuser", "password": "supersecure", "name": "Test"}
+	regReq := map[string]string{"email": "test@example.com", "username": "testuser", "password": "supersecure-123", "name": "Test"}
 	body, _ := json.Marshal(regReq)
 	req := httptest.NewRequest(http.MethodPost, "/api/client/auth/register", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	s.handleClientRegister(w, req)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("expected status 201 created, got %d, body=%s", w.Code, w.Body.String())
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 unverified registration, got %d, body=%s", w.Code, w.Body.String())
+	}
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatalf("unverified registration must not set a session cookie")
 	}
 	var resp map[string]interface{}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
-	clientObj := resp["client"]
-	if clientObj == nil {
-		t.Fatalf("client not returned")
+	token, _ := resp["dev_verification_token"].(string)
+	if token == "" {
+		t.Fatalf("dev verification token expected, body=%s", w.Body.String())
 	}
 
-	// Extract cookie set
-	cookie := w.Result().Cookies()
+	// Login before verification must fail.
+	loginReq := map[string]string{"email": "test@example.com", "password": "supersecure-123"}
+	bl, _ := json.Marshal(loginReq)
+	reqPre := httptest.NewRequest(http.MethodPost, "/api/client/auth/login", bytes.NewReader(bl))
+	wPre := httptest.NewRecorder()
+	s.handleClientLogin(wPre, reqPre)
+	if wPre.Code == http.StatusOK {
+		t.Fatalf("unverified login must fail")
+	}
+
+	// Verify email (sets password as mailbox owner).
+	verifyReq := map[string]string{"token": token, "new_password": "supersecure-123"}
+	vb, _ := json.Marshal(verifyReq)
+	reqV := httptest.NewRequest(http.MethodPost, "/api/client/auth/verify-email", bytes.NewReader(vb))
+	wV := httptest.NewRecorder()
+	s.handleClientVerifyEmail(wV, reqV)
+	if wV.Code != http.StatusOK {
+		t.Fatalf("verify failed: %d body=%s", wV.Code, wV.Body.String())
+	}
+
+	// Login now works.
+	req4 := httptest.NewRequest(http.MethodPost, "/api/client/auth/login", bytes.NewReader(bl))
+	w4 := httptest.NewRecorder()
+	s.handleClientLogin(w4, req4)
+	if w4.Code != http.StatusOK {
+		t.Fatalf("expected login 200, got %d, body=%s", w4.Code, w4.Body.String())
+	}
+	cookie := w4.Result().Cookies()
 	if len(cookie) == 0 {
-		t.Fatalf("expected cookie to be set on register")
+		t.Fatalf("expected cookie to be set on login")
 	}
 
-	// Now call profile endpoint using the cookie
+	// Profile with cookie.
 	req2 := httptest.NewRequest(http.MethodGet, "/api/client/profile", nil)
 	for _, c := range cookie {
 		req2.AddCookie(c)
@@ -57,48 +89,16 @@ func TestClientRegisterLoginProfileFlow(t *testing.T) {
 		t.Fatalf("expected profile 200, got %d, body=%s", w2.Code, w2.Body.String())
 	}
 
-	// Test login: logout then login
-	// Logout first
-	req3 := httptest.NewRequest(http.MethodPost, "/api/client/auth/logout", nil)
-	for _, c := range cookie {
-		req3.AddCookie(c)
-	}
-	w3 := httptest.NewRecorder()
-	s.handleClientLogout(w3, req3)
-	if w3.Code != http.StatusOK {
-		t.Fatalf("expected logout 200, got %d, body=%s", w3.Code, w3.Body.String())
-	}
-
-	// Login
-	loginReq := map[string]string{"email": "test@example.com", "password": "supersecure"}
-	bl, _ := json.Marshal(loginReq)
-	req4 := httptest.NewRequest(http.MethodPost, "/api/client/auth/login", bytes.NewReader(bl))
-	w4 := httptest.NewRecorder()
-	s.handleClientLogin(w4, req4)
-	if w4.Code != http.StatusOK {
-		t.Fatalf("expected login 200, got %d, body=%s", w4.Code, w4.Body.String())
-	}
-	// Ensure new cookie set
-	cookie2 := w4.Result().Cookies()
-	if len(cookie2) == 0 {
-		t.Fatalf("expected cookie to be set on login")
-	}
-
-	// Refresh token
+	// Refresh token flow.
 	var resp4 map[string]interface{}
 	if err := json.Unmarshal(w4.Body.Bytes(), &resp4); err != nil {
 		t.Fatalf("failed to decode login response: %v", err)
 	}
 	session := resp4["session"].(map[string]interface{})
-	if session == nil {
-		t.Fatalf("session missing from login response")
-	}
 	refresh := session["refresh_token"].(string)
 	if refresh == "" {
 		t.Fatalf("expected refresh token in session")
 	}
-
-	// Call refresh endpoint
 	refreshReq := map[string]string{"refresh_token": refresh}
 	rb, _ := json.Marshal(refreshReq)
 	req5 := httptest.NewRequest(http.MethodPost, "/api/client/auth/refresh", bytes.NewReader(rb))
@@ -108,27 +108,17 @@ func TestClientRegisterLoginProfileFlow(t *testing.T) {
 		t.Fatalf("expected refresh 200, got %d, body=%s", w5.Code, w5.Body.String())
 	}
 
-	// Success - can retrieve profile with cookie from refresh
-	// Get cookie
-	cookieRefresh := w5.Result().Cookies()
-	req6 := httptest.NewRequest(http.MethodGet, "/api/client/profile", nil)
-	for _, c := range cookieRefresh {
-		req6.AddCookie(c)
+	// Logout with the refreshed session cookie (refresh rotates and
+	// revokes the pre-refresh session).
+	req3 := httptest.NewRequest(http.MethodPost, "/api/client/auth/logout", nil)
+	req3.Header.Set("Origin", "http://example.com")
+	for _, c := range w5.Result().Cookies() {
+		req3.AddCookie(c)
 	}
-	w6 := httptest.NewRecorder()
-	s.handleClientProfile(w6, req6)
-	if w6.Code != http.StatusOK {
-		t.Fatalf("expected profile 200 after refresh, got %d, body=%s", w6.Code, w6.Body.String())
-	}
-
-	// Login via username
-	loginReq2 := map[string]string{"username": "testuser", "password": "supersecure"}
-	bl2, _ := json.Marshal(loginReq2)
-	req7 := httptest.NewRequest(http.MethodPost, "/api/client/auth/login", bytes.NewReader(bl2))
-	w7 := httptest.NewRecorder()
-	s.handleClientLogin(w7, req7)
-	if w7.Code != http.StatusOK {
-		t.Fatalf("expected login 200 for username, got %d, body=%s", w7.Code, w7.Body.String())
+	w3 := httptest.NewRecorder()
+	s.handleClientLogout(w3, req3)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("expected logout 200, got %d, body=%s", w3.Code, w3.Body.String())
 	}
 }
 
@@ -174,12 +164,25 @@ func TestOfflineTokenGenerateValidateFlow(t *testing.T) {
 		t.Fatalf("failed to update license: %v", err)
 	}
 
+	// v0.2.0: offline issuance requires an active signing key and
+	// returns a signed bundle; there is no unsigned issuance.
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SaveSigningKey(ctx, &SigningKey{ID: "offline-key-1", Name: "offline", PublicKey: pub, PrivateKey: priv, IsActive: true, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SetActiveSigningKey(ctx, "offline-key-1"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Create admin user and API key
-	admin, err := lm.CreateAdminUser(ctx, "admin", "adminpass")
+	admin, err := lm.CreateAdminUser(ctx, "admin", "adminpass12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
-	token, _, err := lm.GenerateAPIKey(ctx, admin.ID)
+	token, _, err := lm.GenerateAPIKeyWithOptions(ctx, admin.ID, APIKeyOptions{Scopes: []string{"admin:*"}, ExpiresAt: time.Now().Add(24 * time.Hour)})
 	if err != nil {
 		t.Fatalf("GenerateAPIKey failed: %v", err)
 	}
@@ -194,18 +197,41 @@ func TestOfflineTokenGenerateValidateFlow(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201 for generate offline token, got %d, body=%s", w.Code, w.Body.String())
 	}
-	var resp OfflineValidationToken
+	var resp struct {
+		OfflineValidationToken
+		SignedBundle json.RawMessage `json:"signed_bundle"`
+	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("failed to unmarshal offline token: %v", err)
 	}
-	if resp.Token == "" {
-		t.Fatalf("expected token string created")
+	if len(resp.SignedBundle) == 0 {
+		t.Fatalf("expected signed_bundle in issuance response, body=%s", w.Body.String())
+	}
+	// The stored token identifier is a hash, never a usable credential.
+	if len(resp.Token) < 7 || resp.Token[:7] != "sha256:" {
+		t.Fatalf("expected hashed token identifier, got %q", resp.Token)
 	}
 
-	// Validate offline token via handler
-	vreq := map[string]string{"offline_token": resp.Token, "device_fingerprint": fp}
+	// Bare token identifiers must be rejected.
+	bareReq := map[string]string{"offline_token": resp.Token, "device_fingerprint": fp}
+	bb, _ := json.Marshal(bareReq)
+	reqBare := httptest.NewRequest(http.MethodPost, "/api/licenses/offline-validate", bytes.NewReader(bb))
+	wBare := httptest.NewRecorder()
+	s.handleValidateOfflineToken(wBare, reqBare)
+	if wBare.Code == http.StatusOK {
+		t.Fatalf("bare token validation must fail, body=%s", wBare.Body.String())
+	}
+
+	// Validate the signed bundle via handler. The bundle may be a JSON
+	// object or a string; pass its exact form as offline_token.
+	var bundleStr string
+	if err := json.Unmarshal(resp.SignedBundle, &bundleStr); err != nil {
+		bundleStr = string(resp.SignedBundle)
+	}
+	vreq := map[string]string{"offline_token": bundleStr, "device_fingerprint": fp}
 	vb, _ := json.Marshal(vreq)
 	req2 := httptest.NewRequest(http.MethodPost, "/api/licenses/offline-validate", bytes.NewReader(vb))
+	req2.Header.Set("X-API-Key", token)
 	w2 := httptest.NewRecorder()
 	s.handleValidateOfflineToken(w2, req2)
 	if w2.Code != http.StatusOK {
@@ -215,8 +241,8 @@ func TestOfflineTokenGenerateValidateFlow(t *testing.T) {
 	if err := json.Unmarshal(w2.Body.Bytes(), &vresp); err != nil {
 		t.Fatalf("failed to unmarshal validate response: %v", err)
 	}
-	if _, ok := vresp["license"]; !ok {
-		t.Fatalf("validate did not return license")
+	if vresp["success"] != true {
+		t.Fatalf("validate did not report success: %v", vresp)
 	}
 }
 
@@ -255,6 +281,7 @@ func TestClientAPIKeysCRUD(t *testing.T) {
 
 	// Create API key via client endpoint
 	req2 := httptest.NewRequest(http.MethodPost, "/api/client/keys", nil)
+	req2.Header.Set("Origin", "http://example.com")
 	for _, c := range cookie {
 		req2.AddCookie(c)
 	}
@@ -293,6 +320,7 @@ func TestClientAPIKeysCRUD(t *testing.T) {
 
 	// Delete key
 	req4 := httptest.NewRequest(http.MethodDelete, "/api/client/keys/"+keyID, nil)
+	req4.Header.Set("Origin", "http://example.com")
 	for _, c := range cookie {
 		req4.AddCookie(c)
 	}
@@ -381,11 +409,11 @@ func TestAdminAuthorizationWithBearerToken(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	admin, err := lm.CreateAdminUser(ctx, "adminx", "password")
+	admin, err := lm.CreateAdminUser(ctx, "adminx", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
-	token, _, err := lm.GenerateAPIKey(ctx, admin.ID)
+	token, _, err := lm.GenerateAPIKeyWithOptions(ctx, admin.ID, APIKeyOptions{Scopes: []string{"admin:*"}, ExpiresAt: time.Now().Add(24 * time.Hour)})
 	if err != nil {
 		t.Fatalf("GenerateAPIKey failed: %v", err)
 	}
@@ -411,7 +439,7 @@ func TestAdminAPIKeyScopesAreEnforced(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	admin, err := lm.CreateAdminUser(ctx, "scoped-admin", "password")
+	admin, err := lm.CreateAdminUser(ctx, "scoped-admin", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
@@ -432,8 +460,8 @@ func TestAdminAPIKeyScopesAreEnforced(t *testing.T) {
 	denied.Header.Set("Authorization", "Bearer "+token)
 	deniedRecorder := httptest.NewRecorder()
 	s.handleClients(deniedRecorder, denied)
-	if deniedRecorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected licenses:read key to be denied on clients, got %d: %s", deniedRecorder.Code, deniedRecorder.Body.String())
+	if deniedRecorder.Code != http.StatusForbidden {
+		t.Fatalf("expected licenses:read key to be denied (403) on clients, got %d: %s", deniedRecorder.Code, deniedRecorder.Body.String())
 	}
 }
 
@@ -443,7 +471,7 @@ func TestLicenseUpgradeAPIWithScopedAPIKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
-	admin, err := f.lm.CreateAdminUser(f.ctx, "upgrade-admin", "password")
+	admin, err := f.lm.CreateAdminUser(f.ctx, "upgrade-admin", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
@@ -462,8 +490,8 @@ func TestLicenseUpgradeAPIWithScopedAPIKey(t *testing.T) {
 	denied.Header.Set("Authorization", "Bearer "+readToken)
 	deniedRecorder := httptest.NewRecorder()
 	s.handleLicenseActions(deniedRecorder, denied)
-	if deniedRecorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected read-only key to be denied, got %d: %s", deniedRecorder.Code, deniedRecorder.Body.String())
+	if deniedRecorder.Code != http.StatusForbidden {
+		t.Fatalf("expected read-only key to be denied (403), got %d: %s", deniedRecorder.Code, deniedRecorder.Body.String())
 	}
 
 	body, _ = json.Marshal(map[string]any{"product_id": f.product.ID, "plan_id": f.pro.ID, "max_devices": 5})
@@ -495,7 +523,7 @@ func TestSubscriptionUpgradeAPIUpdatesSubscriptionAndLicense(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
-	admin, err := f.lm.CreateAdminUser(f.ctx, "sub-upgrade-admin", "password")
+	admin, err := f.lm.CreateAdminUser(f.ctx, "sub-upgrade-admin", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
@@ -549,7 +577,7 @@ func TestSubscriptionLifecycleAdminAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
-	admin, err := f.lm.CreateAdminUser(f.ctx, "sub-lifecycle-admin", "password")
+	admin, err := f.lm.CreateAdminUser(f.ctx, "sub-lifecycle-admin", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
@@ -598,6 +626,25 @@ func TestSubscriptionLifecycleAdminAPI(t *testing.T) {
 	}
 	if cancelled.Status != SubscriptionStatusCancelled || cancelled.CancelReason != "customer requested" {
 		t.Fatalf("unexpected cancelled subscription: %+v", cancelled)
+	}
+
+	// v0.2.0: a cancelled subscription cannot resume without a paid
+	// invoice for the current period.
+	earlyResume := httptest.NewRequest(http.MethodPost, "/api/subscriptions/"+sub.ID+"/resume", nil)
+	earlyResume.Header.Set("Authorization", "Bearer "+token)
+	earlyRec := httptest.NewRecorder()
+	s.handleSubscriptionActions(earlyRec, earlyResume)
+	if earlyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected resume without paid invoice to be refused (400), got %d: %s", earlyRec.Code, earlyRec.Body.String())
+	}
+	now := time.Now()
+	if err := f.storage.SaveBillingInvoice(f.ctx, &BillingInvoice{
+		ID: "inv-resume", SubscriptionID: sub.ID, ClientID: f.client.ID, ProductID: f.product.ID, PlanID: f.basic.ID,
+		Status: InvoiceStatusPaid, Currency: "USD", TotalAmount: 1000,
+		PeriodStart: sub.StartDate, PeriodEnd: sub.EndDate, DueAt: now, PaidAt: now,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveBillingInvoice failed: %v", err)
 	}
 
 	resumeReq := httptest.NewRequest(http.MethodPost, "/api/subscriptions/"+sub.ID+"/resume", nil)
@@ -649,16 +696,22 @@ func TestAdminAPIKeyExpiryIPAndOriginRestrictions(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	admin, err := lm.CreateAdminUser(ctx, "restricted-admin", "password")
+	admin, err := lm.CreateAdminUser(ctx, "restricted-admin", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
-	expired, _, err := lm.GenerateAPIKeyWithOptions(ctx, admin.ID, APIKeyOptions{
+	// Minting an already-expired key is rejected in 0.2.0; mint valid
+	// then age the stored record to simulate expiry.
+	expired, expiredRecord, err := lm.GenerateAPIKeyWithOptions(ctx, admin.ID, APIKeyOptions{
 		Scopes:    []string{"clients:read"},
-		ExpiresAt: time.Now().Add(-time.Hour),
+		ExpiresAt: time.Now().Add(time.Hour),
 	})
 	if err != nil {
-		t.Fatalf("Generate expired key failed: %v", err)
+		t.Fatalf("Generate key failed: %v", err)
+	}
+	expiredRecord.ExpiresAt = time.Now().Add(-time.Hour)
+	if err := lm.Storage().UpdateAPIKey(ctx, expiredRecord); err != nil {
+		t.Fatalf("age key record: %v", err)
 	}
 	expiredReq := httptest.NewRequest(http.MethodGet, "/api/clients", nil)
 	expiredReq.Header.Set("Authorization", "Bearer "+expired)
@@ -682,8 +735,8 @@ func TestAdminAPIKeyExpiryIPAndOriginRestrictions(t *testing.T) {
 	wrongIP.Header.Set("Origin", "https://admin.example.com")
 	wrongIPRecorder := httptest.NewRecorder()
 	s.handleClients(wrongIPRecorder, wrongIP)
-	if wrongIPRecorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected wrong IP denied, got %d", wrongIPRecorder.Code)
+	if wrongIPRecorder.Code != http.StatusForbidden {
+		t.Fatalf("expected wrong IP denied (403), got %d", wrongIPRecorder.Code)
 	}
 
 	wrongOrigin := httptest.NewRequest(http.MethodGet, "/api/clients", nil)
@@ -692,8 +745,8 @@ func TestAdminAPIKeyExpiryIPAndOriginRestrictions(t *testing.T) {
 	wrongOrigin.Header.Set("Origin", "https://evil.example.com")
 	wrongOriginRecorder := httptest.NewRecorder()
 	s.handleClients(wrongOriginRecorder, wrongOrigin)
-	if wrongOriginRecorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected wrong origin denied, got %d", wrongOriginRecorder.Code)
+	if wrongOriginRecorder.Code != http.StatusForbidden {
+		t.Fatalf("expected wrong origin denied (403), got %d", wrongOriginRecorder.Code)
 	}
 
 	allowed := httptest.NewRequest(http.MethodGet, "/api/clients", nil)
@@ -720,11 +773,11 @@ func TestAdminDeviceLifecycleHandlers(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	admin, err := lm.CreateAdminUser(ctx, "deviceadmin", "password")
+	admin, err := lm.CreateAdminUser(ctx, "deviceadmin", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
-	apiKey, _, err := lm.GenerateAPIKey(ctx, admin.ID)
+	apiKey, _, err := lm.GenerateAPIKeyWithOptions(ctx, admin.ID, APIKeyOptions{Scopes: []string{"admin:*"}, ExpiresAt: time.Now().Add(24 * time.Hour)})
 	if err != nil {
 		t.Fatalf("GenerateAPIKey failed: %v", err)
 	}

@@ -1,3 +1,5 @@
+> Operating this software does not by itself make an organization SOC 2 / GDPR / HIPAA / PCI compliant; no compliance certification is claimed. This runbook is an operator checklist, not evidence of compliance.
+
 # Compliance Operations Runbook (Single-Tenant)
 
 This runbook defines minimum operational controls for compliance-heavy production deployments of the licensing server.
@@ -36,17 +38,26 @@ Recommended monthly evidence exports:
 
 ## 3. Backup and Restore Controls
 
-Daily backup (example cron):
+Daily backup (example cron) — built-in CLI, no sqlite3 binary required.
+It backs up the DB plus audit DB/signing key when configured, with a
+checksum manifest:
 
 ```bash
-scripts/backup_sqlite.sh /data/licensing.db /backups/licensing
+licensing-server backup --db /data/licensing.db --audit-db /data/audit.db --out /backups/licensing
 ```
 
-Quarterly restore drill:
+Quarterly restore drill (verify first; `--force` only with the service
+stopped, previous files are preserved as `.pre-restore-*`):
 
 ```bash
-scripts/restore_sqlite_verify.sh /backups/licensing/licensing.db.<timestamp>.bak /tmp/restore/licensing.db
+licensing-server restore --from /backups/licensing/licensing-backup-<UTC timestamp> --verify-only
+licensing-server restore --from /backups/licensing/licensing-backup-<UTC timestamp> --db /data/licensing.db --force
+licensing-server audit-verify --audit-db /data/audit.db
 ```
+
+`scripts/backup_sqlite.sh` / `scripts/restore_sqlite_verify.sh` are legacy
+(sqlite3-CLI based) and kept only for the rehearsal scripts; do not use
+them for new deployments.
 
 After restore, run smoke checks:
 1. `/health`

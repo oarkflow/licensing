@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ==================== Product Storage Methods ====================
@@ -24,6 +25,7 @@ func (s *InMemoryStorage) SaveProduct(_ context.Context, product *Product) error
 		}
 		s.productsBySlug[slugKey] = product.ID
 	}
+	product.Version = 1
 	s.products[product.ID] = cloneProduct(product)
 	return nil
 }
@@ -35,9 +37,13 @@ func (s *InMemoryStorage) UpdateProduct(_ context.Context, product *Product) err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, exists := s.products[product.ID]
-	if !exists {
+	if !exists || !current.DeletedAt.IsZero() {
 		return errProductMissing
 	}
+	if product.Version > 0 && product.Version != current.Version {
+		return ErrVersionConflict
+	}
+	product.Version = current.Version + 1
 	oldSlug := strings.ToLower(current.Slug)
 	newSlug := strings.ToLower(product.Slug)
 	if oldSlug != newSlug {
@@ -76,7 +82,9 @@ func (s *InMemoryStorage) ListProducts(_ context.Context) ([]*Product, error) {
 	defer s.mu.RUnlock()
 	products := make([]*Product, 0, len(s.products))
 	for _, p := range s.products {
-		products = append(products, cloneProduct(p))
+		if p.DeletedAt.IsZero() {
+			products = append(products, cloneProduct(p))
+		}
 	}
 	return products, nil
 }
@@ -85,11 +93,31 @@ func (s *InMemoryStorage) DeleteProduct(_ context.Context, productID string) err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	product, exists := s.products[productID]
-	if !exists {
+	if !exists || !product.DeletedAt.IsZero() {
 		return errProductMissing
 	}
+	subs, invoices, licenses := 0, 0, 0
+	for _, sub := range s.subscriptions {
+		if sub.ProductID == productID {
+			subs++
+		}
+	}
+	for _, invoice := range s.billingInvoices {
+		if invoice.ProductID == productID {
+			invoices++
+		}
+	}
+	for _, license := range s.licenses {
+		if license.ProductID == productID {
+			licenses++
+		}
+	}
+	if subs+invoices+licenses > 0 {
+		return fmt.Errorf("%w: %d subscription(s), %d invoice(s), %d license(s) reference product %s", ErrProductInUse, subs, invoices, licenses, productID)
+	}
 	delete(s.productsBySlug, strings.ToLower(product.Slug))
-	delete(s.products, productID)
+	product.DeletedAt = time.Now().UTC()
+	product.Version++
 	return nil
 }
 
@@ -203,6 +231,25 @@ func (s *InMemoryStorage) DeletePlan(_ context.Context, planID string) error {
 	plan, exists := s.plans[planID]
 	if !exists {
 		return errPlanMissing
+	}
+	refs := 0
+	for _, sub := range s.subscriptions {
+		if sub.PlanID == planID {
+			refs++
+		}
+	}
+	for _, invoice := range s.billingInvoices {
+		if invoice.PlanID == planID {
+			refs++
+		}
+	}
+	for _, license := range s.licenses {
+		if license.PlanID == planID {
+			refs++
+		}
+	}
+	if refs > 0 {
+		return fmt.Errorf("%w: %d subscription/invoice/license row(s) reference plan %s", ErrProductInUse, refs, planID)
 	}
 	delete(s.plansBySlug, planSlugKey(plan.ProductID, plan.Slug))
 	delete(s.plans, planID)

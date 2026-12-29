@@ -21,12 +21,13 @@ func (s *SQLiteStorage) SaveCouponCode(ctx context.Context, coupon *CouponCode) 
 		coupon.CreatedAt = time.Now()
 	}
 	coupon.UpdatedAt = time.Now()
+	coupon.Version = 1
 	allowedJSON, _ := json.Marshal(coupon.AllowedClientIDs)
 	metadataJSON, _ := json.Marshal(coupon.Metadata)
 	featuresJSON, _ := json.Marshal(coupon.Features)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO coupons
-		(id, code, code_upper, name, description, product_id, allowed_client_ids, max_redemptions, max_redemptions_per_client, is_active, starts_at, expires_at, metadata, features, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := s.q(ctx).ExecContext(ctx, `INSERT INTO coupons
+		(id, code, code_upper, name, description, product_id, allowed_client_ids, max_redemptions, max_redemptions_per_client, is_active, starts_at, expires_at, metadata, features, created_at, updated_at, version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
 		coupon.ID, coupon.Code, coupon.Code, coupon.Name, coupon.Description, nullableCouponString(coupon.ProductID),
 		string(allowedJSON), coupon.MaxRedemptions, coupon.MaxRedemptionsPerClient, boolToIntCoupon(coupon.IsActive),
 		nullableCouponTime(coupon.StartsAt), nullableCouponTime(coupon.ExpiresAt), string(metadataJSON), string(featuresJSON), coupon.CreatedAt, coupon.UpdatedAt,
@@ -49,12 +50,12 @@ func (s *SQLiteStorage) UpdateCouponCode(ctx context.Context, coupon *CouponCode
 	allowedJSON, _ := json.Marshal(coupon.AllowedClientIDs)
 	metadataJSON, _ := json.Marshal(coupon.Metadata)
 	featuresJSON, _ := json.Marshal(coupon.Features)
-	result, err := s.db.ExecContext(ctx, `UPDATE coupons SET
-		code=?, code_upper=?, name=?, description=?, product_id=?, allowed_client_ids=?, max_redemptions=?, max_redemptions_per_client=?, is_active=?, starts_at=?, expires_at=?, metadata=?, features=?, updated_at=?
-		WHERE id=?`,
+	result, err := s.q(ctx).ExecContext(ctx, `UPDATE coupons SET
+		code=?, code_upper=?, name=?, description=?, product_id=?, allowed_client_ids=?, max_redemptions=?, max_redemptions_per_client=?, is_active=?, starts_at=?, expires_at=?, metadata=?, features=?, updated_at=?, version=version+1
+		WHERE id=? AND (? = 0 OR version = ?)`,
 		coupon.Code, coupon.Code, coupon.Name, coupon.Description, nullableCouponString(coupon.ProductID),
 		string(allowedJSON), coupon.MaxRedemptions, coupon.MaxRedemptionsPerClient, boolToIntCoupon(coupon.IsActive),
-		nullableCouponTime(coupon.StartsAt), nullableCouponTime(coupon.ExpiresAt), string(metadataJSON), string(featuresJSON), coupon.UpdatedAt, coupon.ID,
+		nullableCouponTime(coupon.StartsAt), nullableCouponTime(coupon.ExpiresAt), string(metadataJSON), string(featuresJSON), coupon.UpdatedAt, coupon.ID, coupon.Version, coupon.Version,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
@@ -64,23 +65,29 @@ func (s *SQLiteStorage) UpdateCouponCode(ctx context.Context, coupon *CouponCode
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
+		if coupon.Version > 0 {
+			if _, gerr := s.GetCouponCode(ctx, coupon.ID); gerr == nil {
+				return ErrVersionConflict
+			}
+		}
 		return errCouponMissing
 	}
+	coupon.Version++
 	return nil
 }
 
 func (s *SQLiteStorage) GetCouponCode(ctx context.Context, couponID string) (*CouponCode, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, code, name, description, product_id, allowed_client_ids, max_redemptions, max_redemptions_per_client, is_active, starts_at, expires_at, metadata, features, created_at, updated_at FROM coupons WHERE id=?`, couponID)
+	row := s.q(ctx).QueryRowContext(ctx, `SELECT id, code, name, description, product_id, allowed_client_ids, max_redemptions, max_redemptions_per_client, is_active, starts_at, expires_at, metadata, features, created_at, updated_at, version FROM coupons WHERE id=?`, couponID)
 	return scanCouponCode(row)
 }
 
 func (s *SQLiteStorage) GetCouponCodeByCode(ctx context.Context, code string) (*CouponCode, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, code, name, description, product_id, allowed_client_ids, max_redemptions, max_redemptions_per_client, is_active, starts_at, expires_at, metadata, features, created_at, updated_at FROM coupons WHERE code_upper=?`, normalizeCouponCode(code))
+	row := s.q(ctx).QueryRowContext(ctx, `SELECT id, code, name, description, product_id, allowed_client_ids, max_redemptions, max_redemptions_per_client, is_active, starts_at, expires_at, metadata, features, created_at, updated_at, version FROM coupons WHERE code_upper=?`, normalizeCouponCode(code))
 	return scanCouponCode(row)
 }
 
 func (s *SQLiteStorage) ListCouponCodes(ctx context.Context) ([]*CouponCode, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, code, name, description, product_id, allowed_client_ids, max_redemptions, max_redemptions_per_client, is_active, starts_at, expires_at, metadata, features, created_at, updated_at FROM coupons ORDER BY created_at DESC`)
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT id, code, name, description, product_id, allowed_client_ids, max_redemptions, max_redemptions_per_client, is_active, starts_at, expires_at, metadata, features, created_at, updated_at, version FROM coupons ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -101,11 +108,14 @@ func (s *SQLiteStorage) SaveCouponRedemption(ctx context.Context, redemption *Co
 		return fmt.Errorf("coupon redemption is nil")
 	}
 	metadataJSON, _ := json.Marshal(redemption.Metadata)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO coupon_redemptions
+	_, err := s.q(ctx).ExecContext(ctx, `INSERT INTO coupon_redemptions
 		(id, coupon_id, coupon_code, license_id, client_id, redeemed_by, redeemed_at, metadata)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		redemption.ID, redemption.CouponID, normalizeCouponCode(redemption.CouponCode), redemption.LicenseID, redemption.ClientID, nullableCouponString(redemption.RedeemedBy), redemption.RedeemedAt, string(metadataJSON),
 	)
+	if err != nil && isSQLiteUniqueErr(err) {
+		return ErrCouponAlreadyRedeemed
+	}
 	return err
 }
 
@@ -122,7 +132,7 @@ func (s *SQLiteStorage) ListCouponRedemptionsByClient(ctx context.Context, clien
 }
 
 func (s *SQLiteStorage) listCouponRedemptions(ctx context.Context, query string, arg string) ([]*CouponRedemption, error) {
-	rows, err := s.db.QueryContext(ctx, query, arg)
+	rows, err := s.q(ctx).QueryContext(ctx, query, arg)
 	if err != nil {
 		return nil, err
 	}

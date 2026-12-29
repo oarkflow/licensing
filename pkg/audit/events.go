@@ -253,7 +253,9 @@ type ComplianceReport struct {
 	GeneratedAt     time.Time             `json:"generated_at"`
 	TimeRange       TimeRange             `json:"time_range"`
 	TotalEvents     int64                 `json:"total_events"`
-	Compliance      string                `json:"compliance"` // "SOC2", "GDPR", "HIPAA"
+	Compliance      string                `json:"compliance"` // requested label only; NOT an attestation
+	Disclaimer      string                `json:"disclaimer"`
+	Truncated       bool                  `json:"truncated,omitempty"`
 	Events          []*Event              `json:"events"`
 	Statistics      *EventStatistics      `json:"statistics"`
 	Violations      []ComplianceViolation `json:"violations,omitempty"`
@@ -323,4 +325,24 @@ func LogAdminAction(actorID, actorIP, action, description string, metadata map[s
 		event.WithMetadata(k, v)
 	}
 	return event
+}
+
+// IsSecurityEvent reports whether an event must be written synchronously
+// and fail closed: authentication, admin/config/key changes, billing
+// gateway/approval/webhook events, revocations, and security incidents.
+func IsSecurityEvent(event *Event) bool {
+	if event == nil {
+		return false
+	}
+	switch event.Type {
+	case EventSecurityIntrusion, EventSecurityTampering, EventSecurityUnauthorized,
+		EventSecurityBruteForce, EventSecurityAnomaly,
+		EventAuthLogin, EventAuthLogout, EventAuthFailed,
+		EventAdminLogin, EventAdminLogout, EventAdminAction,
+		EventConfigChanged, EventKeyRotated,
+		EventBillingGatewayChanged, EventBillingApproval, EventBillingWebhook,
+		EventLicenseRevoked, EventVerificationTampered:
+		return true
+	}
+	return event.Severity == SeverityCritical
 }

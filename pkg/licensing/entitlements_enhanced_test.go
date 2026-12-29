@@ -247,11 +247,11 @@ func TestSQLiteAndServerFeatureEnhancements(t *testing.T) {
 	if err := lm.Storage().SaveProduct(ctx, product); err != nil {
 		t.Fatalf("save product for server failed: %v", err)
 	}
-	admin, err := lm.CreateAdminUser(ctx, "admin", "password123")
+	admin, err := lm.CreateAdminUser(ctx, "admin", "password12345")
 	if err != nil {
 		t.Fatalf("CreateAdminUser failed: %v", err)
 	}
-	token, _, err := lm.GenerateAPIKey(ctx, admin.ID)
+	token, _, err := lm.GenerateAPIKeyWithOptions(ctx, admin.ID, APIKeyOptions{Scopes: []string{"admin:*"}, ExpiresAt: time.Now().Add(24 * time.Hour)})
 	if err != nil {
 		t.Fatalf("GenerateAPIKey failed: %v", err)
 	}

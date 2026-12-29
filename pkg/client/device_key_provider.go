@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	licensingcrypto "github.com/oarkflow/licensing/pkg/crypto"
 	"github.com/oarkflow/licensing/pkg/device"
 	licensingcore "github.com/oarkflow/licensing/pkg/licensing"
 	"github.com/zalando/go-keyring"
@@ -38,15 +39,41 @@ type softwareDeviceKeyProvider struct {
 	pub  ed25519.PublicKey
 }
 
+// newDeviceKeyProvider resolves the device key provider. Downgrade in
+// auto mode (TPM -> OS keyring -> software file) is explicit: every
+// fallback is logged through cfg.Logger (and to stderr when no Logger
+// is set, so it is never silent), and RequireHardwareDeviceKey turns
+// any non-TPM outcome into an error. Explicit provider choices never
+// fall back.
 func newDeviceKeyProvider(cfg Config) (deviceKeyProvider, error) {
-	switch strings.ToLower(strings.TrimSpace(cfg.DeviceKeyProvider)) {
+	logf := cfg.Logger
+	if logf == nil {
+		logf = func(format string, args ...interface{}) {
+			fmt.Fprintf(os.Stderr, "licensing client: "+format+"\n", args...)
+		}
+	}
+	providerName := strings.ToLower(strings.TrimSpace(cfg.DeviceKeyProvider))
+	if cfg.RequireHardwareDeviceKey && providerName != "" && providerName != "auto" &&
+		providerName != "tpm" && providerName != "hardware" && providerName != "hw" {
+		return nil, fmt.Errorf("hardware device key required but provider %q configured", cfg.DeviceKeyProvider)
+	}
+	switch providerName {
 	case "", "auto":
 		if provider, err := newTPMDeviceProofProvider(cfg.TPMDevice, false); err == nil {
 			return provider, nil
+		} else {
+			logf("device key: TPM unavailable (%v)", err)
+		}
+		if cfg.RequireHardwareDeviceKey {
+			return nil, fmt.Errorf("hardware device key required but TPM is unavailable")
 		}
 		if provider, err := newOSKeystoreDeviceKeyProvider(cfg); err == nil {
+			logf("device key: using OS keyring (exportable key; weaker than TPM)")
 			return provider, nil
+		} else {
+			logf("device key: OS keyring unavailable (%v)", err)
 		}
+		logf("device key: falling back to software key file (weakest; same-user processes can read it)")
 		return newSoftwareDeviceKeyProvider(softwareDeviceKeyPath(cfg))
 	case "tpm", "hardware", "hw":
 		return newTPMDeviceProofProvider(cfg.TPMDevice, true)
@@ -57,6 +84,33 @@ func newDeviceKeyProvider(cfg Config) (deviceKeyProvider, error) {
 	default:
 		return nil, fmt.Errorf("unsupported device key provider %q", cfg.DeviceKeyProvider)
 	}
+}
+
+// ed25519DeviceKeyProvider exposes the device private key for envelope
+// opening and state authentication. It never leaves the process.
+type ed25519DeviceKeyProvider interface {
+	Ed25519PrivateKey() ed25519.PrivateKey
+}
+
+func (p *softwareDeviceKeyProvider) Ed25519PrivateKey() ed25519.PrivateKey {
+	return append(ed25519.PrivateKey(nil), p.priv...)
+}
+
+func (p *osKeystoreDeviceKeyProvider) Ed25519PrivateKey() ed25519.PrivateKey {
+	return append(ed25519.PrivateKey(nil), p.priv...)
+}
+
+// DecryptOAEP unwraps an envelope content key inside the TPM.
+func (p *tpmDeviceProofProvider) DecryptOAEP(ciphertext []byte) ([]byte, error) {
+	decrypter, ok := p.signer.(interface {
+		DecryptOAEP(ciphertext []byte, label string) ([]byte, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("tpm device key does not support OAEP unwrap")
+	}
+	// TPM RSADecrypt appends the NUL terminator to the label itself.
+	label := strings.TrimSuffix(licensingcrypto.RSAOAEPUnwrapLabel, "\x00")
+	return decrypter.DecryptOAEP(ciphertext, label)
 }
 
 func softwareDeviceKeyPath(cfg Config) string {
@@ -122,6 +176,13 @@ func newSoftwareDeviceKeyProvider(path string) (*softwareDeviceKeyProvider, erro
 	if err := os.MkdirAll(filepath.Dir(cleaned), 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create device key directory: %w", err)
 	}
+	if info, err := os.Stat(cleaned); err == nil {
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("device key file %s has insecure permissions (%#o); run 'chmod 600'", cleaned, info.Mode().Perm())
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to stat device key: %w", err)
+	}
 	if data, err := os.ReadFile(cleaned); err == nil {
 		block, _ := pem.Decode(data)
 		if block == nil {
@@ -156,8 +217,26 @@ func newSoftwareDeviceKeyProvider(path string) (*softwareDeviceKeyProvider, erro
 	if err := pem.Encode(&buf, &pem.Block{Type: "PRIVATE KEY", Bytes: der}); err != nil {
 		return nil, fmt.Errorf("failed to encode device key: %w", err)
 	}
-	if err := os.WriteFile(cleaned, buf.Bytes(), 0o600); err != nil {
+	// O_EXCL: two racing processes must not overwrite each other's key
+	// (that would silently change the device identity). The loser loads
+	// the winner's key.
+	file, err := os.OpenFile(cleaned, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return newSoftwareDeviceKeyProvider(cleaned)
+		}
+		return nil, fmt.Errorf("failed to create device key: %w", err)
+	}
+	if _, err := file.Write(buf.Bytes()); err != nil {
+		_ = file.Close()
 		return nil, fmt.Errorf("failed to write device key: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("failed to sync device key: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close device key: %w", err)
 	}
 	return &softwareDeviceKeyProvider{path: cleaned, priv: priv, pub: pub}, nil
 }
@@ -177,7 +256,7 @@ func (p *softwareDeviceKeyProvider) PublicKeyBytes() []byte {
 func (p *softwareDeviceKeyProvider) Attestation() map[string]string {
 	return map[string]string{
 		"type":   "software",
-		"status": "file",
+		"status": "unverified",
 	}
 }
 
@@ -247,9 +326,11 @@ func (p *osKeystoreDeviceKeyProvider) PublicKeyBytes() []byte {
 }
 
 func (p *osKeystoreDeviceKeyProvider) Attestation() map[string]string {
+	// The keyring stores an exportable PEM; this is a claim, not
+	// hardware attestation.
 	return map[string]string{
 		"type":    "os-keystore",
-		"status":  "protected",
+		"status":  "unverified",
 		"backend": runtime.GOOS,
 		"name":    p.name,
 	}
@@ -320,7 +401,7 @@ func (p *tpmDeviceProofProvider) Attestation() map[string]string {
 	}
 	return map[string]string{
 		"type":     "tpm2",
-		"status":   "unattested",
+		"status":   "unverified",
 		"provider": id,
 	}
 }

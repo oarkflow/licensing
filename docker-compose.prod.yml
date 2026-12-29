@@ -4,7 +4,7 @@ services:
     build:
       context: .
       args:
-        PLATFORM: linux/amd64
+        VERSION: "0.2.0"
         GO_BUILD_TAGS: distribution
     restart: unless-stopped
     user: "licensing"

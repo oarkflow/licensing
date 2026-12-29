@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/rand"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 )
@@ -44,7 +45,14 @@ const (
 	KeyStatusRevoked KeyStatus = "revoked" // Compromised, should not be used
 )
 
-// KeyManager manages multiple key versions with automatic rotation
+// KeyManager is an in-memory key-version helper for examples and tests.
+//
+// Honest limits: keys are generated in memory, are never persisted, and
+// are lost on process restart; there is no HSM/KMS backing and no
+// cross-process coordination. It must not be presented or used as
+// production signing-key rotation. Production rotation for licensing
+// uses the persistent file/TPM provider plus signed key-transition
+// statements (see key_transition.go).
 type KeyManager struct {
 	config       *KeyRotationConfig
 	keys         map[string]*KeyVersion
@@ -53,6 +61,7 @@ type KeyManager struct {
 	mu           sync.RWMutex
 	rotationChan chan struct{}
 	stopChan     chan struct{}
+	stopOnce     sync.Once
 }
 
 // NewKeyManager creates a new key manager
@@ -164,6 +173,9 @@ func (km *KeyManager) RotateKey() error {
 	km.mu.RLock()
 	currentKey := km.keys[km.currentKeyID]
 	km.mu.RUnlock()
+	if currentKey == nil {
+		return fmt.Errorf("no current key to rotate")
+	}
 
 	// Check minimum age
 	if time.Since(currentKey.CreatedAt) < km.config.MinKeyAge {
@@ -194,7 +206,7 @@ func (km *KeyManager) StartAutoRotation() {
 
 // StopAutoRotation stops automatic key rotation
 func (km *KeyManager) StopAutoRotation() {
-	close(km.stopChan)
+	km.stopOnce.Do(func() { close(km.stopChan) })
 }
 
 // checkAndRotate checks if rotation is needed and performs it
@@ -212,8 +224,10 @@ func (km *KeyManager) checkAndRotate() {
 	// Rotate if key has reached rotation interval or max age
 	if age >= km.config.RotationInterval || age >= km.config.MaxKeyAge {
 		if err := km.generateNewKey(); err != nil {
-			// Log error but don't panic - keep using current key
-			fmt.Printf("Key rotation failed: %v\n", err)
+			// Keep using the current key; surface via stderr because
+			// this in-memory helper has no logger. Callers that need
+			// alerting should drive RotateKey themselves.
+			fmt.Fprintf(os.Stderr, "licensing/crypto: in-memory key rotation failed: %v\n", err)
 		}
 	}
 
@@ -261,14 +275,24 @@ func (km *KeyManager) RevokeKey(keyID string) error {
 	return nil
 }
 
-// ListKeys returns all keys with their status
-func (km *KeyManager) ListKeys() map[string]*KeyVersion {
+// KeyMetadata is the public description of a key version. It never
+// carries signer/private-key material.
+type KeyMetadata struct {
+	ID        string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+	Status    KeyStatus
+}
+
+// ListKeys returns metadata for all keys. It deliberately does not
+// expose Signer pointers (which hold private keys).
+func (km *KeyManager) ListKeys() map[string]KeyMetadata {
 	km.mu.RLock()
 	defer km.mu.RUnlock()
 
-	keys := make(map[string]*KeyVersion, len(km.keys))
+	keys := make(map[string]KeyMetadata, len(km.keys))
 	for k, v := range km.keys {
-		keys[k] = v
+		keys[k] = KeyMetadata{ID: v.ID, CreatedAt: v.CreatedAt, ExpiresAt: v.ExpiresAt, Status: v.Status}
 	}
 	return keys
 }
@@ -291,7 +315,11 @@ type KeyRotationEvent struct {
 // generateKeyID generates a unique key identifier
 func generateKeyID() string {
 	b := make([]byte, 8)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		// Key IDs must be unpredictable enough to avoid collisions;
+		// fail loudly rather than mint a guessable ID.
+		panic(fmt.Sprintf("crypto: failed to read random bytes for key ID: %v", err))
+	}
 	timestamp := time.Now().Unix()
 	return fmt.Sprintf("key-%d-%x", timestamp, b)
 }

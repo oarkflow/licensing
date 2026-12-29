@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	licensingcrypto "github.com/oarkflow/licensing/pkg/crypto"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -67,26 +68,28 @@ func TestRevocationManifestSigned(t *testing.T) {
 		t.Fatalf("expected 200 for manifest, got %d body=%s", w.Code, w.Body.String())
 	}
 
-	var resp map[string]interface{}
+	// v0.2.0: manifest is transmitted as exact signed bytes; verify
+	// over ManifestSigningBytes(exact bytes), never a re-marshal.
+	var resp struct {
+		Manifest     json.RawMessage `json:"manifest"`
+		Signature    string          `json:"signature"`
+		SigningKeyID string          `json:"signing_key_id"`
+	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("failed to unmarshal manifest response: %v", err)
 	}
-
-	// Validate signature present
-	sigVal, ok := resp["signature"].(string)
-	if !ok || sigVal == "" {
+	sigVal := resp.Signature
+	if sigVal == "" {
 		t.Fatalf("expected signature in manifest response")
 	}
-	keyID, ok := resp["signing_key_id"].(string)
-	if !ok || keyID == "" {
+	keyID := resp.SigningKeyID
+	if keyID == "" {
 		t.Fatalf("expected signing_key_id in manifest response")
 	}
-	manifestRaw, ok := resp["manifest"]
-	if !ok {
+	if len(resp.Manifest) == 0 {
 		t.Fatalf("manifest missing")
 	}
-	// verify signature over manifest
-	payloadBytes, _ := json.Marshal(manifestRaw)
+	payloadBytes := licensingcrypto.ManifestSigningBytes(resp.Manifest)
 	sig, err := base64.StdEncoding.DecodeString(sigVal)
 	if err != nil {
 		t.Fatalf("invalid signature encoding: %v", err)

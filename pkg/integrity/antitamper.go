@@ -1,80 +1,99 @@
 package integrity
 
+// Tamper checks with honest semantics (0.2.0).
+//
+// Earlier versions shipped checks that always returned "passed"
+// (debugger detection on macOS/Windows, VM detection, memory protection,
+// binary integrity without an expected hash). Those were placebo
+// security claims and have been removed or made real:
+//
+//   - Linux debugger detection parses TracerPid from /proc/self/status.
+//   - Binary integrity compares the executable SHA-256 against an
+//     operator-supplied expected hash (env LICENSE_EXPECTED_BINARY_SHA256
+//     or NewTamperDetectorWithExpectedBinaryHash). Without an expected
+//     hash the check reports an error and does not pass.
+//   - Platforms without a real implementation report an error and do
+//     not pass. A check that cannot run is never reported as clean.
+//
+// These checks are defense-in-depth signals for the local operator.
+// They are not a trust root: an attacker who controls the machine can
+// patch them out, so license decisions must rest on signatures and
+// device proof, not on this package.
+
 import (
+	"crypto/subtle"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
-	"syscall"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
-// TamperDetector detects tampering attempts
+// ExpectedBinaryHashEnv names the env var holding the expected SHA-256
+// (hex) of the running executable for the binary-integrity check.
+const ExpectedBinaryHashEnv = "LICENSE_EXPECTED_BINARY_SHA256"
+
+// TamperDetector runs a set of named checks.
 type TamperDetector struct {
 	checks []TamperCheck
 }
 
-// TamperCheck represents a single tampering check
+// TamperCheck represents a single tampering check. Check returns
+// (passed, error); an error means the check could not be performed and
+// is always treated as not passed.
 type TamperCheck struct {
 	Name        string
 	Description string
 	Check       func() (bool, error)
 }
 
-// NewTamperDetector creates a new tamper detector
+// NewTamperDetector creates a detector with the default real checks.
+// The binary-integrity check uses ExpectedBinaryHashEnv.
 func NewTamperDetector() *TamperDetector {
-	detector := &TamperDetector{
-		checks: []TamperCheck{},
-	}
-	detector.registerDefaultChecks()
+	return NewTamperDetectorWithExpectedBinaryHash(strings.TrimSpace(os.Getenv(ExpectedBinaryHashEnv)))
+}
+
+// NewTamperDetectorWithExpectedBinaryHash creates a detector whose
+// binary-integrity check compares against expectedBinarySHA256Hex.
+// An empty expected hash makes that check fail with an error.
+func NewTamperDetectorWithExpectedBinaryHash(expectedBinarySHA256Hex string) *TamperDetector {
+	detector := &TamperDetector{checks: []TamperCheck{}}
+	detector.AddCheck("debugger_detection", "Detect if process is being traced (Linux TracerPid)", detectDebugger)
+	detector.AddCheck("binary_integrity", "Verify executable SHA-256 against operator-supplied expected hash", func() (bool, error) {
+		return checkBinaryIntegrity(expectedBinarySHA256Hex)
+	})
 	return detector
 }
 
-// registerDefaultChecks registers default tampering checks
-func (t *TamperDetector) registerDefaultChecks() {
-	// Check if running under debugger
-	t.AddCheck("debugger_detection", "Detect if process is being debugged", detectDebugger)
-
-	// Check if running in VM (optional - can be disabled for legitimate VMs)
-	// t.AddCheck("vm_detection", "Detect if running in virtual machine", detectVM)
-
-	// Check binary integrity
-	t.AddCheck("binary_integrity", "Verify executable integrity", checkBinaryIntegrity)
-
-	// Check memory protection
-	t.AddCheck("memory_protection", "Verify memory protection is active", checkMemoryProtection)
-}
-
-// AddCheck adds a custom tampering check
+// AddCheck adds a custom tampering check.
 func (t *TamperDetector) AddCheck(name, description string, check func() (bool, error)) {
-	t.checks = append(t.checks, TamperCheck{
-		Name:        name,
-		Description: description,
-		Check:       check,
-	})
+	t.checks = append(t.checks, TamperCheck{Name: name, Description: description, Check: check})
 }
 
-// RunChecks runs all tampering checks
+// RunChecks runs all checks. A check that errors is reported as failed.
 func (t *TamperDetector) RunChecks() (*TamperDetectionResult, error) {
 	result := &TamperDetectionResult{
 		Timestamp: time.Now().UTC(),
 		Checks:    []TamperCheckResult{},
 	}
-
 	for _, check := range t.checks {
 		passed, err := check.Check()
+		if err != nil {
+			passed = false
+		}
 		checkResult := TamperCheckResult{
 			Name:        check.Name,
 			Description: check.Description,
 			Passed:      passed,
 			Timestamp:   time.Now().UTC(),
 		}
-
 		if err != nil {
 			checkResult.Error = err.Error()
 		}
-
 		result.Checks = append(result.Checks, checkResult)
-
 		if !passed {
 			result.TamperingDetected = true
 			result.FailedChecks++
@@ -82,11 +101,10 @@ func (t *TamperDetector) RunChecks() (*TamperDetectionResult, error) {
 			result.PassedChecks++
 		}
 	}
-
 	return result, nil
 }
 
-// TamperDetectionResult represents the result of tampering detection
+// TamperDetectionResult represents the result of tampering detection.
 type TamperDetectionResult struct {
 	Timestamp         time.Time           `json:"timestamp"`
 	TamperingDetected bool                `json:"tampering_detected"`
@@ -95,7 +113,7 @@ type TamperDetectionResult struct {
 	Checks            []TamperCheckResult `json:"checks"`
 }
 
-// TamperCheckResult represents a single check result
+// TamperCheckResult represents a single check result.
 type TamperCheckResult struct {
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
@@ -104,142 +122,98 @@ type TamperCheckResult struct {
 	Error       string    `json:"error,omitempty"`
 }
 
-// detectDebugger detects if the process is being debugged
 func detectDebugger() (bool, error) {
 	switch runtime.GOOS {
 	case "linux":
 		return detectDebuggerLinux()
-	case "darwin":
-		return detectDebuggerDarwin()
-	case "windows":
-		return detectDebuggerWindows()
 	default:
-		return true, fmt.Errorf("debugger detection not supported on %s", runtime.GOOS)
+		// No real implementation without platform APIs; fail closed
+		// rather than claim "not debugged".
+		return false, fmt.Errorf("debugger detection not implemented on %s", runtime.GOOS)
 	}
 }
 
-// detectDebuggerLinux detects debugger on Linux
 func detectDebuggerLinux() (bool, error) {
-	// Check /proc/self/status for TracerPid
 	data, err := os.ReadFile("/proc/self/status")
 	if err != nil {
-		return true, fmt.Errorf("failed to read status: %w", err)
+		return false, fmt.Errorf("failed to read /proc/self/status: %w", err)
 	}
+	return parseTracerPid(string(data))
+}
 
-	// Look for TracerPid
-	// If TracerPid is not 0, process is being traced
-	status := string(data)
-	// Simple check - in production, use proper parsing
-	if len(status) > 0 {
-		// TracerPid: 0 means not being debugged
-		// This is a simplified check
-		return true, nil // Not being debugged
+// parseTracerPid reports passed=true only when TracerPid is present and 0.
+func parseTracerPid(status string) (bool, error) {
+	for _, line := range strings.Split(status, "\n") {
+		if !strings.HasPrefix(line, "TracerPid:") {
+			continue
+		}
+		value := strings.TrimSpace(strings.TrimPrefix(line, "TracerPid:"))
+		pid, err := strconv.Atoi(value)
+		if err != nil {
+			return false, fmt.Errorf("unparseable TracerPid %q", value)
+		}
+		return pid == 0, nil
 	}
-
-	return false, nil // Being debugged
+	return false, errors.New("TracerPid not found in /proc/self/status")
 }
 
-// detectDebuggerDarwin detects debugger on macOS
-func detectDebuggerDarwin() (bool, error) {
-	// Use sysctl to check P_TRACED flag
-	// This is platform-specific and requires CGO
-	// For now, return a placeholder
-	return true, nil
-}
-
-// detectDebuggerWindows detects debugger on Windows
-func detectDebuggerWindows() (bool, error) {
-	// Use IsDebuggerPresent or CheckRemoteDebuggerPresent
-	// This requires CGO and Windows-specific imports
-	// For now, return a placeholder
-	return true, nil
-}
-
-// detectVM detects if running in a virtual machine
-func detectVM() (bool, error) {
-	// Check for VM-specific artifacts
-	// This is optional and can cause false positives
-	// Many legitimate use cases involve VMs
-	return true, nil // Not in VM (or VM detection disabled)
-}
-
-// checkBinaryIntegrity checks the integrity of the executable
-func checkBinaryIntegrity() (bool, error) {
-	// Get the path of the current executable
+func checkBinaryIntegrity(expectedSHA256Hex string) (bool, error) {
+	expected := strings.ToLower(strings.TrimSpace(expectedSHA256Hex))
+	if expected == "" {
+		return false, fmt.Errorf("expected binary hash not configured (set %s); refusing to claim integrity", ExpectedBinaryHashEnv)
+	}
 	exePath, err := os.Executable()
 	if err != nil {
 		return false, fmt.Errorf("failed to get executable path: %w", err)
 	}
-
-	// Calculate checksum
-	_, err = ChecksumFile(exePath)
+	actual, err := ChecksumFile(exePath)
 	if err != nil {
-		return false, fmt.Errorf("failed to calculate checksum: %w", err)
+		return false, fmt.Errorf("failed to checksum executable: %w", err)
 	}
-
-	// In production, compare with expected checksum
-	// For now, just verify we can read the file
-	return true, nil
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(actual)), []byte(expected)) == 1, nil
 }
 
-// checkMemoryProtection checks if memory protection is active
-func checkMemoryProtection() (bool, error) {
-	// Check if memory pages are protected
-	// This is platform-specific
-	switch runtime.GOOS {
-	case "linux", "darwin":
-		// Check if we can mprotect memory
-		// This is a simplified check
-		return true, nil
-	case "windows":
-		// Check VirtualProtect status
-		return true, nil
-	default:
-		return true, nil
-	}
-}
-
-// ContinuousMonitor continuously monitors for tampering
+// ContinuousMonitor periodically runs tamper checks and reports failures.
 type ContinuousMonitor struct {
 	detector     *TamperDetector
 	interval     time.Duration
 	alertChannel chan *TamperDetectionResult
-	stopChannel  chan bool
+	stopChannel  chan struct{}
+	stopOnce     sync.Once
 }
 
-// NewContinuousMonitor creates a new continuous monitor
+// NewContinuousMonitor creates a monitor. A non-positive interval is
+// clamped to one minute.
 func NewContinuousMonitor(interval time.Duration) *ContinuousMonitor {
+	if interval <= 0 {
+		interval = time.Minute
+	}
 	return &ContinuousMonitor{
 		detector:     NewTamperDetector(),
 		interval:     interval,
 		alertChannel: make(chan *TamperDetectionResult, 10),
-		stopChannel:  make(chan bool, 1),
+		stopChannel:  make(chan struct{}),
 	}
 }
 
-// Start starts continuous monitoring
+// Start starts continuous monitoring in a goroutine.
 func (m *ContinuousMonitor) Start() {
 	go func() {
 		ticker := time.NewTicker(m.interval)
 		defer ticker.Stop()
-
 		for {
 			select {
 			case <-ticker.C:
 				result, err := m.detector.RunChecks()
 				if err != nil {
-					// Log error but continue monitoring
 					continue
 				}
-
 				if result.TamperingDetected {
 					select {
 					case m.alertChannel <- result:
 					default:
-						// Alert channel is full, skip this alert
 					}
 				}
-
 			case <-m.stopChannel:
 				return
 			}
@@ -247,64 +221,32 @@ func (m *ContinuousMonitor) Start() {
 	}()
 }
 
-// Stop stops continuous monitoring
+// Stop stops continuous monitoring. It is safe to call more than once.
 func (m *ContinuousMonitor) Stop() {
-	m.stopChannel <- true
+	m.stopOnce.Do(func() { close(m.stopChannel) })
 }
 
-// GetAlerts returns the alert channel
+// GetAlerts returns the alert channel.
 func (m *ContinuousMonitor) GetAlerts() <-chan *TamperDetectionResult {
 	return m.alertChannel
 }
 
-// AntiDebugMeasures implements anti-debugging measures
-type AntiDebugMeasures struct {
-	enabled bool
-}
-
-// NewAntiDebugMeasures creates new anti-debug measures
-func NewAntiDebugMeasures() *AntiDebugMeasures {
-	return &AntiDebugMeasures{enabled: true}
-}
-
-// Enable enables anti-debug measures
-func (a *AntiDebugMeasures) Enable() {
-	a.enabled = true
-}
-
-// Disable disables anti-debug measures (for development)
-func (a *AntiDebugMeasures) Disable() {
-	a.enabled = false
-}
-
-// Apply applies anti-debugging measures
-func (a *AntiDebugMeasures) Apply() error {
-	if !a.enabled {
-		return nil
-	}
-
-	// Prevent ptrace attachment (Linux)
-	if runtime.GOOS == "linux" {
-		// Use prctl PR_SET_DUMPABLE to prevent debugging
-		// This requires CGO
-		// syscall.Prctl(syscall.PR_SET_DUMPABLE, 0, 0, 0, 0)
-		_ = syscall.Getpid() // Placeholder
-	}
-
-	return nil
-}
-
-// CheckIntegrity performs a comprehensive integrity check
+// CheckIntegrity runs the default checks and returns an error if any
+// check fails or cannot be performed.
 func CheckIntegrity() error {
 	detector := NewTamperDetector()
 	result, err := detector.RunChecks()
 	if err != nil {
 		return fmt.Errorf("integrity check failed: %w", err)
 	}
-
 	if result.TamperingDetected {
-		return fmt.Errorf("tampering detected: %d checks failed", result.FailedChecks)
+		var failed []string
+		for _, check := range result.Checks {
+			if !check.Passed {
+				failed = append(failed, check.Name)
+			}
+		}
+		return fmt.Errorf("integrity checks failed: %s", strings.Join(failed, ", "))
 	}
-
 	return nil
 }

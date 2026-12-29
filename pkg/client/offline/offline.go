@@ -1,6 +1,22 @@
+// Package offline verifies signed offline bundles against a signed
+// revocation manifest, entirely locally.
+//
+// 0.2.0 format: bundle and manifest signatures cover the exact
+// transmitted payload bytes (domain-separated), identifiers are
+// SHA-256 hashes (no plaintext tokens/license keys), the manifest
+// carries a monotonic serial + issued/expiry for anti-rollback, and
+// bundles carry entitlements, product, not-before/valid-until and
+// max_uses, all enforced here.
+//
+// Honest limits: use-count and anti-rollback state live in CacheDir;
+// a local attacker who deletes or rolls back the whole cache resets
+// them. Strong enforcement needs a device-key-signed state anchor or
+// TPM monotonic counter. Without CacheDir, finite max_uses bundles
+// are refused (the counter could not persist).
 package offline
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -12,49 +28,52 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	licensingcrypto "github.com/oarkflow/licensing/pkg/crypto"
 )
 
-// Config controls offline client behavior and caching
+// Config controls offline client behavior and caching.
 type Config struct {
 	ServerURL  string
 	CacheDir   string
 	HTTPClient *http.Client
-	// TrustedSigningKeys must be provisioned with the application, not fetched
-	// from the same server response as the bundle being verified.
+	// TrustedSigningKeys must be provisioned with the application, not
+	// fetched from the same server response as the bundle being verified.
 	TrustedSigningKeys map[string]ed25519.PublicKey
-	// MaxManifestAge requires a signed revocation manifest no older than this.
-	// Set it for deployments that need bounded offline revocation delay.
+	// RevokedSigningKeyIDs are never trusted, even if provisioned.
+	RevokedSigningKeyIDs []string
+	// ProductID, when set, must match the bundle's product.
+	ProductID string
+	// MaxManifestAge bounds revocation-manifest staleness. Zero means
+	// 24h; the manifest requirement cannot be disabled.
 	MaxManifestAge time.Duration
 }
 
-// OfflineClient provides local verification of signed offline bundles and
-// a local cache of full signed revocation manifests.
+// RevocationManifest is the canonical v2 manifest (hashed identifiers).
+type RevocationManifest = licensingcrypto.RevocationManifest
+
+type offlineState struct {
+	HighestManifestSerial uint64         `json:"highest_manifest_serial"`
+	ManifestHash          string         `json:"manifest_hash,omitempty"`
+	MaxSeenUnix           int64          `json:"max_seen_unix"`
+	UseCounts             map[string]int `json:"use_counts,omitempty"`
+}
+
+// OfflineClient verifies signed offline bundles locally.
 type OfflineClient struct {
-	cfg *Config
-
-	// in-memory cache
+	cfg         *Config
+	mu          sync.Mutex
 	signingKeys map[string]ed25519.PublicKey
+	revokedKeys map[string]bool
 	manifest    *RevocationManifest
+	manifestRaw []byte
+	state       offlineState
 }
 
-// SignedBundle is the JSON shape served by the licensing server for offline tokens.
-type SignedBundle struct {
-	Payload   map[string]interface{} `json:"payload"`
-	Signature string                 `json:"signature"`
-}
+const clockSkewTolerance = 5 * time.Minute
 
-// RevocationManifest is the manifest returned by the server. Clients should
-// fetch /api/licenses/offline-revocations and verify signature before applying.
-type RevocationManifest struct {
-	Version              string                   `json:"version"`
-	GeneratedAt          string                   `json:"generated_at"`
-	RevokedOfflineTokens []map[string]interface{} `json:"revoked_offline_tokens"`
-	RevokedLicenses      []map[string]interface{} `json:"revoked_licenses"`
-	SigningKeyID         string                   `json:"-"` // set when signed
-}
-
-// New creates a new OfflineClient.
 func New(cfg Config) (*OfflineClient, error) {
 	if cfg.ServerURL == "" {
 		return nil, errors.New("server URL required")
@@ -74,95 +93,188 @@ func New(cfg Config) (*OfflineClient, error) {
 	oc := &OfflineClient{
 		cfg:         &cfg,
 		signingKeys: map[string]ed25519.PublicKey{},
+		revokedKeys: map[string]bool{},
+	}
+	for _, id := range cfg.RevokedSigningKeyIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			oc.revokedKeys[id] = true
+		}
 	}
 	for id, key := range cfg.TrustedSigningKeys {
 		if strings.TrimSpace(id) == "" || len(key) != ed25519.PublicKeySize {
 			return nil, errors.New("invalid trusted offline signing key")
 		}
+		if oc.revokedKeys[id] {
+			continue
+		}
 		oc.signingKeys[id] = append(ed25519.PublicKey(nil), key...)
 	}
-
-	// ensure cache directory
+	if len(oc.signingKeys) == 0 {
+		return nil, errors.New("all trusted offline signing keys are revoked")
+	}
 	if cfg.CacheDir != "" {
 		if err := os.MkdirAll(cfg.CacheDir, 0700); err != nil {
 			return nil, fmt.Errorf("failed to create cache dir: %w", err)
 		}
-		// attempt to load an existing cached manifest
+		if err := oc.loadState(); err != nil {
+			return nil, err
+		}
+		// A cached manifest that fails verification is ignored here;
+		// bundle verification then fails closed (manifest required).
 		_ = oc.loadCachedManifest()
 	}
-
 	return oc, nil
 }
 
-func (oc *OfflineClient) acceptSigningKey(id string, key []byte) error {
-	trusted, ok := oc.signingKeys[id]
-	if !ok || !ed25519.PublicKey(key).Equal(trusted) {
-		return errors.New("server returned an untrusted offline signing key")
+func (oc *OfflineClient) statePath() string {
+	return filepath.Join(oc.cfg.CacheDir, "offline_state.json")
+}
+
+func (oc *OfflineClient) loadState() error {
+	data, err := os.ReadFile(oc.statePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
+	var state offlineState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("corrupt offline state: %w", err)
+	}
+	oc.state = state
 	return nil
 }
 
-func (oc *OfflineClient) verifyManifest(manifest RevocationManifest, signature, keyID string) error {
-	if signature == "" || keyID == "" {
-		return errors.New("revocation manifest must be signed")
+func (oc *OfflineClient) saveState() error {
+	if oc.cfg.CacheDir == "" {
+		return nil
+	}
+	data, err := json.Marshal(oc.state)
+	if err != nil {
+		return err
+	}
+	tmp := oc.statePath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, oc.statePath())
+}
+
+// effectiveNow returns max(wall clock, watermark) and detects clock
+// rollback beyond skew.
+func (oc *OfflineClient) effectiveNow() (time.Time, error) {
+	now := time.Now().UTC()
+	maxSeen := time.Unix(oc.state.MaxSeenUnix, 0).UTC()
+	if oc.state.MaxSeenUnix > 0 && now.Add(clockSkewTolerance).Before(maxSeen) {
+		return time.Time{}, fmt.Errorf("system clock rollback detected")
+	}
+	if maxSeen.After(now) {
+		return maxSeen, nil
+	}
+	return now, nil
+}
+
+func (oc *OfflineClient) touchWatermark(now time.Time) {
+	if now.Unix() > oc.state.MaxSeenUnix {
+		oc.state.MaxSeenUnix = now.Unix()
+	}
+}
+
+func (oc *OfflineClient) verifyManifestBytes(raw []byte, signatureB64, keyID string) (*RevocationManifest, error) {
+	if len(raw) == 0 || signatureB64 == "" || keyID == "" {
+		return nil, errors.New("revocation manifest must be signed")
+	}
+	if oc.revokedKeys[keyID] {
+		return nil, errors.New("revocation manifest signing key is revoked")
 	}
 	key, ok := oc.signingKeys[keyID]
 	if !ok {
-		return errors.New("revocation manifest signing key is not trusted")
+		return nil, errors.New("revocation manifest signing key is not trusted")
 	}
-	sig, err := base64.StdEncoding.DecodeString(signature)
+	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(signatureB64))
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("invalid manifest signature encoding: %w", err)
 	}
-	payload, err := json.Marshal(manifest)
+	if !ed25519.Verify(key, licensingcrypto.ManifestSigningBytes(raw), sig) {
+		return nil, errors.New("revocation manifest signature verification failed")
+	}
+	manifest, err := licensingcrypto.ParseRevocationManifest(raw)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !ed25519.Verify(key, payload, sig) {
-		return errors.New("revocation manifest signature verification failed")
+	if manifest.IsSigningKeyRevoked(keyID) {
+		return nil, errors.New("revocation manifest signer is revoked by the manifest")
 	}
-	return nil
+	return manifest, nil
 }
 
-// loadCachedManifest reads the cached manifest file into memory. Any errors are ignored.
+// acceptManifest applies anti-rollback and freshness, then caches.
+func (oc *OfflineClient) acceptManifest(raw []byte, signatureB64, keyID string, persist bool) (*RevocationManifest, error) {
+	manifest, err := oc.verifyManifestBytes(raw, signatureB64, keyID)
+	if err != nil {
+		return nil, err
+	}
+	now, err := oc.effectiveNow()
+	if err != nil {
+		return nil, err
+	}
+	if err := manifest.ValidateFreshness(now, oc.cfg.MaxManifestAge); err != nil {
+		return nil, fmt.Errorf("revocation manifest is stale: %w", err)
+	}
+	manifestHash := licensingcrypto.HashOfflineToken(string(raw))
+	if manifest.Serial < oc.state.HighestManifestSerial {
+		return nil, errors.New("revocation manifest rollback rejected")
+	}
+	if manifest.Serial == oc.state.HighestManifestSerial && oc.state.ManifestHash != "" && oc.state.ManifestHash != manifestHash {
+		return nil, errors.New("revocation manifest serial conflict rejected")
+	}
+	oc.manifest = manifest
+	oc.manifestRaw = append([]byte(nil), raw...)
+	oc.state.HighestManifestSerial = manifest.Serial
+	oc.state.ManifestHash = manifestHash
+	oc.touchWatermark(now)
+	if persist {
+		if err := oc.cacheManifest(raw, signatureB64, keyID); err != nil {
+			return nil, err
+		}
+		if err := oc.saveState(); err != nil {
+			return nil, err
+		}
+	}
+	return manifest, nil
+}
+
 func (oc *OfflineClient) loadCachedManifest() error {
 	if oc.cfg.CacheDir == "" {
 		return nil
 	}
-	f := filepath.Join(oc.cfg.CacheDir, "revocation_manifest.json")
-	data, err := os.ReadFile(f)
+	data, err := os.ReadFile(filepath.Join(oc.cfg.CacheDir, "revocation_manifest.json"))
 	if err != nil {
 		return err
 	}
 	var wrapper struct {
-		Manifest     RevocationManifest `json:"manifest"`
-		Signature    string             `json:"signature"`
-		SigningKeyID string             `json:"signing_key_id"`
+		Manifest     json.RawMessage `json:"manifest"`
+		Signature    string          `json:"signature"`
+		SigningKeyID string          `json:"signing_key_id"`
 	}
 	if err := json.Unmarshal(data, &wrapper); err != nil {
 		return err
 	}
-	if err := oc.verifyManifest(wrapper.Manifest, wrapper.Signature, wrapper.SigningKeyID); err != nil {
-		return err
-	}
-	wrapper.Manifest.SigningKeyID = wrapper.SigningKeyID
-	oc.manifest = &wrapper.Manifest
-	return nil
+	_, err = oc.acceptManifest(wrapper.Manifest, wrapper.Signature, wrapper.SigningKeyID, false)
+	return err
 }
 
-// cacheManifest saves the manifest to the configured cache directory atomically.
-func (oc *OfflineClient) cacheManifest(manifest RevocationManifest, signature, signingKeyID string) error {
+func (oc *OfflineClient) cacheManifest(raw []byte, signature, signingKeyID string) error {
 	if oc.cfg.CacheDir == "" {
 		return nil
 	}
-	out := map[string]interface{}{
-		"manifest": manifest,
-	}
-	if signature != "" {
-		out["signature"] = signature
-		out["signing_key_id"] = signingKeyID
-	}
-	data, err := json.MarshalIndent(out, "", "  ")
+	wrapper := struct {
+		Manifest     json.RawMessage `json:"manifest"`
+		Signature    string          `json:"signature"`
+		SigningKeyID string          `json:"signing_key_id"`
+	}{Manifest: json.RawMessage(raw), Signature: signature, SigningKeyID: signingKeyID}
+	data, err := json.Marshal(wrapper)
 	if err != nil {
 		return err
 	}
@@ -174,10 +286,30 @@ func (oc *OfflineClient) cacheManifest(manifest RevocationManifest, signature, s
 	return os.Rename(tmp, f)
 }
 
-// FetchActiveSigningKey fetches and caches the currently active signing public key.
-// The server endpoint expected is /api/keys/offline-signing-public
+func (oc *OfflineClient) acceptSigningKey(id string, key []byte) error {
+	trusted, ok := oc.signingKeys[id]
+	if !ok || oc.revokedKeys[id] || !ed25519.PublicKey(key).Equal(trusted) {
+		return errors.New("server returned an untrusted offline signing key")
+	}
+	return nil
+}
+
+// FetchActiveSigningKey confirms the server's active key is one already
+// trusted; it never adds new trust from the server.
 func (oc *OfflineClient) FetchActiveSigningKey(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(oc.cfg.ServerURL, "/")+"/api/keys/offline-signing-public", nil)
+	return oc.fetchSigningKey(ctx, strings.TrimRight(oc.cfg.ServerURL, "/")+"/api/keys/offline-signing-public")
+}
+
+func (oc *OfflineClient) FetchSigningKeyByID(ctx context.Context, id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("key id required")
+	}
+	return oc.fetchSigningKey(ctx, strings.TrimRight(oc.cfg.ServerURL, "/")+"/api/keys/offline-signing-public/"+id)
+}
+
+func (oc *OfflineClient) fetchSigningKey(ctx context.Context, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -189,13 +321,13 @@ func (oc *OfflineClient) FetchActiveSigningKey(ctx context.Context) (string, err
 	if r.StatusCode != 200 {
 		return "", fmt.Errorf("unexpected status %d fetching signing key", r.StatusCode)
 	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
 	var resp struct {
 		KeyID     string `json:"key_id"`
 		PublicKey string `json:"public_key"`
-	}
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		return "", err
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return "", err
@@ -213,165 +345,138 @@ func (oc *OfflineClient) FetchActiveSigningKey(ctx context.Context) (string, err
 	return resp.KeyID, nil
 }
 
-// FetchSigningKeyByID fetches and caches a specific signing public key by id
-// Endpoint expected: /api/keys/offline-signing-public/{id}
-func (oc *OfflineClient) FetchSigningKeyByID(ctx context.Context, id string) (string, error) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return "", errors.New("key id required")
-	}
-	url := strings.TrimRight(oc.cfg.ServerURL, "/") + "/api/keys/offline-signing-public/" + id
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", err
-	}
-	r, err := oc.cfg.HTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer r.Body.Close()
-	if r.StatusCode != 200 {
-		return "", fmt.Errorf("unexpected status %d fetching signing key by id", r.StatusCode)
-	}
-	var resp struct {
-		KeyID     string `json:"key_id"`
-		PublicKey string `json:"public_key"`
-	}
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		return "", err
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return "", err
-	}
-	if resp.KeyID == "" || resp.PublicKey == "" {
-		return "", errors.New("invalid signing key response")
-	}
-	pk, err := base64.StdEncoding.DecodeString(resp.PublicKey)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode public key: %w", err)
-	}
-	if err := oc.acceptSigningKey(resp.KeyID, pk); err != nil {
-		return "", err
-	}
-	return resp.KeyID, nil
-}
-
-// VerifySignedBundle verifies the given JSON signed bundle using the configured
-// trusted server public keys.
-// On success returns the parsed payload (as map) and nil error.
+// VerifySignedBundle verifies a v2 signed offline bundle locally:
+// signature over exact bytes, trusted non-revoked signing key, device
+// binding, product, not-before/valid-until against watermark time,
+// fresh anti-rollback manifest, hashed revocation checks, and finite
+// max_uses consumed from persisted state. On success it returns the
+// payload fields including entitlements and uses_remaining.
 func (oc *OfflineClient) VerifySignedBundle(ctx context.Context, bundleJSON string, deviceFingerprint string) (map[string]interface{}, error) {
-	var b SignedBundle
-	if err := json.Unmarshal([]byte(bundleJSON), &b); err != nil {
-		return nil, fmt.Errorf("invalid bundle JSON: %w", err)
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
+	deviceFingerprint = strings.TrimSpace(deviceFingerprint)
+	if deviceFingerprint == "" {
+		return nil, errors.New("device fingerprint is required")
 	}
-	skidVal, ok := b.Payload["signing_key_id"]
-	if !ok {
-		return nil, errors.New("bundle missing signing_key_id")
-	}
-	skid, ok := skidVal.(string)
-	if !ok || skid == "" {
-		return nil, errors.New("invalid signing_key_id in bundle")
-	}
-
-	pk, ok := oc.signingKeys[skid]
-	if !ok {
-		// first try to fetch the exact key by id (accounts for rotations)
-		if _, err := oc.FetchSigningKeyByID(ctx, skid); err == nil {
-			var present bool
-			pk, present = oc.signingKeys[skid]
-			if present {
-				ok = true
-			}
-		}
-	}
-	if !ok {
-		// fallback to fetch active key
-		if _, err := oc.FetchActiveSigningKey(ctx); err != nil {
-			return nil, fmt.Errorf("failed to fetch signing key: %w", err)
-		}
-		var present bool
-		pk, present = oc.signingKeys[skid]
-		if !present {
-			return nil, errors.New("signing key not available")
-		}
-	}
-
-	payloadBytes, err := json.Marshal(b.Payload)
+	raw, signature, payload, err := licensingcrypto.ParseSignedOfflineBundle(bundleJSON)
 	if err != nil {
-		return nil, fmt.Errorf("failed to re-marshal payload: %w", err)
+		return nil, fmt.Errorf("invalid offline bundle: %w", err)
 	}
-	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b.Signature))
-	if err != nil {
-		return nil, fmt.Errorf("invalid signature encoding: %w", err)
+	if payload.SigningKeyID == "" || oc.revokedKeys[payload.SigningKeyID] {
+		return nil, errors.New("offline bundle signing key is revoked or missing")
 	}
-	if !ed25519.Verify(pk, payloadBytes, sig) {
-		return nil, errors.New("invalid bundle signature")
+	key, ok := oc.signingKeys[payload.SigningKeyID]
+	if !ok {
+		return nil, errors.New("offline bundle signing key is not trusted")
 	}
-
-	if token, ok := b.Payload["token"].(string); !ok || token == "" {
-		return nil, errors.New("bundle missing token")
+	if !ed25519.Verify(key, licensingcrypto.BundleSigningBytes(raw), signature) {
+		return nil, errors.New("invalid offline bundle signature")
 	}
-	if licenseKey, ok := b.Payload["license_key"].(string); !ok || licenseKey == "" {
-		return nil, errors.New("bundle missing license_key")
+	if payload.TokenHash == "" || payload.LicenseKeyHash == "" || payload.LicenseID == "" || payload.ClientID == "" {
+		return nil, errors.New("offline bundle missing required fields")
 	}
-	validUntilRaw, ok := b.Payload["valid_until"].(string)
-	if !ok || validUntilRaw == "" {
-		return nil, errors.New("bundle missing valid_until")
-	}
-	validUntil, err := time.Parse(time.RFC3339, validUntilRaw)
-	if err != nil || !time.Now().Before(validUntil) {
-		return nil, errors.New("bundle expired or has invalid valid_until")
-	}
-	if deviceFingerprint == "" || b.Payload["device_fingerprint"] != deviceFingerprint {
+	if payload.DeviceFingerprint != deviceFingerprint {
 		return nil, errors.New("device fingerprint mismatch")
 	}
-	if oc.cfg.MaxManifestAge > 0 {
-		if oc.manifest == nil {
-			return nil, errors.New("revocation manifest required")
-		}
-		generatedAt, err := time.Parse(time.RFC3339, oc.manifest.GeneratedAt)
-		if err != nil || generatedAt.After(time.Now()) || time.Since(generatedAt) > oc.cfg.MaxManifestAge {
-			return nil, errors.New("revocation manifest is stale")
-		}
+	if oc.cfg.ProductID != "" && payload.ProductID != oc.cfg.ProductID {
+		return nil, errors.New("offline bundle product mismatch")
 	}
-
-	// Check the token and parent license against the signed manifest.
-	if oc.manifest != nil {
-		if oc.isTokenRevokedInManifest(b.Payload) {
-			return nil, errors.New("token revoked in manifest")
-		}
+	if payload.ProductID != "" && len(payload.Entitlements) == 0 {
+		return nil, errors.New("offline bundle missing entitlements")
 	}
-
-	return b.Payload, nil
-}
-
-func (oc *OfflineClient) isTokenRevokedInManifest(payload map[string]interface{}) bool {
+	if payload.MaxUses <= 0 {
+		return nil, errors.New("offline bundle has invalid max_uses")
+	}
+	now, err := oc.effectiveNow()
+	if err != nil {
+		return nil, err
+	}
+	issuedAt, err := time.Parse(time.RFC3339, payload.IssuedAt)
+	if err != nil {
+		return nil, errors.New("offline bundle has invalid issued_at")
+	}
+	notBefore, err := time.Parse(time.RFC3339, payload.NotBefore)
+	if err != nil {
+		return nil, errors.New("offline bundle has invalid not_before")
+	}
+	validUntil, err := time.Parse(time.RFC3339, payload.ValidUntil)
+	if err != nil {
+		return nil, errors.New("offline bundle has invalid valid_until")
+	}
+	if issuedAt.After(notBefore) || notBefore.After(validUntil) {
+		return nil, errors.New("offline bundle validity window is invalid")
+	}
+	if now.Add(clockSkewTolerance).Before(notBefore) {
+		return nil, errors.New("offline bundle is not valid yet")
+	}
+	if now.After(validUntil) {
+		return nil, errors.New("offline bundle has expired")
+	}
 	if oc.manifest == nil {
-		return false
+		return nil, errors.New("revocation manifest required; sync the manifest first")
 	}
-	tok, _ := payload["token"].(string)
-	for _, t := range oc.manifest.RevokedOfflineTokens {
-		if tTok, ok := t["token"].(string); ok && tTok == tok {
-			return true
+	if err := oc.manifest.ValidateFreshness(now, oc.cfg.MaxManifestAge); err != nil {
+		return nil, fmt.Errorf("revocation manifest is stale: %w", err)
+	}
+	if oc.manifest.Serial < oc.state.HighestManifestSerial {
+		return nil, errors.New("revocation manifest rollback rejected")
+	}
+	if oc.manifest.IsTokenRevoked(payload.TokenHash) {
+		return nil, errors.New("offline token revoked in manifest")
+	}
+	if oc.manifest.IsLicenseKeyRevoked(payload.LicenseKeyHash) {
+		return nil, errors.New("license revoked in manifest")
+	}
+	if oc.manifest.IsSigningKeyRevoked(payload.SigningKeyID) {
+		return nil, errors.New("offline bundle signing key revoked in manifest")
+	}
+	if oc.cfg.CacheDir == "" {
+		return nil, errors.New("cache directory required to enforce offline bundle max_uses")
+	}
+	if oc.state.UseCounts == nil {
+		oc.state.UseCounts = map[string]int{}
+	}
+	used := oc.state.UseCounts[payload.TokenHash]
+	if used >= payload.MaxUses {
+		return nil, errors.New("offline bundle max_uses exceeded")
+	}
+	oc.state.UseCounts[payload.TokenHash] = used + 1
+	oc.touchWatermark(now)
+	if err := oc.saveState(); err != nil {
+		oc.state.UseCounts[payload.TokenHash] = used
+		return nil, fmt.Errorf("failed to persist offline bundle use: %w", err)
+	}
+	var entitlements interface{}
+	if len(payload.Entitlements) > 0 {
+		if err := json.Unmarshal(payload.Entitlements, &entitlements); err != nil {
+			return nil, fmt.Errorf("invalid offline bundle entitlements: %w", err)
 		}
 	}
-	licenseKey, _ := payload["license_key"].(string)
-	if licenseKey != "" {
-		for _, license := range oc.manifest.RevokedLicenses {
-			if revokedKey, ok := license["license_key"].(string); ok && revokedKey == licenseKey {
-				return true
-			}
-		}
-	}
-	return false
+	return map[string]interface{}{
+		"token_hash":         payload.TokenHash,
+		"license_id":         payload.LicenseID,
+		"license_key_hash":   payload.LicenseKeyHash,
+		"client_id":          payload.ClientID,
+		"device_fingerprint": payload.DeviceFingerprint,
+		"product_id":         payload.ProductID,
+		"plan_slug":          payload.PlanSlug,
+		"entitlements":       entitlements,
+		"issued_at":          payload.IssuedAt,
+		"not_before":         payload.NotBefore,
+		"valid_until":        payload.ValidUntil,
+		"max_uses":           payload.MaxUses,
+		"uses_remaining":     payload.MaxUses - used - 1,
+		"signing_key_id":     payload.SigningKeyID,
+	}, nil
 }
 
-// SyncManifest fetches a full signed revocation manifest. The since parameter
-// is retained for API compatibility; a delta cannot be merged and cached under
-// its original signature. On success the verified snapshot is cached.
+// SyncManifest fetches the full signed revocation manifest and caches
+// its exact bytes. The since parameter is retained for API
+// compatibility and ignored: deltas cannot be merged under a signature.
 func (oc *OfflineClient) SyncManifest(ctx context.Context, since string) (*RevocationManifest, error) {
-	_ = since // A full snapshot preserves a signature that can be verified after restart.
+	_ = since
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
 	url := strings.TrimRight(oc.cfg.ServerURL, "/") + "/api/licenses/offline-revocations"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -385,59 +490,18 @@ func (oc *OfflineClient) SyncManifest(ctx context.Context, since string) (*Revoc
 	if r.StatusCode != 200 {
 		return nil, fmt.Errorf("unexpected status %d fetching manifest", r.StatusCode)
 	}
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	if err != nil {
 		return nil, err
 	}
 	var resp struct {
-		Manifest     RevocationManifest `json:"manifest"`
-		Signature    string             `json:"signature"`
-		SigningKeyID string             `json:"signing_key_id"`
+		Manifest     json.RawMessage `json:"manifest"`
+		Signature    string          `json:"signature"`
+		SigningKeyID string          `json:"signing_key_id"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(&resp); err != nil {
+		return nil, fmt.Errorf("invalid manifest response: %w", err)
 	}
-	if resp.Signature == "" || resp.SigningKeyID == "" {
-		return nil, errors.New("revocation manifest must be signed")
-	}
-	// Verify before merging or caching.
-	{
-		// ensure we have the public key
-		pk, ok := oc.signingKeys[resp.SigningKeyID]
-		if !ok {
-			// prefer to fetch the specific key by id (so rotated keys continue to verify)
-			if _, err := oc.FetchSigningKeyByID(ctx, resp.SigningKeyID); err != nil {
-				// fallback to active key if the specific key is not available via endpoint
-				if _, err2 := oc.FetchActiveSigningKey(ctx); err2 != nil {
-					return nil, fmt.Errorf("failed to fetch signing key for manifest: %w / %v", err, err2)
-				}
-			}
-			var present bool
-			pk, present = oc.signingKeys[resp.SigningKeyID]
-			if !present {
-				return nil, errors.New("signing key not available for manifest verification")
-			}
-		}
-		sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(resp.Signature))
-		if err != nil {
-			return nil, fmt.Errorf("manifest signature decode failed: %w", err)
-		}
-		payloadBytes, err := json.Marshal(resp.Manifest)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal manifest payload: %w", err)
-		}
-		if !ed25519.Verify(pk, payloadBytes, sig) {
-			return nil, errors.New("manifest signature verification failed")
-		}
-		resp.Manifest.SigningKeyID = resp.SigningKeyID
-	}
-
-	oc.manifest = &resp.Manifest
-
-	// cache to disk if enabled
-	if err := oc.cacheManifest(*oc.manifest, resp.Signature, resp.SigningKeyID); err != nil {
-		return nil, err
-	}
-
-	return oc.manifest, nil
+	return oc.acceptManifest(resp.Manifest, resp.Signature, resp.SigningKeyID, true)
 }

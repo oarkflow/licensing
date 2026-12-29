@@ -15,6 +15,10 @@ type Product struct {
 	LogoURL     string    `json:"logo_url,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	Version     int64     `json:"version,omitempty"`
+	// DeletedAt is set by soft-delete; products with subscriptions, invoices
+	// or licenses cannot be deleted at all (financial history is retained).
+	DeletedAt time.Time `json:"deleted_at,omitempty"`
 }
 
 // Subscription represents a customer's subscription to a product plan.
@@ -45,6 +49,7 @@ type Subscription struct {
 	ApprovalStatus        string    `json:"approval_status,omitempty"`
 	CreatedAt             time.Time `json:"created_at"`
 	UpdatedAt             time.Time `json:"updated_at"`
+	Version               int64     `json:"version,omitempty"`
 }
 
 // Subscription status constants
@@ -72,7 +77,7 @@ type Plan struct {
 	Description    string            `json:"description,omitempty"`
 	Price          int64             `json:"price"`            // Price per device in cents (for per-device pricing)
 	MinDevices     int               `json:"min_devices"`      // Minimum number of devices required
-	MaxDevices     int               `json:"max_devices"`      // Maximum number of devices allowed (0 = unlimited)
+	MaxDevices     int               `json:"max_devices"`      // Seat limit per license (0 = default 1 seat, NOT unlimited; see EffectiveMaxDevices)
 	DurationDays   int               `json:"duration_days"`    // License duration in days (0 = unlimited/lifetime)
 	PricePerDevice int64             `json:"price_per_device"` // Price per device per billing cycle in cents
 	Currency       string            `json:"currency"`         // ISO 4217 currency code (e.g., USD)
@@ -84,6 +89,16 @@ type Plan struct {
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
 	UpdatedAt      time.Time         `json:"updated_at"`
+}
+
+// EffectiveMaxDevices returns the plan's seat limit under 0.2.0
+// semantics: MaxDevices <= 0 means the default of 1 seat, never
+// unlimited. Licenses issued from the plan carry this normalized value.
+func (p *Plan) EffectiveMaxDevices() int {
+	if p == nil {
+		return 1
+	}
+	return effectiveMaxDevices(p.MaxDevices)
 }
 
 // TrialDuration returns the trial duration as time.Duration.

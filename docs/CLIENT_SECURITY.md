@@ -413,7 +413,7 @@ config.EnableSecureStorage = true
 1. **Never hardcode licenses** - Always validate with server
 2. **Protect public keys** - Embed securely in binary
 3. **Use HTTPS** - Always use TLS for server communication
-4. **Certificate pinning** - Pin certificates for critical applications
+4. **Certificate pinning** - licensing-go supports optional SPKI pinning on coupon requests only; general client pinning is not implemented
 5. **Regular updates** - Keep security library updated
 6. **Audit logs** - Monitor for suspicious activity
 7. **Fail securely** - Default to denying access on errors

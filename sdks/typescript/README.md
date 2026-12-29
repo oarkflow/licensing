@@ -1,6 +1,8 @@
+> **0.2.0 (breaking):** `trustedSigningPublicKeysPem` is REQUIRED — the server RSA signing public key(s) provisioned with your application, never fetched from the server or license file. Activation/verify verify the signature and decrypt/check expiry, revocation, and product before persisting anything; a fake/MITM endpoint cannot get a forged license saved. Package publication (npm/Packagist) is not verified — install from this repository until a signed release is published. No compliance certification is claimed.
+
 # TypeScript/Node.js Licensing SDK
 
-A TypeScript SDK for integrating hardware-bound software licensing into Node.js applications with enterprise-grade security features. This SDK provides secure license validation, signature verification, encrypted license storage, and comprehensive cryptographic utilities.
+A TypeScript SDK for integrating hardware-bound software licensing into Node.js applications with v2 device-sealed envelope decryption (Ed25519 device key), signature verification against caller-provisioned trusted keys, and offline bundle/manifest verification over exact signed bytes. Legacy v1 licenses are rejected.
 
 ## Features
 
@@ -172,7 +174,7 @@ interface LicenseData {
     expires_at: string;            // ISO 8601 expiration
     last_activated_at: string;     // Last activation time
     current_activations: number;   // Current activation count
-    max_devices: number;           // Maximum allowed devices
+    max_devices: number;           // Maximum allowed devices (0 is normalized to 1 by the server, never unlimited)
     device_count: number;          // Current device count
     is_revoked: boolean;           // Revocation status
     revoked_at?: string;           // Revocation timestamp

@@ -45,15 +45,15 @@ export function SetupPage() {
             return;
         }
 
-        if (password.length < 8) {
-            setError('Password must be at least 8 characters');
+        if (password.length < 12) {
+            setError('Password must be at least 12 characters');
             return;
         }
 
         setIsLoading(true);
 
         try {
-            const result = await api.setup({ username, password });
+            const result = await api.setup({ username, password, confirm_password: confirmPassword });
             if (result.success) {
                 setSuccess(true);
                 await refreshSession();
@@ -146,7 +146,7 @@ export function SetupPage() {
                                 placeholder="Enter password"
                                 required
                             />
-                            <p className="text-xs text-muted-foreground">Minimum 8 characters.</p>
+                            <p className="text-xs text-muted-foreground">Minimum 12 characters.</p>
                         </div>
 
                         <div className="space-y-1.5">

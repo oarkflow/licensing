@@ -44,7 +44,7 @@ func (s *SQLiteStorage) SaveEmailProvider(ctx context.Context, provider *email.E
         (id, name, slug, slug_lower, type, config, priority, max_retries, retry_base_ms, retry_max_ms, retry_jitter_pct,
          is_default, enabled, success_count, failure_count, metadata, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = s.q(ctx).ExecContext(ctx, query,
 		provider.ID,
 		provider.Name,
 		provider.Slug,
@@ -95,7 +95,7 @@ func (s *SQLiteStorage) UpdateEmailProvider(ctx context.Context, provider *email
         SET name=?, slug=?, slug_lower=?, type=?, config=?, priority=?, max_retries=?, retry_base_ms=?, retry_max_ms=?, retry_jitter_pct=?,
             is_default=?, enabled=?, success_count=?, failure_count=?, metadata=?, updated_at=?
         WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query,
+	result, err := s.q(ctx).ExecContext(ctx, query,
 		provider.Name,
 		provider.Slug,
 		slugLower,
@@ -135,9 +135,9 @@ func (s *SQLiteStorage) ListEmailProviders(ctx context.Context, includeDisabled 
 	base := `SELECT id, name, slug, slug_lower, type, config, priority, max_retries, retry_base_ms, retry_max_ms, retry_jitter_pct,
         is_default, enabled, success_count, failure_count, metadata, created_at, updated_at FROM email_providers`
 	if includeDisabled {
-		rows, err = s.db.QueryContext(ctx, base+" ORDER BY priority ASC, name ASC")
+		rows, err = s.q(ctx).QueryContext(ctx, base+" ORDER BY priority ASC, name ASC")
 	} else {
-		rows, err = s.db.QueryContext(ctx, base+" WHERE enabled = 1 ORDER BY priority ASC, name ASC")
+		rows, err = s.q(ctx).QueryContext(ctx, base+" WHERE enabled = 1 ORDER BY priority ASC, name ASC")
 	}
 	if err != nil {
 		return nil, err
@@ -158,7 +158,7 @@ func (s *SQLiteStorage) ListEmailProviders(ctx context.Context, includeDisabled 
 func (s *SQLiteStorage) GetEmailProvider(ctx context.Context, providerID string) (*email.EmailProvider, error) {
 	query := `SELECT id, name, slug, slug_lower, type, config, priority, max_retries, retry_base_ms, retry_max_ms, retry_jitter_pct,
         is_default, enabled, success_count, failure_count, metadata, created_at, updated_at FROM email_providers WHERE id = ?`
-	row := s.db.QueryRowContext(ctx, query, providerID)
+	row := s.q(ctx).QueryRowContext(ctx, query, providerID)
 	provider, err := scanEmailProvider(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -170,7 +170,7 @@ func (s *SQLiteStorage) GetEmailProvider(ctx context.Context, providerID string)
 }
 
 func (s *SQLiteStorage) DeleteEmailProvider(ctx context.Context, providerID string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM email_providers WHERE id = ?`, providerID)
+	result, err := s.q(ctx).ExecContext(ctx, `DELETE FROM email_providers WHERE id = ?`, providerID)
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (s *SQLiteStorage) SaveEmailTemplate(ctx context.Context, tpl *email.EmailT
         (id, name, slug, slug_lower, category, subject, html_body, text_body, description, metadata, default_provider_id,
          max_retries_override, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = s.q(ctx).ExecContext(ctx, query,
 		tpl.ID,
 		tpl.Name,
 		tpl.Slug,
@@ -254,7 +254,7 @@ func (s *SQLiteStorage) UpdateEmailTemplate(ctx context.Context, tpl *email.Emai
         SET name=?, slug=?, slug_lower=?, category=?, subject=?, html_body=?, text_body=?, description=?, metadata=?,
             default_provider_id=?, max_retries_override=?, updated_at=?
         WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query,
+	result, err := s.q(ctx).ExecContext(ctx, query,
 		tpl.Name,
 		tpl.Slug,
 		slugLower,
@@ -285,7 +285,7 @@ func (s *SQLiteStorage) UpdateEmailTemplate(ctx context.Context, tpl *email.Emai
 func (s *SQLiteStorage) ListEmailTemplates(ctx context.Context) ([]*email.EmailTemplate, error) {
 	query := `SELECT id, name, slug, slug_lower, category, subject, html_body, text_body, description, metadata,
         default_provider_id, max_retries_override, created_at, updated_at FROM email_templates ORDER BY category ASC, name ASC`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +305,7 @@ func (s *SQLiteStorage) ListEmailTemplates(ctx context.Context) ([]*email.EmailT
 func (s *SQLiteStorage) GetEmailTemplate(ctx context.Context, templateID string) (*email.EmailTemplate, error) {
 	query := `SELECT id, name, slug, slug_lower, category, subject, html_body, text_body, description, metadata,
         default_provider_id, max_retries_override, created_at, updated_at FROM email_templates WHERE id = ?`
-	row := s.db.QueryRowContext(ctx, query, templateID)
+	row := s.q(ctx).QueryRowContext(ctx, query, templateID)
 	tpl, err := scanEmailTemplate(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -323,7 +323,7 @@ func (s *SQLiteStorage) GetEmailTemplateBySlug(ctx context.Context, slug string)
 	}
 	query := `SELECT id, name, slug, slug_lower, category, subject, html_body, text_body, description, metadata,
         default_provider_id, max_retries_override, created_at, updated_at FROM email_templates WHERE slug_lower = ?`
-	row := s.db.QueryRowContext(ctx, query, slugLower)
+	row := s.q(ctx).QueryRowContext(ctx, query, slugLower)
 	tpl, err := scanEmailTemplate(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -335,7 +335,7 @@ func (s *SQLiteStorage) GetEmailTemplateBySlug(ctx context.Context, slug string)
 }
 
 func (s *SQLiteStorage) DeleteEmailTemplate(ctx context.Context, templateID string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM email_templates WHERE id = ?`, templateID)
+	result, err := s.q(ctx).ExecContext(ctx, `DELETE FROM email_templates WHERE id = ?`, templateID)
 	if err != nil {
 		return err
 	}
@@ -369,7 +369,7 @@ func (s *SQLiteStorage) SaveEmailTemplateRoute(ctx context.Context, route *email
 	query := `INSERT INTO email_template_routes
         (id, template_id, category, provider_id, priority, retry_limit_override, enabled, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		route.ID,
 		templateID,
 		category,
@@ -395,16 +395,16 @@ func (s *SQLiteStorage) ListEmailTemplateRoutes(ctx context.Context, templateID,
 		err  error
 	)
 	if strings.TrimSpace(templateID) != "" {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.q(ctx).QueryContext(ctx,
 			`SELECT id, template_id, category, provider_id, priority, retry_limit_override, enabled, created_at, updated_at
              FROM email_template_routes WHERE template_id = ? ORDER BY priority ASC, created_at ASC`, templateID)
 	} else if strings.TrimSpace(category) != "" {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.q(ctx).QueryContext(ctx,
 			`SELECT id, template_id, category, provider_id, priority, retry_limit_override, enabled, created_at, updated_at
              FROM email_template_routes WHERE template_id IS NULL AND lower(category) = ? ORDER BY priority ASC, created_at ASC`,
 			strings.ToLower(strings.TrimSpace(category)))
 	} else {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = s.q(ctx).QueryContext(ctx,
 			`SELECT id, template_id, category, provider_id, priority, retry_limit_override, enabled, created_at, updated_at
              FROM email_template_routes ORDER BY priority ASC, created_at ASC`)
 	}
@@ -425,7 +425,7 @@ func (s *SQLiteStorage) ListEmailTemplateRoutes(ctx context.Context, templateID,
 }
 
 func (s *SQLiteStorage) DeleteEmailTemplateRoute(ctx context.Context, routeID string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM email_template_routes WHERE id = ?`, routeID)
+	result, err := s.q(ctx).ExecContext(ctx, `DELETE FROM email_template_routes WHERE id = ?`, routeID)
 	if err != nil {
 		return err
 	}
@@ -608,7 +608,7 @@ func (s *SQLiteStorage) GetEmailMessage(ctx context.Context, messageID string) (
 	query := `SELECT id, template_id, provider_id, to_address, cc, bcc, subject, rendered_html, rendered_text,
         variables, metadata, status, retry_count, failover_count, max_retries, last_error,
         next_attempt_at, last_attempt_at, created_at, updated_at FROM email_messages WHERE id = ?`
-	row := s.db.QueryRowContext(ctx, query, messageID)
+	row := s.q(ctx).QueryRowContext(ctx, query, messageID)
 	msg, err := scanEmailMessage(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -712,7 +712,7 @@ func (s *SQLiteStorage) AppendEmailEvent(ctx context.Context, event *email.Email
 		return err
 	}
 	query := `INSERT INTO email_events (id, message_id, provider_id, event_type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)`
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = s.q(ctx).ExecContext(ctx, query,
 		event.ID,
 		event.MessageID,
 		event.ProviderID,
@@ -725,7 +725,7 @@ func (s *SQLiteStorage) AppendEmailEvent(ctx context.Context, event *email.Email
 
 func (s *SQLiteStorage) ListEmailEvents(ctx context.Context, messageID string) ([]*email.EmailEvent, error) {
 	query := `SELECT id, message_id, provider_id, event_type, payload, created_at FROM email_events WHERE message_id = ? ORDER BY created_at ASC`
-	rows, err := s.db.QueryContext(ctx, query, messageID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, messageID)
 	if err != nil {
 		return nil, err
 	}

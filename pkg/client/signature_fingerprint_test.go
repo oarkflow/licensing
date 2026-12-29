@@ -1,74 +1,75 @@
 package client
 
 import (
-	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
-	"encoding/json"
-	"encoding/pem"
-	"os"
 	"testing"
+	"time"
 )
 
-// Test that a signature covering encryptedData || fingerprint verifies,
-// and that tampering with the stored DeviceFingerprint causes verification to fail.
+// The v2 envelope signature binds the exact envelope bytes and the
+// device fingerprint; tampering with either fails verification, and a
+// legacy v1 response is rejected by default.
 func TestSignatureCoversFingerprint(t *testing.T) {
-	// Create a test RSA key
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	factory := newLicenseResponseFactory(t)
+	cli, err := New(Config{
+		ConfigDir:                   t.TempDir(),
+		DeviceKeyProvider:           "software",
+		TrustedSigningPublicKeysPEM: []string{trustedKeyPEM(t, factory.pub)},
+	})
 	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
+		t.Fatal(err)
 	}
-	pubBytes, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	data := &LicenseData{ID: "lic-1", ClientID: "c-1", LicenseKey: "KEY", ExpiresAt: time.Now().Add(time.Hour)}
+	stored, resp, _ := factory.buildArtifacts(t, cli, data)
+	built, err := cli.buildStoredLicenseFromResponse(resp, stored.DeviceFingerprint)
 	if err != nil {
-		t.Fatalf("failed to marshal public key: %v", err)
+		t.Fatalf("buildStoredLicenseFromResponse: %v", err)
 	}
-	pubPem := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubBytes})
-
-	// Fake encrypted payload and nonce
-	encrypted := []byte("deadbeef")
-	nonce := []byte("nonnonce123")
-	fingerprint := "device-fp-xyz"
-
-	// Sign SHA256(encrypted || fingerprint)
-	combined := append(encrypted, []byte(fingerprint)...)
-	h := sha256.Sum256(combined)
-	sig, err := rsa.SignPSS(rand.Reader, priv, crypto.SHA256, h[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto})
+	if err := cli.validateStoredLicenseSignature(built); err != nil {
+		t.Fatalf("validateStoredLicenseSignature: %v", err)
+	}
+	// Wrong fingerprint at build time.
+	if _, err := cli.buildStoredLicenseFromResponse(resp, "tampered-fingerprint"); err == nil {
+		t.Fatal("accepted envelope for a different fingerprint")
+	}
+	// Tampered stored fingerprint.
+	built.DeviceFingerprint = "tampered"
+	if err := cli.validateStoredLicenseSignature(built); err == nil {
+		t.Fatal("accepted tampered stored fingerprint")
+	}
+	// Tampered envelope bytes.
+	built2, err := cli.buildStoredLicenseFromResponse(resp, stored.DeviceFingerprint)
 	if err != nil {
-		t.Fatalf("failed to sign: %v", err)
+		t.Fatal(err)
 	}
-
-	resp := ActivationResponse{
-		Success:          true,
-		EncryptedLicense: hex.EncodeToString(encrypted),
-		Nonce:            hex.EncodeToString(nonce),
-		Signature:        hex.EncodeToString(sig),
-		PublicKey:        string(pubPem),
+	built2.Envelope = append([]byte(nil), built2.Envelope...)
+	built2.Envelope[len(built2.Envelope)-3] ^= 0x01
+	if err := cli.validateStoredLicenseSignature(built2); err == nil {
+		t.Fatal("accepted tampered envelope")
 	}
+	// Decrypt works only with the enrolled device key.
+	if _, err := cli.decryptLicense(stored); err != nil {
+		t.Fatalf("decryptLicense: %v", err)
+	}
+}
 
-	tmpDir := t.TempDir()
-	cfg := Config{ConfigDir: tmpDir, TrustedSigningPublicKeysPEM: []string{string(pubPem)}}
-	cli, err := New(cfg)
+func TestLegacyFormatRejectedByDefault(t *testing.T) {
+	factory := newLicenseResponseFactory(t)
+	cli, err := New(Config{
+		ConfigDir:                   t.TempDir(),
+		DeviceKeyProvider:           "software",
+		TrustedSigningPublicKeysPEM: []string{trustedKeyPEM(t, factory.pub)},
+	})
 	if err != nil {
-		t.Fatalf("failed to create client: %v", err)
+		t.Fatal(err)
 	}
-
-	// Build stored license using the client helper (should verify signature)
-	stored, err := cli.buildStoredLicenseFromResponse(&resp, fingerprint)
-	if err != nil {
-		t.Fatalf("buildStoredLicenseFromResponse failed: %v", err)
+	legacy := &StoredLicense{
+		Version:           1,
+		EncryptedData:     []byte("deadbeef"),
+		Nonce:             []byte("nonce1234567"),
+		Signature:         []byte("sig"),
+		DeviceFingerprint: "fp",
 	}
-
-	// Now tamper with the stored fingerprint
-	stored.DeviceFingerprint = "tampered"
-
-	// Validate signature should fail because server signed the fingerprint
-	if err := cli.validateStoredLicenseSignature(stored); err == nil {
-		// Write out the stored license for debugging
-		raw, _ := json.Marshal(stored)
-		_ = os.WriteFile(cli.licensePath+".debug.json", raw, 0600)
-		t.Fatalf("expected validateStoredLicenseSignature to fail after tampering, but it passed")
+	if _, err := cli.decryptLicense(legacy); err == nil {
+		t.Fatal("legacy license decrypted without AllowLegacyLicenseFormat")
 	}
 }

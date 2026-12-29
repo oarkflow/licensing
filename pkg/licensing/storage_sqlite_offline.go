@@ -81,7 +81,7 @@ func (s *SQLiteStorage) SaveOfflineValidationToken(ctx context.Context, token *O
 		usage_count, max_uses, is_revoked, created_at, revoked_at, revoked_by, revoked_reason, signing_key_id
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	_, err := s.db.ExecContext(ctx, query,
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		token.Token, token.LicenseKey, token.ClientID, token.DeviceFingerprint,
 		token.ValidUntil, token.UsageCount, token.MaxUses, token.IsRevoked,
 		token.CreatedAt, token.RevokedAt, token.RevokedBy, token.RevokedReason,
@@ -107,7 +107,7 @@ func (s *SQLiteStorage) GetOfflineValidationToken(ctx context.Context, token str
 	var revokedAt, revokedBy, revokedReason sql.NullString
 	var createdAt, validUntil sqliteTimeValue
 
-	row := s.db.QueryRowContext(ctx, query, token)
+	row := s.q(ctx).QueryRowContext(ctx, query, token)
 	err := row.Scan(
 		&offlineToken.Token, &offlineToken.LicenseKey, &offlineToken.ClientID,
 		&offlineToken.DeviceFingerprint, &offlineToken.SigningKeyID, &validUntil, &offlineToken.UsageCount,
@@ -149,7 +149,7 @@ func (s *SQLiteStorage) UpdateOfflineValidationToken(ctx context.Context, token 
 		revoked_by = ?, revoked_reason = ?
 	WHERE token = ?`
 
-	_, err := s.db.ExecContext(ctx, query,
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		token.LicenseKey, token.ClientID, token.DeviceFingerprint, token.SigningKeyID, token.ValidUntil,
 		token.UsageCount, token.MaxUses, token.IsRevoked, token.RevokedAt,
 		token.RevokedBy, token.RevokedReason, token.Token,
@@ -163,7 +163,7 @@ func (s *SQLiteStorage) UpdateOfflineValidationToken(ctx context.Context, token 
 
 func (s *SQLiteStorage) DeleteOfflineValidationToken(ctx context.Context, token string) error {
 	query := `DELETE FROM offline_validation_tokens WHERE token = ?`
-	result, err := s.db.ExecContext(ctx, query, token)
+	result, err := s.q(ctx).ExecContext(ctx, query, token)
 	if err != nil {
 		return fmt.Errorf("failed to delete offline validation token: %w", err)
 	}
@@ -185,7 +185,7 @@ func (s *SQLiteStorage) ListOfflineValidationTokens(ctx context.Context) ([]*Off
 		usage_count, max_uses, is_revoked, created_at, revoked_at, revoked_by, revoked_reason
 	FROM offline_validation_tokens ORDER BY created_at DESC`
 
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list offline validation tokens: %w", err)
 	}
@@ -232,7 +232,7 @@ func (s *SQLiteStorage) FindOfflineValidationTokensByLicense(ctx context.Context
 		usage_count, max_uses, is_revoked, created_at, revoked_at, revoked_by, revoked_reason
 	FROM offline_validation_tokens WHERE license_key = ? ORDER BY created_at DESC`
 
-	rows, err := s.db.QueryContext(ctx, query, licenseKey)
+	rows, err := s.q(ctx).QueryContext(ctx, query, licenseKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find offline validation tokens by license: %w", err)
 	}
@@ -279,7 +279,7 @@ func (s *SQLiteStorage) FindOfflineValidationTokensByClient(ctx context.Context,
 		usage_count, max_uses, is_revoked, created_at, revoked_at, revoked_by, revoked_reason
 	FROM offline_validation_tokens WHERE client_id = ? ORDER BY created_at DESC`
 
-	rows, err := s.db.QueryContext(ctx, query, clientID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, clientID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find offline validation tokens by client: %w", err)
 	}
@@ -326,7 +326,7 @@ func (s *SQLiteStorage) SaveSigningKey(ctx context.Context, key *SigningKey) err
 		return fmt.Errorf("signing key is nil")
 	}
 	query := `INSERT INTO signing_keys (id, name, public_key, private_key, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query, key.ID, key.Name, key.PublicKey, key.PrivateKey, boolToInt(key.IsActive), key.CreatedAt)
+	_, err := s.q(ctx).ExecContext(ctx, query, key.ID, key.Name, key.PublicKey, key.PrivateKey, boolToInt(key.IsActive), key.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("failed to save signing key: %w", err)
 	}
@@ -335,7 +335,7 @@ func (s *SQLiteStorage) SaveSigningKey(ctx context.Context, key *SigningKey) err
 
 func (s *SQLiteStorage) GetSigningKey(ctx context.Context, keyID string) (*SigningKey, error) {
 	query := `SELECT id, name, public_key, private_key, is_active, created_at FROM signing_keys WHERE id = ?`
-	row := s.db.QueryRowContext(ctx, query, keyID)
+	row := s.q(ctx).QueryRowContext(ctx, query, keyID)
 	var k SigningKey
 	var isActive int
 	var createdAt sqliteTimeValue
@@ -353,7 +353,7 @@ func (s *SQLiteStorage) GetSigningKey(ctx context.Context, keyID string) (*Signi
 
 func (s *SQLiteStorage) GetActiveSigningKey(ctx context.Context) (*SigningKey, error) {
 	query := `SELECT id, name, public_key, private_key, is_active, created_at FROM signing_keys WHERE is_active = 1 LIMIT 1`
-	row := s.db.QueryRowContext(ctx, query)
+	row := s.q(ctx).QueryRowContext(ctx, query)
 	var k SigningKey
 	var isActive int
 	var createdAt sqliteTimeValue
@@ -371,7 +371,7 @@ func (s *SQLiteStorage) GetActiveSigningKey(ctx context.Context) (*SigningKey, e
 
 func (s *SQLiteStorage) ListSigningKeys(ctx context.Context) ([]*SigningKey, error) {
 	query := `SELECT id, name, public_key, private_key, is_active, created_at FROM signing_keys ORDER BY created_at DESC`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list signing keys: %w", err)
 	}
@@ -395,26 +395,20 @@ func (s *SQLiteStorage) SetActiveSigningKey(ctx context.Context, keyID string) e
 	if keyID == "" {
 		return fmt.Errorf("signing key id is required")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	// Clear existing active flags
-	if _, err := tx.ExecContext(ctx, `UPDATE signing_keys SET is_active = 0`); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("failed to clear active signing keys: %w", err)
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE signing_keys SET is_active = 1 WHERE id = ?`, keyID)
-	if err != nil {
-		tx.Rollback()
-		return fmt.Errorf("failed to set active signing key: %w", err)
-	}
-	rows, err := result.RowsAffected()
-	if err != nil || rows != 1 {
-		tx.Rollback()
-		return fmt.Errorf("signing key %q not found", keyID)
-	}
-	return tx.Commit()
+	return s.withTx(ctx, func(tx squealx.SQLTx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE signing_keys SET is_active = 0`); err != nil {
+			return fmt.Errorf("failed to clear active signing keys: %w", err)
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE signing_keys SET is_active = 1 WHERE id = ?`, keyID)
+		if err != nil {
+			return fmt.Errorf("failed to set active signing key: %w", err)
+		}
+		rows, err := result.RowsAffected()
+		if err != nil || rows != 1 {
+			return fmt.Errorf("signing key %q not found", keyID)
+		}
+		return nil
+	})
 }
 
 // boolToInt exists in storage_sqlite.go already; do not redefine here.
@@ -432,7 +426,7 @@ func (s *SQLiteStorage) SaveOfflineValidationLog(ctx context.Context, log *Offli
 		app_version, metadata
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	_, err := s.db.ExecContext(ctx, query,
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		log.ID, log.Token, log.LicenseKey, log.ClientID, log.DeviceFingerprint,
 		log.ValidationTime, log.Success, log.ErrorMessage, log.IPAddress,
 		log.UserAgent, log.AppVersion, log.Metadata,
@@ -451,7 +445,7 @@ func (s *SQLiteStorage) ListOfflineValidationLogs(ctx context.Context, token str
 		app_version, metadata
 	FROM offline_validation_logs WHERE token = ? ORDER BY validation_time DESC`
 
-	rows, err := s.db.QueryContext(ctx, query, token)
+	rows, err := s.q(ctx).QueryContext(ctx, query, token)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list offline validation logs: %w", err)
 	}
@@ -486,7 +480,7 @@ func (s *SQLiteStorage) FindOfflineValidationLogsByLicense(ctx context.Context, 
 		app_version, metadata
 	FROM offline_validation_logs WHERE license_key = ? ORDER BY validation_time DESC`
 
-	rows, err := s.db.QueryContext(ctx, query, licenseKey)
+	rows, err := s.q(ctx).QueryContext(ctx, query, licenseKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find offline validation logs by license: %w", err)
 	}
@@ -521,7 +515,7 @@ func (s *SQLiteStorage) FindOfflineValidationLogsByClient(ctx context.Context, c
 		app_version, metadata
 	FROM offline_validation_logs WHERE client_id = ? ORDER BY validation_time DESC`
 
-	rows, err := s.db.QueryContext(ctx, query, clientID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, clientID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find offline validation logs by client: %w", err)
 	}

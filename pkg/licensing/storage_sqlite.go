@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oarkflow/date"
@@ -17,63 +20,149 @@ import (
 )
 
 type SQLiteStorage struct {
-	db *squealx.DB
+	db   *squealx.DB
+	path string
+
+	healthMu      sync.Mutex
+	healthChecked time.Time
+	healthErr     error
+
+	entMu    sync.RWMutex
+	entCache map[string]entitlementCacheEntry
 }
 
+type entitlementCacheEntry struct {
+	value   *LicenseEntitlements
+	expires time.Time
+}
+
+// NewSQLiteStorage opens (creating if needed) the SQLite database at path,
+// applies additive idempotent migrations, and returns storage backed by a
+// WAL connection pool: concurrent readers, writers serialized by SQLite
+// with busy_timeout. Transactions use BEGIN IMMEDIATE (_txlock) so
+// read-check-write sequences inside withTx cannot interleave with another
+// writer. synchronous=NORMAL is the default durability/RPO choice (power
+// loss may drop the last commits); set
+// LICENSE_SERVER_SQLITE_SYNCHRONOUS=FULL for fsync-per-commit.
 func NewSQLiteStorage(path string) (*SQLiteStorage, error) {
 	cleaned := filepath.Clean(strings.TrimSpace(path))
 	if cleaned == "" || cleaned == "." {
 		return nil, fmt.Errorf("sqlite storage path is required")
 	}
-	if err := os.MkdirAll(filepath.Dir(cleaned), 0o700); err != nil {
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create sqlite directory: %w", err)
 	}
-	db, err := sqlite.Open(cleaned, "sqlite")
+	db, err := sqlite.Open(sqliteDSN(abs), "sqlite")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 	}
-	db.SetMaxOpenConns(1)
+	maxOpen := sqliteEnvInt("LICENSE_SERVER_SQLITE_MAX_OPEN_CONNS", 8)
+	if maxOpen < 2 {
+		maxOpen = 2 // WAL readers must not queue behind one writer connection
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(4)
 	db.SetConnMaxLifetime(0)
-	if err := configureSQLite(db); err != nil {
-		return nil, err
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite ping failed: %w", err)
 	}
-	if err := ensureSQLiteSchema(db); err != nil {
-		return nil, err
-	}
-	if err := ensureProductSchema(db); err != nil {
-		return nil, err
-	}
-	return &SQLiteStorage{db: db}, nil
-}
-
-func configureSQLite(db *squealx.DB) error {
-	pragmas := []string{
-		"PRAGMA foreign_keys = ON;",
-		"PRAGMA journal_mode = WAL;",
-		"PRAGMA synchronous = NORMAL;",
-		"PRAGMA busy_timeout = 5000;",
-	}
-	for _, stmt := range pragmas {
-		if _, err := db.Exec(stmt); err != nil {
-			return fmt.Errorf("sqlite pragma failed: %w", err)
+	for _, ensure := range []func(*squealx.DB) error{ensureSQLiteSchema, ensureProductSchema, ensureAtomicSchema} {
+		if err := ensure(db); err != nil {
+			_ = db.Close()
+			return nil, err
 		}
 	}
-	return db.Ping()
+	return &SQLiteStorage{db: db, path: abs, entCache: make(map[string]entitlementCacheEntry)}, nil
 }
 
-func (s *SQLiteStorage) HealthCheck(ctx context.Context) error {
+func sqliteDSN(absPath string) string {
+	syncMode := strings.ToUpper(strings.TrimSpace(os.Getenv("LICENSE_SERVER_SQLITE_SYNCHRONOUS")))
+	if syncMode != "FULL" && syncMode != "EXTRA" {
+		syncMode = "NORMAL"
+	}
+	q := url.Values{}
+	for _, pragma := range []string{
+		"foreign_keys(1)",
+		"journal_mode(WAL)",
+		"synchronous(" + syncMode + ")",
+		"busy_timeout(5000)",
+		"cache_size(-16384)",
+		"wal_autocheckpoint(1000)",
+		"journal_size_limit(67108864)",
+		"temp_store(MEMORY)",
+		"mmap_size(268435456)",
+	} {
+		q.Add("_pragma", pragma)
+	}
+	q.Set("_txlock", "immediate")
+	u := url.URL{Scheme: "file", Path: absPath, RawQuery: q.Encode()}
+	return u.String()
+}
+
+func sqliteEnvInt(key string, def int) int {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+// Path returns the absolute database file path.
+func (s *SQLiteStorage) Path() string { return s.path }
+
+// Close checkpoints the WAL and closes the pool. Safe to call once at
+// shutdown; storage must not be used afterwards.
+func (s *SQLiteStorage) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return s.db.Close()
+}
+
+// Ping is the cheap liveness check (no table scan).
+func (s *SQLiteStorage) Ping(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("sqlite storage is not initialized")
 	}
-	if err := s.db.PingContext(ctx); err != nil {
+	return s.db.PingContext(ctx)
+}
+
+// HealthCheck pings and returns the cached PRAGMA quick_check result,
+// refreshed at most every 5 minutes, so /metrics scrapes and load-balancer
+// health checks never trigger a full-database scan per request.
+func (s *SQLiteStorage) HealthCheck(ctx context.Context) error {
+	if err := s.Ping(ctx); err != nil {
 		return err
+	}
+	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
+	if time.Since(s.healthChecked) < 5*time.Minute && !s.healthChecked.IsZero() {
+		return s.healthErr
 	}
 	var result string
-	if err := s.db.QueryRowContext(ctx, "PRAGMA quick_check;").Scan(&result); err != nil {
+	err := s.q(ctx).QueryRowContext(ctx, "PRAGMA quick_check;").Scan(&result)
+	if err == nil && !strings.EqualFold(strings.TrimSpace(result), "ok") {
+		err = fmt.Errorf("sqlite quick_check failed: %s", result)
+	}
+	s.healthChecked = time.Now()
+	s.healthErr = err
+	return err
+}
+
+// ReadinessCheck verifies the DB answers and its directory has free space.
+func (s *SQLiteStorage) ReadinessCheck(ctx context.Context) error {
+	if err := s.Ping(ctx); err != nil {
 		return err
 	}
-	if !strings.EqualFold(strings.TrimSpace(result), "ok") {
-		return fmt.Errorf("sqlite quick_check failed: %s", result)
+	if free, err := diskFreeBytes(filepath.Dir(s.path)); err == nil && free < 16<<20 {
+		return fmt.Errorf("low disk space for sqlite directory: %d bytes free", free)
 	}
 	return nil
 }
@@ -110,7 +199,7 @@ func ensureSQLiteSchema(db *squealx.DB) error {
 			expires_at TIMESTAMP NOT NULL,
 			current_activations INTEGER NOT NULL DEFAULT 0,
 			max_devices INTEGER NOT NULL DEFAULT 0,
-			check_mode TEXT NOT NULL DEFAULT 'yearly',
+			check_mode TEXT NOT NULL DEFAULT 'custom',
 			check_interval_seconds INTEGER NOT NULL DEFAULT 0,
 			next_check_at TIMESTAMP,
 			last_check_at TIMESTAMP,
@@ -386,7 +475,7 @@ func ensureSQLiteSchema(db *squealx.DB) error {
 	if err := ensureSQLiteColumn(db, "licenses", "entitlements", "TEXT"); err != nil {
 		return err
 	}
-	if err := ensureSQLiteColumn(db, "licenses", "check_mode", "TEXT NOT NULL DEFAULT 'yearly'"); err != nil {
+	if err := ensureSQLiteColumn(db, "licenses", "check_mode", "TEXT NOT NULL DEFAULT 'custom'"); err != nil {
 		return err
 	}
 	if err := ensureSQLiteColumn(db, "licenses", "check_interval_seconds", "INTEGER NOT NULL DEFAULT 0"); err != nil {
@@ -699,6 +788,7 @@ func scanClientRow(scanner rowScanner) (*Client, error) {
 	var company sql.NullString
 	var username sql.NullString
 	var passwordHash []byte
+	var lockedUntil, lastLogin sqliteNullTime
 	if err := scanner.Scan(
 		&c.ID,
 		&c.Email,
@@ -711,6 +801,9 @@ func scanClientRow(scanner rowScanner) (*Client, error) {
 		&updatedAt,
 		&banned,
 		&banReason,
+		&c.LoginAttempts,
+		&lockedUntil,
+		&lastLogin,
 	); err != nil {
 		return nil, err
 	}
@@ -734,8 +827,16 @@ func scanClientRow(scanner rowScanner) (*Client, error) {
 	if banReason.Valid {
 		c.BanReason = banReason.String
 	}
+	if lockedUntil.Valid {
+		c.AccountLockedUntil = lockedUntil.Time
+	}
+	if lastLogin.Valid {
+		c.LastLogin = lastLogin.Time
+	}
 	return &c, nil
 }
+
+const clientSelectColumns = `id, email, username, password_hash, name, company_name, status, created_at, updated_at, banned_at, ban_reason, login_attempts, account_locked_until, last_login`
 
 func scanLicenseRow(scanner rowScanner) (*License, error) {
 	var lic License
@@ -773,6 +874,7 @@ func scanLicenseRow(scanner rowScanner) (*License, error) {
 		&isTrial,
 		&trialStartedAt,
 		&trialDeviceFingerprint,
+		&lic.Version,
 	); err != nil {
 		return nil, err
 	}
@@ -826,9 +928,9 @@ func (s *SQLiteStorage) SaveClient(ctx context.Context, client *Client) error {
 	if client == nil {
 		return fmt.Errorf("client is nil")
 	}
-	query := `INSERT INTO clients (id, email, email_lower, username, password_hash, name, company_name, status, created_at, updated_at, banned_at, ban_reason)
-			  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	query := `INSERT INTO clients (id, email, email_lower, username, password_hash, name, company_name, status, created_at, updated_at, banned_at, ban_reason, login_attempts, account_locked_until, last_login)
+			  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		client.ID,
 		client.Email,
 		normalizeEmail(client.Email),
@@ -841,6 +943,9 @@ func (s *SQLiteStorage) SaveClient(ctx context.Context, client *Client) error {
 		client.UpdatedAt,
 		nullTime(client.BannedAt),
 		client.BanReason,
+		client.LoginAttempts,
+		nullTime(client.AccountLockedUntil),
+		nullTime(client.LastLogin),
 	)
 	if err != nil {
 		if isSQLiteUniqueErr(err) {
@@ -856,9 +961,9 @@ func (s *SQLiteStorage) UpdateClient(ctx context.Context, client *Client) error 
 		return fmt.Errorf("client is nil")
 	}
 	query := `UPDATE clients
-			  SET email = ?, email_lower = ?, username = ?, password_hash = ?, name = ?, company_name = ?, status = ?, created_at = ?, updated_at = ?, banned_at = ?, ban_reason = ?
+			  SET email = ?, email_lower = ?, username = ?, password_hash = ?, name = ?, company_name = ?, status = ?, created_at = ?, updated_at = ?, banned_at = ?, ban_reason = ?, login_attempts = ?, account_locked_until = ?, last_login = ?
 			  WHERE id = ?`
-	res, err := s.db.ExecContext(ctx, query,
+	res, err := s.q(ctx).ExecContext(ctx, query,
 		client.Email,
 		normalizeEmail(client.Email),
 		nullString(strings.TrimSpace(client.Username)),
@@ -870,6 +975,9 @@ func (s *SQLiteStorage) UpdateClient(ctx context.Context, client *Client) error 
 		client.UpdatedAt,
 		nullTime(client.BannedAt),
 		client.BanReason,
+		client.LoginAttempts,
+		nullTime(client.AccountLockedUntil),
+		nullTime(client.LastLogin),
 		client.ID,
 	)
 	if err != nil {
@@ -886,9 +994,9 @@ func (s *SQLiteStorage) UpdateClient(ctx context.Context, client *Client) error 
 }
 
 func (s *SQLiteStorage) GetClient(ctx context.Context, clientID string) (*Client, error) {
-	query := `SELECT id, email, username, password_hash, name, company_name, status, created_at, updated_at, banned_at, ban_reason
+	query := `SELECT ` + clientSelectColumns + `
 			  FROM clients WHERE id = ?`
-	row := s.db.QueryRowContext(ctx, query, clientID)
+	row := s.q(ctx).QueryRowContext(ctx, query, clientID)
 	client, err := scanClientRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errClientMissing
@@ -900,9 +1008,9 @@ func (s *SQLiteStorage) GetClient(ctx context.Context, clientID string) (*Client
 }
 
 func (s *SQLiteStorage) GetClientByEmail(ctx context.Context, email string) (*Client, error) {
-	query := `SELECT id, email, username, password_hash, name, company_name, status, created_at, updated_at, banned_at, ban_reason
+	query := `SELECT ` + clientSelectColumns + `
 			  FROM clients WHERE email_lower = ?`
-	row := s.db.QueryRowContext(ctx, query, normalizeEmail(email))
+	row := s.q(ctx).QueryRowContext(ctx, query, normalizeEmail(email))
 	client, err := scanClientRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errClientMissing
@@ -914,9 +1022,9 @@ func (s *SQLiteStorage) GetClientByEmail(ctx context.Context, email string) (*Cl
 }
 
 func (s *SQLiteStorage) GetClientByUsername(ctx context.Context, username string) (*Client, error) {
-	query := `SELECT id, email, username, password_hash, name, company_name, status, created_at, updated_at, banned_at, ban_reason
+	query := `SELECT ` + clientSelectColumns + `
 			  FROM clients WHERE LOWER(username) = ?`
-	row := s.db.QueryRowContext(ctx, query, strings.ToLower(strings.TrimSpace(username)))
+	row := s.q(ctx).QueryRowContext(ctx, query, strings.ToLower(strings.TrimSpace(username)))
 	client, err := scanClientRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errClientMissing
@@ -928,9 +1036,9 @@ func (s *SQLiteStorage) GetClientByUsername(ctx context.Context, username string
 }
 
 func (s *SQLiteStorage) ListClients(ctx context.Context) ([]*Client, error) {
-	query := `SELECT id, email, username, password_hash, name, company_name, status, created_at, updated_at, banned_at, ban_reason
+	query := `SELECT ` + clientSelectColumns + `
 	          FROM clients ORDER BY created_at ASC`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -947,9 +1055,10 @@ func (s *SQLiteStorage) ListClients(ctx context.Context) ([]*Client, error) {
 }
 
 func (s *SQLiteStorage) SaveLicense(ctx context.Context, license *License) error {
-	if license == nil {
-		return fmt.Errorf("license is nil")
+	if err := validateLicenseForWrite(license); err != nil {
+		return err
 	}
+	license.Version = 1
 	return s.withTx(ctx, func(tx squealx.SQLTx) error {
 		var entitlementsJSON sql.NullString
 		if license.Entitlements != nil {
@@ -963,8 +1072,8 @@ func (s *SQLiteStorage) SaveLicense(ctx context.Context, license *License) error
 			id, client_id, email, product_id, plan_id, plan_slug, license_key, license_key_norm, is_revoked, revoked_at,
 			revoke_reason, is_activated, issued_at, last_activated_at, expires_at, current_activations, max_devices,
 			check_mode, check_interval_seconds, next_check_at, last_check_at, entitlements,
-			is_trial, trial_started_at, trial_device_fingerprint)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			is_trial, trial_started_at, trial_device_fingerprint, version)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
 		_, err := tx.ExecContext(ctx, query,
 			license.ID,
 			license.ClientID,
@@ -982,7 +1091,7 @@ func (s *SQLiteStorage) SaveLicense(ctx context.Context, license *License) error
 			nullTime(license.LastActivatedAt),
 			license.ExpiresAt,
 			license.CurrentActivations,
-			license.MaxDevices,
+			effectiveMaxDevices(license.MaxDevices),
 			license.CheckMode.String(),
 			license.CheckIntervalSecs,
 			nullTime(license.NextCheckAt),
@@ -1005,9 +1114,15 @@ func (s *SQLiteStorage) SaveLicense(ctx context.Context, license *License) error
 	})
 }
 
+// UpdateLicense writes the full license row. If license.Version > 0 the
+// write is compare-and-swap: it fails with ErrVersionConflict when the row
+// changed since the caller read it (the normal read-modify-write path,
+// since reads populate Version). Version == 0 is a blind legacy write and
+// should not be used on hot paths; prefer the atomic primitives in
+// store_atomic.go (ActivateDeviceSeat, TouchDevice, ...).
 func (s *SQLiteStorage) UpdateLicense(ctx context.Context, license *License) error {
-	if license == nil {
-		return fmt.Errorf("license is nil")
+	if err := validateLicenseForWrite(license); err != nil {
+		return err
 	}
 	return s.withTx(ctx, func(tx squealx.SQLTx) error {
 		var entitlementsJSON sql.NullString
@@ -1023,8 +1138,9 @@ func (s *SQLiteStorage) UpdateLicense(ctx context.Context, license *License) err
 	            is_revoked = ?, revoked_at = ?, revoke_reason = ?, is_activated = ?, issued_at = ?,
 	            last_activated_at = ?, expires_at = ?, current_activations = ?, max_devices = ?,
 	            check_mode = ?, check_interval_seconds = ?, next_check_at = ?, last_check_at = ?, entitlements = ?,
-	            is_trial = ?, trial_started_at = ?, trial_device_fingerprint = ?
-	            WHERE id = ?`
+	            is_trial = ?, trial_started_at = ?, trial_device_fingerprint = ?,
+	            version = version + 1
+	            WHERE id = ? AND (? = 0 OR version = ?)`
 		res, err := tx.ExecContext(ctx, query,
 			license.ClientID,
 			license.Email,
@@ -1041,7 +1157,7 @@ func (s *SQLiteStorage) UpdateLicense(ctx context.Context, license *License) err
 			nullTime(license.LastActivatedAt),
 			license.ExpiresAt,
 			license.CurrentActivations,
-			license.MaxDevices,
+			effectiveMaxDevices(license.MaxDevices),
 			license.CheckMode.String(),
 			license.CheckIntervalSecs,
 			nullTime(license.NextCheckAt),
@@ -1050,7 +1166,7 @@ func (s *SQLiteStorage) UpdateLicense(ctx context.Context, license *License) err
 			boolToInt(license.IsTrial),
 			nullTime(license.TrialStartedAt),
 			nullString(license.TrialDeviceFingerprint),
-			license.ID,
+			license.ID, license.Version, license.Version,
 		)
 		if err != nil {
 			if isSQLiteUniqueErr(err) {
@@ -1060,7 +1176,15 @@ func (s *SQLiteStorage) UpdateLicense(ctx context.Context, license *License) err
 		}
 		rows, _ := res.RowsAffected()
 		if rows == 0 {
+			if license.Version > 0 {
+				if _, gerr := s.getLicenseVersionTx(ctx, tx, license.ID); gerr == nil {
+					return ErrVersionConflict
+				}
+			}
 			return errLicenseMissing
+		}
+		if v, verr := s.getLicenseVersionTx(ctx, tx, license.ID); verr == nil {
+			license.Version = v
 		}
 		if err := s.replaceDevices(ctx, tx, license.ID, license.Devices); err != nil {
 			return err
@@ -1073,9 +1197,9 @@ func (s *SQLiteStorage) GetLicense(ctx context.Context, licenseID string) (*Lice
 	query := `SELECT id, client_id, email, product_id, plan_id, plan_slug, license_key, is_revoked, revoked_at,
 		revoke_reason, is_activated, issued_at, last_activated_at, expires_at,
 		current_activations, max_devices, check_mode, check_interval_seconds, next_check_at, last_check_at, entitlements,
-		is_trial, trial_started_at, trial_device_fingerprint
+		is_trial, trial_started_at, trial_device_fingerprint, version
 		FROM licenses WHERE id = ?`
-	row := s.db.QueryRowContext(ctx, query, licenseID)
+	row := s.q(ctx).QueryRowContext(ctx, query, licenseID)
 	license, err := scanLicenseRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errLicenseMissing
@@ -1096,9 +1220,9 @@ func (s *SQLiteStorage) GetLicenseByKey(ctx context.Context, licenseKey string) 
 	query := `SELECT id, client_id, email, product_id, plan_id, plan_slug, license_key, is_revoked, revoked_at,
 		revoke_reason, is_activated, issued_at, last_activated_at, expires_at,
 		current_activations, max_devices, check_mode, check_interval_seconds, next_check_at, last_check_at, entitlements,
-		is_trial, trial_started_at, trial_device_fingerprint
+		is_trial, trial_started_at, trial_device_fingerprint, version
 		FROM licenses WHERE license_key_norm = ?`
-	row := s.db.QueryRowContext(ctx, query, normalizeLicenseKey(licenseKey))
+	row := s.q(ctx).QueryRowContext(ctx, query, normalizeLicenseKey(licenseKey))
 	license, err := scanLicenseRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errLicenseMissing
@@ -1119,9 +1243,9 @@ func (s *SQLiteStorage) ListLicenses(ctx context.Context) ([]*License, error) {
 	query := `SELECT id, client_id, email, product_id, plan_id, plan_slug, license_key, is_revoked, revoked_at,
 		revoke_reason, is_activated, issued_at, last_activated_at, expires_at,
 		current_activations, max_devices, check_mode, check_interval_seconds, next_check_at, last_check_at, entitlements,
-		is_trial, trial_started_at, trial_device_fingerprint
+		is_trial, trial_started_at, trial_device_fingerprint, version
 		FROM licenses ORDER BY issued_at DESC`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1192,7 +1316,7 @@ func (s *SQLiteStorage) replaceDevices(ctx context.Context, tx squealx.SQLTx, li
 }
 
 func (s *SQLiteStorage) loadDevices(ctx context.Context, license *License) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT fingerprint, activated_at, last_seen_at, transport_key,
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT fingerprint, activated_at, last_seen_at, transport_key,
 		status, label, hardware_fingerprint, hardware_confidence, last_ip, last_user_agent, app_version,
 		proof_version, device_key_id, device_public_key, public_key_algorithm, key_provider,
 		attestation_type, attestation_status, last_proof_at,
@@ -1326,7 +1450,7 @@ func (s *SQLiteStorage) replaceAuthorizedUsers(ctx context.Context, tx squealx.S
 }
 
 func (s *SQLiteStorage) loadAuthorizedUsers(ctx context.Context, license *License) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT email, subject_client_id, provider_client_id, granted_at
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT email, subject_client_id, provider_client_id, granted_at
         FROM license_authorized_users WHERE license_id = ?`, license.ID)
 	if err != nil {
 		return err
@@ -1359,7 +1483,7 @@ func (s *SQLiteStorage) RecordActivation(ctx context.Context, record *Activation
 	}
 	query := `INSERT INTO activation_records (id, license_id, client_id, device_fingerprint, ip_address, user_agent, success, message, timestamp)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		record.ID,
 		record.LicenseID,
 		record.ClientID,
@@ -1376,7 +1500,7 @@ func (s *SQLiteStorage) RecordActivation(ctx context.Context, record *Activation
 func (s *SQLiteStorage) ListActivations(ctx context.Context, licenseID string) ([]*ActivationRecord, error) {
 	query := `SELECT id, license_id, client_id, device_fingerprint, ip_address, user_agent, success, message, timestamp
               FROM activation_records WHERE license_id = ? ORDER BY timestamp DESC`
-	rows, err := s.db.QueryContext(ctx, query, licenseID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, licenseID)
 	if err != nil {
 		return nil, err
 	}
@@ -1410,12 +1534,21 @@ func (s *SQLiteStorage) CreateAdminUser(ctx context.Context, user *AdminUser) er
 	if user == nil {
 		return fmt.Errorf("admin user is nil")
 	}
-	query := `INSERT INTO admin_users (id, username, password_hash, created_at, updated_at)
-			  VALUES (?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	role := normalizeAdminRole(user.Role)
+	if role == "" {
+		if strings.TrimSpace(user.Role) != "" {
+			return fmt.Errorf("unknown admin role %q", user.Role)
+		}
+		role = AdminRoleAdmin
+	}
+	user.Role = role
+	query := `INSERT INTO admin_users (id, username, password_hash, role, created_at, updated_at)
+			  VALUES (?, ?, ?, ?, ?, ?)`
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		user.ID,
 		user.Username,
 		user.PasswordHash,
+		role,
 		user.CreatedAt,
 		user.UpdatedAt,
 	)
@@ -1432,10 +1565,17 @@ func (s *SQLiteStorage) UpdateAdminUser(ctx context.Context, user *AdminUser) er
 	if user == nil {
 		return fmt.Errorf("admin user is nil")
 	}
-	query := `UPDATE admin_users SET username = ?, password_hash = ?, updated_at = ? WHERE id = ?`
-	res, err := s.db.ExecContext(ctx, query,
+	role := normalizeAdminRole(user.Role)
+	if role == "" && strings.TrimSpace(user.Role) != "" {
+		return fmt.Errorf("unknown admin role %q", user.Role)
+	}
+	// Empty role preserves the stored role (COALESCE), never downgrades.
+	query := `UPDATE admin_users SET username = ?, password_hash = ?,
+		role = COALESCE(NULLIF(?, ''), role, 'admin'), updated_at = ? WHERE id = ?`
+	res, err := s.q(ctx).ExecContext(ctx, query,
 		user.Username,
 		user.PasswordHash,
+		role,
 		user.UpdatedAt,
 		user.ID,
 	)
@@ -1450,40 +1590,44 @@ func (s *SQLiteStorage) UpdateAdminUser(ctx context.Context, user *AdminUser) er
 }
 
 func (s *SQLiteStorage) GetAdminUser(ctx context.Context, userID string) (*AdminUser, error) {
-	query := `SELECT id, username, password_hash, created_at, updated_at FROM admin_users WHERE id = ?`
-	row := s.db.QueryRowContext(ctx, query, userID)
+	query := `SELECT id, username, password_hash, role, created_at, updated_at FROM admin_users WHERE id = ?`
+	row := s.q(ctx).QueryRowContext(ctx, query, userID)
 	var user AdminUser
+	var role sql.NullString
 	var createdAt, updatedAt sqliteTimeValue
-	if err := row.Scan(&user.ID, &user.Username, &user.PasswordHash, &createdAt, &updatedAt); err != nil {
+	if err := row.Scan(&user.ID, &user.Username, &user.PasswordHash, &role, &createdAt, &updatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, errUserMissing
 		}
 		return nil, err
 	}
+	user.Role = normalizeAdminRole(role.String)
 	user.CreatedAt = createdAt.Time
 	user.UpdatedAt = updatedAt.Time
 	return cloneAdminUser(&user), nil
 }
 
 func (s *SQLiteStorage) GetAdminUserByUsername(ctx context.Context, username string) (*AdminUser, error) {
-	query := `SELECT id, username, password_hash, created_at, updated_at FROM admin_users WHERE LOWER(username) = ?`
-	row := s.db.QueryRowContext(ctx, query, strings.ToLower(strings.TrimSpace(username)))
+	query := `SELECT id, username, password_hash, role, created_at, updated_at FROM admin_users WHERE LOWER(username) = ?`
+	row := s.q(ctx).QueryRowContext(ctx, query, strings.ToLower(strings.TrimSpace(username)))
 	var user AdminUser
+	var role sql.NullString
 	var createdAt, updatedAt sqliteTimeValue
-	if err := row.Scan(&user.ID, &user.Username, &user.PasswordHash, &createdAt, &updatedAt); err != nil {
+	if err := row.Scan(&user.ID, &user.Username, &user.PasswordHash, &role, &createdAt, &updatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, errUserMissing
 		}
 		return nil, err
 	}
+	user.Role = normalizeAdminRole(role.String)
 	user.CreatedAt = createdAt.Time
 	user.UpdatedAt = updatedAt.Time
 	return cloneAdminUser(&user), nil
 }
 
 func (s *SQLiteStorage) ListAdminUsers(ctx context.Context) ([]*AdminUser, error) {
-	query := `SELECT id, username, password_hash, created_at, updated_at FROM admin_users ORDER BY created_at ASC`
-	rows, err := s.db.QueryContext(ctx, query)
+	query := `SELECT id, username, password_hash, role, created_at, updated_at FROM admin_users ORDER BY created_at ASC`
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1491,10 +1635,12 @@ func (s *SQLiteStorage) ListAdminUsers(ctx context.Context) ([]*AdminUser, error
 	var users []*AdminUser
 	for rows.Next() {
 		var user AdminUser
+		var role sql.NullString
 		var createdAt, updatedAt sqliteTimeValue
-		if err := rows.Scan(&user.ID, &user.Username, &user.PasswordHash, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&user.ID, &user.Username, &user.PasswordHash, &role, &createdAt, &updatedAt); err != nil {
 			return nil, err
 		}
+		user.Role = normalizeAdminRole(role.String)
 		user.CreatedAt = createdAt.Time
 		user.UpdatedAt = updatedAt.Time
 		users = append(users, cloneAdminUser(&user))
@@ -1507,7 +1653,7 @@ func (s *SQLiteStorage) DeleteAdminUser(ctx context.Context, userID string) erro
 		return fmt.Errorf("user id is required")
 	}
 	query := `DELETE FROM admin_users WHERE id = ?`
-	res, err := s.db.ExecContext(ctx, query, userID)
+	res, err := s.q(ctx).ExecContext(ctx, query, userID)
 	if err != nil {
 		return err
 	}
@@ -1523,7 +1669,7 @@ func (s *SQLiteStorage) SaveAPIKey(ctx context.Context, key *APIKeyRecord) error
 	}
 	query := `INSERT INTO api_keys (id, user_id, client_id, hash, prefix, scopes, allowed_ips, allowed_origins, expires_at, created_at, last_used_at)
 				  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		key.ID,
 		nullString(key.UserID),
 		nullString(key.ClientID),
@@ -1550,7 +1696,7 @@ func (s *SQLiteStorage) UpdateAPIKey(ctx context.Context, key *APIKeyRecord) err
 		return fmt.Errorf("api key is nil")
 	}
 	query := `UPDATE api_keys SET user_id = ?, client_id = ?, hash = ?, prefix = ?, scopes = ?, allowed_ips = ?, allowed_origins = ?, expires_at = ?, created_at = ?, last_used_at = ? WHERE id = ?`
-	res, err := s.db.ExecContext(ctx, query,
+	res, err := s.q(ctx).ExecContext(ctx, query,
 		nullString(key.UserID),
 		nullString(key.ClientID),
 		key.Hash,
@@ -1575,7 +1721,7 @@ func (s *SQLiteStorage) UpdateAPIKey(ctx context.Context, key *APIKeyRecord) err
 
 func (s *SQLiteStorage) DeleteAPIKey(ctx context.Context, keyID string) error {
 	query := `DELETE FROM api_keys WHERE id = ?`
-	res, err := s.db.ExecContext(ctx, query, keyID)
+	res, err := s.q(ctx).ExecContext(ctx, query, keyID)
 	if err != nil {
 		return err
 	}
@@ -1588,7 +1734,7 @@ func (s *SQLiteStorage) DeleteAPIKey(ctx context.Context, keyID string) error {
 
 func (s *SQLiteStorage) GetAPIKeyByHash(ctx context.Context, hash string) (*APIKeyRecord, error) {
 	query := `SELECT id, user_id, client_id, hash, prefix, scopes, allowed_ips, allowed_origins, expires_at, created_at, last_used_at FROM api_keys WHERE hash = ?`
-	row := s.db.QueryRowContext(ctx, query, hash)
+	row := s.q(ctx).QueryRowContext(ctx, query, hash)
 	key, err := scanAPIKeyRow(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1601,7 +1747,7 @@ func (s *SQLiteStorage) GetAPIKeyByHash(ctx context.Context, hash string) (*APIK
 
 func (s *SQLiteStorage) ListAPIKeysByUser(ctx context.Context, userID string) ([]*APIKeyRecord, error) {
 	query := `SELECT id, user_id, client_id, hash, prefix, scopes, allowed_ips, allowed_origins, expires_at, created_at, last_used_at FROM api_keys WHERE user_id = ? ORDER BY created_at ASC`
-	rows, err := s.db.QueryContext(ctx, query, userID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -1618,15 +1764,9 @@ func (s *SQLiteStorage) ListAPIKeysByUser(ctx context.Context, userID string) ([
 }
 
 func (s *SQLiteStorage) withTx(ctx context.Context, fn func(squealx.SQLTx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
+	return s.WithTx(ctx, func(ctx context.Context) error {
+		return fn(ctx.Value(txContextKey{}).(squealx.SQLTx))
+	})
 }
 
 func isSQLiteUniqueErr(err error) bool {
@@ -1638,7 +1778,7 @@ func isSQLiteUniqueErr(err error) bool {
 
 func (s *SQLiteStorage) ListAPIKeysByClient(ctx context.Context, clientID string) ([]*APIKeyRecord, error) {
 	query := `SELECT id, user_id, client_id, hash, prefix, scopes, allowed_ips, allowed_origins, expires_at, created_at, last_used_at FROM api_keys WHERE client_id = ? ORDER BY created_at ASC`
-	rows, err := s.db.QueryContext(ctx, query, clientID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -1660,13 +1800,14 @@ func (s *SQLiteStorage) SaveDeviceTrial(ctx context.Context, trial *DeviceTrial)
 	if trial == nil {
 		return fmt.Errorf("device trial is nil")
 	}
-	query := `INSERT INTO device_trials (device_fingerprint, license_id, client_id, email, product_id, trial_started_at, trial_expires_at, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	query := `INSERT INTO device_trials (device_fingerprint, license_id, client_id, email, email_lower, product_id, trial_started_at, trial_expires_at, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		trial.DeviceFingerprint,
 		trial.LicenseID,
 		trial.ClientID,
 		trial.Email,
+		normalizeEmail(trial.Email),
 		nullString(trial.ProductID),
 		trial.TrialStartedAt,
 		trial.TrialExpiresAt,
@@ -1684,7 +1825,7 @@ func (s *SQLiteStorage) SaveDeviceTrial(ctx context.Context, trial *DeviceTrial)
 func (s *SQLiteStorage) GetDeviceTrial(ctx context.Context, deviceFingerprint string) (*DeviceTrial, error) {
 	query := `SELECT device_fingerprint, license_id, client_id, email, product_id, trial_started_at, trial_expires_at, created_at
               FROM device_trials WHERE device_fingerprint = ?`
-	row := s.db.QueryRowContext(ctx, query, deviceFingerprint)
+	row := s.q(ctx).QueryRowContext(ctx, query, deviceFingerprint)
 	var trial DeviceTrial
 	var productID sql.NullString
 	var trialStarted, trialExpires, createdAt sqliteTimeValue
@@ -1714,7 +1855,7 @@ func (s *SQLiteStorage) GetDeviceTrial(ctx context.Context, deviceFingerprint st
 
 func (s *SQLiteStorage) HasDeviceUsedTrial(ctx context.Context, deviceFingerprint string) (bool, error) {
 	query := `SELECT 1 FROM device_trials WHERE device_fingerprint = ? LIMIT 1`
-	row := s.db.QueryRowContext(ctx, query, deviceFingerprint)
+	row := s.q(ctx).QueryRowContext(ctx, query, deviceFingerprint)
 	var dummy int
 	if err := row.Scan(&dummy); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1728,7 +1869,7 @@ func (s *SQLiteStorage) HasDeviceUsedTrial(ctx context.Context, deviceFingerprin
 func (s *SQLiteStorage) ListDeviceTrials(ctx context.Context) ([]*DeviceTrial, error) {
 	query := `SELECT device_fingerprint, license_id, client_id, email, product_id, trial_started_at, trial_expires_at, created_at
               FROM device_trials ORDER BY created_at DESC`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1781,7 +1922,7 @@ func (s *SQLiteStorage) SaveSession(ctx context.Context, session *AdminSession) 
 	}
 	query := `INSERT INTO sessions (id, user_id, username, created_at, expires_at)
               VALUES (?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		session.ID,
 		session.UserID,
 		session.Username,
@@ -1793,7 +1934,7 @@ func (s *SQLiteStorage) SaveSession(ctx context.Context, session *AdminSession) 
 
 func (s *SQLiteStorage) GetSession(ctx context.Context, sessionID string) (*AdminSession, error) {
 	query := `SELECT id, user_id, username, created_at, expires_at FROM sessions WHERE id = ?`
-	row := s.db.QueryRowContext(ctx, query, sessionID)
+	row := s.q(ctx).QueryRowContext(ctx, query, sessionID)
 	var session AdminSession
 	var createdAt, expiresAt sqliteTimeValue
 	if err := row.Scan(&session.ID, &session.UserID, &session.Username, &createdAt, &expiresAt); err != nil {
@@ -1809,19 +1950,19 @@ func (s *SQLiteStorage) GetSession(ctx context.Context, sessionID string) (*Admi
 
 func (s *SQLiteStorage) DeleteSession(ctx context.Context, sessionID string) error {
 	query := `DELETE FROM sessions WHERE id = ?`
-	_, err := s.db.ExecContext(ctx, query, sessionID)
+	_, err := s.q(ctx).ExecContext(ctx, query, sessionID)
 	return err
 }
 
 func (s *SQLiteStorage) DeleteExpiredSessions(ctx context.Context) error {
 	query := `DELETE FROM sessions WHERE expires_at < ?`
-	_, err := s.db.ExecContext(ctx, query, time.Now())
+	_, err := s.q(ctx).ExecContext(ctx, query, time.Now())
 	return err
 }
 
 func (s *SQLiteStorage) ListSessionsByUser(ctx context.Context, userID string) ([]*AdminSession, error) {
 	query := `SELECT id, user_id, username, created_at, expires_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, userID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -1844,7 +1985,7 @@ func (s *SQLiteStorage) SaveDeviceReplacementToken(ctx context.Context, token *D
 	if token == nil {
 		return fmt.Errorf("device replacement token is nil")
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO device_replacement_tokens (
+	_, err := s.q(ctx).ExecContext(ctx, `INSERT INTO device_replacement_tokens (
 		id, token_hash, license_id, old_fingerprint, replacement_fingerprint,
 		created_at, expires_at, used_at, created_by, revoked_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1858,7 +1999,7 @@ func (s *SQLiteStorage) UpdateDeviceReplacementToken(ctx context.Context, token 
 	if token == nil {
 		return fmt.Errorf("device replacement token is nil")
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE device_replacement_tokens SET
+	res, err := s.q(ctx).ExecContext(ctx, `UPDATE device_replacement_tokens SET
 		token_hash = ?, license_id = ?, old_fingerprint = ?, replacement_fingerprint = ?,
 		created_at = ?, expires_at = ?, used_at = ?, created_by = ?, revoked_at = ?
 		WHERE id = ?`,
@@ -1876,21 +2017,21 @@ func (s *SQLiteStorage) UpdateDeviceReplacementToken(ctx context.Context, token 
 }
 
 func (s *SQLiteStorage) GetDeviceReplacementToken(ctx context.Context, tokenID string) (*DeviceReplacementToken, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, token_hash, license_id, old_fingerprint, replacement_fingerprint,
+	row := s.q(ctx).QueryRowContext(ctx, `SELECT id, token_hash, license_id, old_fingerprint, replacement_fingerprint,
 		created_at, expires_at, used_at, created_by, revoked_at
 		FROM device_replacement_tokens WHERE id = ?`, tokenID)
 	return scanDeviceReplacementToken(row)
 }
 
 func (s *SQLiteStorage) GetDeviceReplacementTokenByHash(ctx context.Context, tokenHash string) (*DeviceReplacementToken, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, token_hash, license_id, old_fingerprint, replacement_fingerprint,
+	row := s.q(ctx).QueryRowContext(ctx, `SELECT id, token_hash, license_id, old_fingerprint, replacement_fingerprint,
 		created_at, expires_at, used_at, created_by, revoked_at
 		FROM device_replacement_tokens WHERE token_hash = ?`, tokenHash)
 	return scanDeviceReplacementToken(row)
 }
 
 func (s *SQLiteStorage) ListDeviceReplacementTokensByLicense(ctx context.Context, licenseID string) ([]*DeviceReplacementToken, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, token_hash, license_id, old_fingerprint, replacement_fingerprint,
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT id, token_hash, license_id, old_fingerprint, replacement_fingerprint,
 		created_at, expires_at, used_at, created_by, revoked_at
 		FROM device_replacement_tokens WHERE license_id = ? ORDER BY created_at DESC`, licenseID)
 	if err != nil {
@@ -1941,38 +2082,4 @@ func scanDeviceReplacementToken(scanner deviceReplacementTokenScanner) (*DeviceR
 		token.RevokedAt = revokedAt.Time
 	}
 	return &token, nil
-}
-
-// ResetTables drops and recreates product-related tables (products, plans, features, scopes).
-func (s *SQLiteStorage) ResetTables(ctx context.Context) error {
-	// Disable foreign key constraints temporarily
-	if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
-		return fmt.Errorf("failed to disable foreign keys: %w", err)
-	}
-	defer func() {
-		// Re-enable foreign keys
-		s.db.ExecContext(context.Background(), "PRAGMA foreign_keys = ON")
-	}()
-
-	tables := []string{
-		"plan_features",
-		"plans",
-		"feature_scopes",
-		"features",
-		"products",
-	}
-
-	// Drop tables (order doesn't matter when foreign keys are disabled)
-	for _, table := range tables {
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", table)); err != nil {
-			return fmt.Errorf("failed to drop table %s: %w", table, err)
-		}
-	}
-
-	// Recreate the schema
-	if err := ensureProductSchema(s.db); err != nil {
-		return fmt.Errorf("failed to recreate product schema: %w", err)
-	}
-
-	return nil
 }

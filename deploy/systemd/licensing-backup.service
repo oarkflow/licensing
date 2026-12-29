@@ -7,7 +7,7 @@ Type=oneshot
 User=licensing
 Group=licensing
 Environment=LICENSE_SERVER_BACKUP_MARKER_FILE=/var/backups/licensing/latest.json
-ExecStart=/usr/local/bin/licensing-backup-sqlite /var/lib/licensing/licensing.db /var/backups/licensing 30
+ExecStart=/usr/local/bin/licensing-server backup --db /var/lib/licensing/licensing.db --audit-db /var/lib/licensing/audit.db --out /var/backups/licensing
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=strict

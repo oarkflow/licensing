@@ -7,6 +7,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { AppLayout } from "@/components/layout";
+import { RequireRole } from "@/components/layout/RequireRole";
 
 // Lazy load all page components
 const DashboardPage = lazy(() => import("@/pages").then(module => ({ default: module.DashboardPage })));
@@ -125,26 +126,26 @@ const App = () => (
                                     <Route path="/products/:productId/features/:featureId/edit" element={<FeatureEditPage />} />
 
                                     {/* Messaging */}
-                                    <Route path="/messaging/providers" element={<MessagingProvidersPage />} />
-                                    <Route path="/messaging/providers/new" element={<MessagingProviderFormPage />} />
-                                    <Route path="/messaging/providers/:providerId" element={<MessagingProviderFormPage />} />
-                                    <Route path="/messaging/templates" element={<MessagingTemplatesPage />} />
-                                    <Route path="/messaging/templates/new" element={<MessagingTemplateFormPage />} />
-                                    <Route path="/messaging/templates/:templateId" element={<MessagingTemplateFormPage />} />
-                                    <Route path="/messaging/compose" element={<MessagingComposePage />} />
+                                    <Route path="/messaging/providers" element={<RequireRole roles={['superadmin', 'admin']}><MessagingProvidersPage /></RequireRole>} />
+                                    <Route path="/messaging/providers/new" element={<RequireRole roles={['superadmin', 'admin']}><MessagingProviderFormPage /></RequireRole>} />
+                                    <Route path="/messaging/providers/:providerId" element={<RequireRole roles={['superadmin', 'admin']}><MessagingProviderFormPage /></RequireRole>} />
+                                    <Route path="/messaging/templates" element={<RequireRole roles={['superadmin', 'admin']}><MessagingTemplatesPage /></RequireRole>} />
+                                    <Route path="/messaging/templates/new" element={<RequireRole roles={['superadmin', 'admin']}><MessagingTemplateFormPage /></RequireRole>} />
+                                    <Route path="/messaging/templates/:templateId" element={<RequireRole roles={['superadmin', 'admin']}><MessagingTemplateFormPage /></RequireRole>} />
+                                    <Route path="/messaging/compose" element={<RequireRole roles={['superadmin', 'admin']}><MessagingComposePage /></RequireRole>} />
 
                                     {/* Scopes */}
                                     <Route path="/products/:productId/features/:featureId/scopes/new" element={<ScopeNewPage />} />
                                     <Route path="/products/:productId/features/:featureId/scopes/:scopeId/edit" element={<ScopeEditPage />} />
 
                                     {/* Admin */}
-                                    <Route path="/admin/users" element={<AdminUsersPage />} />
-                                    <Route path="/admin/users/new" element={<AdminUserNewPage />} />
-                                    <Route path="/admin/users/:id/edit" element={<AdminUserEditPage />} />
-                                    <Route path="/admin/api-keys" element={<AdminAPIKeysPage />} />
-                                    <Route path="/admin/signing-keys" element={<AdminSigningKeysPage />} />
-                                    <Route path="/admin/coupons" element={<AdminCouponsPage />} />
-                                    <Route path="/admin/billing" element={<AdminBillingPage />} />
+                                    <Route path="/admin/users" element={<RequireRole roles={['superadmin']}><AdminUsersPage /></RequireRole>} />
+                                    <Route path="/admin/users/new" element={<RequireRole roles={['superadmin']}><AdminUserNewPage /></RequireRole>} />
+                                    <Route path="/admin/users/:id/edit" element={<RequireRole roles={['superadmin']}><AdminUserEditPage /></RequireRole>} />
+                                    <Route path="/admin/api-keys" element={<RequireRole roles={['superadmin']}><AdminAPIKeysPage /></RequireRole>} />
+                                    <Route path="/admin/signing-keys" element={<RequireRole roles={['superadmin', 'admin']}><AdminSigningKeysPage /></RequireRole>} />
+                                    <Route path="/admin/coupons" element={<RequireRole roles={['superadmin', 'admin']}><AdminCouponsPage /></RequireRole>} />
+                                    <Route path="/admin/billing" element={<RequireRole roles={['superadmin', 'admin', 'billing']}><AdminBillingPage /></RequireRole>} />
 
                                     {/* Profile */}
                                     <Route path="/profile" element={<ProfilePage />} />

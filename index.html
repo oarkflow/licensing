@@ -4,6 +4,8 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- No external fonts/CDN: works air-gapped and leaks nothing to third parties. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: http://localhost:6601 http://127.0.0.1:6601; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'" />
     <title>CRM & Licensing</title>
     <meta name="description"
         content="CRM & Licensing platform for managing customer relationships and software licensing." />
@@ -19,12 +21,6 @@
     <meta name="twitter:title" content="CRM & Licensing" />
     <meta name="twitter:description"
         content="CRM & Licensing platform for managing customer relationships and software licensing." />
-
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link
-        href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700&display=swap"
-        rel="stylesheet">
 </head>
 
 <body>

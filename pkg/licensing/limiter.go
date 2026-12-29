@@ -18,6 +18,8 @@ type RateLimiter struct {
 	verificationMaxReqs int
 	clientAuthMaxReqs   int
 	window              time.Duration
+	maxKeys             int // hard bound on tracked keys (memory exhaustion guard)
+	now                 func() time.Time
 }
 
 type clientRequestWindow struct {
@@ -68,6 +70,8 @@ func NewRateLimiterWithConfig(cfg RateLimitConfig) *RateLimiter {
 	}
 	return &RateLimiter{
 		requests:            make(map[string]*clientRequestWindow),
+		maxKeys:             50000,
+		now:                 time.Now,
 		maxRequests:         maxRequests,
 		adminMaxReqs:        adminMaxReqs,
 		activationMaxReqs:   activationMaxReqs,
@@ -152,20 +156,57 @@ func (rl *RateLimiter) AllowClientAuth(key string) bool {
 }
 
 func (rl *RateLimiter) AllowWithLimit(key string, limit int) bool {
+	allowed, _ := rl.AllowWithRetryAfter(key, limit)
+	return allowed
+}
+
+// AllowWithRetryAfter is AllowWithLimit plus how long until the window
+// resets when denied (for the Retry-After header).
+func (rl *RateLimiter) AllowWithRetryAfter(key string, limit int) (bool, time.Duration) {
+	if limit <= 0 {
+		return false, rl.window
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	now := time.Now()
+	now := rl.now()
 	window, exists := rl.requests[key]
-	if !exists || now.After(window.resetAt) {
+	if !exists || !now.Before(window.resetAt) {
+		if !exists && len(rl.requests) >= rl.maxKeys {
+			rl.evictExpiredLocked(now)
+			if len(rl.requests) >= rl.maxKeys {
+				// Still full of live windows: deny new keys rather than
+				// growing without bound under key-rotation attacks.
+				return false, rl.window
+			}
+		}
 		rl.requests[key] = &clientRequestWindow{count: 1, resetAt: now.Add(rl.window)}
-		return true
+		return true, 0
 	}
-
 	if window.count >= limit {
-		return false
+		retry := time.Until(window.resetAt)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return false, retry
 	}
-
 	window.count++
-	return true
+	return true, 0
+}
+
+// evictExpiredLocked drops windows that have already reset. Called only
+// when the map is at capacity, so the common path stays O(1).
+func (rl *RateLimiter) evictExpiredLocked(now time.Time) {
+	for key, window := range rl.requests {
+		if !now.Before(window.resetAt) {
+			delete(rl.requests, key)
+		}
+	}
+}
+
+// TrackedKeys reports how many limiter keys are currently held (tests/ops).
+func (rl *RateLimiter) TrackedKeys() int {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	return len(rl.requests)
 }

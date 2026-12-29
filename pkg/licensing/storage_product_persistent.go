@@ -7,17 +7,11 @@ import (
 // ==================== PersistentStorage Product Methods ====================
 
 func (ps *PersistentStorage) SaveProduct(ctx context.Context, product *Product) error {
-	if err := ps.backend.SaveProduct(ctx, product); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveProduct(ctx, product) })
 }
 
 func (ps *PersistentStorage) UpdateProduct(ctx context.Context, product *Product) error {
-	if err := ps.backend.UpdateProduct(ctx, product); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateProduct(ctx, product) })
 }
 
 func (ps *PersistentStorage) GetProduct(ctx context.Context, productID string) (*Product, error) {
@@ -33,26 +27,17 @@ func (ps *PersistentStorage) ListProducts(ctx context.Context) ([]*Product, erro
 }
 
 func (ps *PersistentStorage) DeleteProduct(ctx context.Context, productID string) error {
-	if err := ps.backend.DeleteProduct(ctx, productID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteProduct(ctx, productID) })
 }
 
 // ==================== PersistentStorage Plan Methods ====================
 
 func (ps *PersistentStorage) SavePlan(ctx context.Context, plan *Plan) error {
-	if err := ps.backend.SavePlan(ctx, plan); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SavePlan(ctx, plan) })
 }
 
 func (ps *PersistentStorage) UpdatePlan(ctx context.Context, plan *Plan) error {
-	if err := ps.backend.UpdatePlan(ctx, plan); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdatePlan(ctx, plan) })
 }
 
 func (ps *PersistentStorage) GetPlan(ctx context.Context, planID string) (*Plan, error) {
@@ -76,26 +61,17 @@ func (ps *PersistentStorage) GetTrialPlanForProduct(ctx context.Context, product
 }
 
 func (ps *PersistentStorage) DeletePlan(ctx context.Context, planID string) error {
-	if err := ps.backend.DeletePlan(ctx, planID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeletePlan(ctx, planID) })
 }
 
 // ==================== PersistentStorage Feature Methods ====================
 
 func (ps *PersistentStorage) SaveFeature(ctx context.Context, feature *Feature) error {
-	if err := ps.backend.SaveFeature(ctx, feature); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveFeature(ctx, feature) })
 }
 
 func (ps *PersistentStorage) UpdateFeature(ctx context.Context, feature *Feature) error {
-	if err := ps.backend.UpdateFeature(ctx, feature); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateFeature(ctx, feature) })
 }
 
 func (ps *PersistentStorage) GetFeature(ctx context.Context, featureID string) (*Feature, error) {
@@ -111,26 +87,17 @@ func (ps *PersistentStorage) ListFeaturesByProduct(ctx context.Context, productI
 }
 
 func (ps *PersistentStorage) DeleteFeature(ctx context.Context, featureID string) error {
-	if err := ps.backend.DeleteFeature(ctx, featureID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteFeature(ctx, featureID) })
 }
 
 // ==================== PersistentStorage Feature Scope Methods ====================
 
 func (ps *PersistentStorage) SaveFeatureScope(ctx context.Context, scope *FeatureScope) error {
-	if err := ps.backend.SaveFeatureScope(ctx, scope); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveFeatureScope(ctx, scope) })
 }
 
 func (ps *PersistentStorage) UpdateFeatureScope(ctx context.Context, scope *FeatureScope) error {
-	if err := ps.backend.UpdateFeatureScope(ctx, scope); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateFeatureScope(ctx, scope) })
 }
 
 func (ps *PersistentStorage) GetFeatureScope(ctx context.Context, scopeID string) (*FeatureScope, error) {
@@ -142,26 +109,17 @@ func (ps *PersistentStorage) ListFeatureScopes(ctx context.Context, featureID st
 }
 
 func (ps *PersistentStorage) DeleteFeatureScope(ctx context.Context, scopeID string) error {
-	if err := ps.backend.DeleteFeatureScope(ctx, scopeID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteFeatureScope(ctx, scopeID) })
 }
 
 // ==================== PersistentStorage Plan Feature Methods ====================
 
 func (ps *PersistentStorage) SavePlanFeature(ctx context.Context, pf *PlanFeature) error {
-	if err := ps.backend.SavePlanFeature(ctx, pf); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SavePlanFeature(ctx, pf) })
 }
 
 func (ps *PersistentStorage) UpdatePlanFeature(ctx context.Context, pf *PlanFeature) error {
-	if err := ps.backend.UpdatePlanFeature(ctx, pf); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdatePlanFeature(ctx, pf) })
 }
 
 func (ps *PersistentStorage) GetPlanFeature(ctx context.Context, planID, featureID string) (*PlanFeature, error) {
@@ -173,10 +131,7 @@ func (ps *PersistentStorage) ListPlanFeatures(ctx context.Context, planID string
 }
 
 func (ps *PersistentStorage) DeletePlanFeature(ctx context.Context, planID, featureID string) error {
-	if err := ps.backend.DeletePlanFeature(ctx, planID, featureID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeletePlanFeature(ctx, planID, featureID) })
 }
 
 // ==================== PersistentStorage Entitlement Computation ====================

@@ -1,3 +1,5 @@
+> **0.2.0 note:** all SDKs require provisioned trusted signing keys and fail closed without them; unverified licenses are never persisted. Where examples below omit the trusted-key option, add it (`TrustedSigningPublicKeysPEM` / `trustedSigningPublicKeysPem` / `trusted_signing_public_keys_pem`). No compliance certification is claimed; see ../SECURITY.md.
+
 # Multi-Language SDK Developer Guide
 
 This guide provides comprehensive documentation for integrating the Licensing system into your applications using our official SDKs. Whether you're building a Go service, Node.js application, or PHP backend, this guide covers everything from initial setup to production deployment.
@@ -66,14 +68,14 @@ export LICENSE_SERVER_TLS_CERT="/path/to/cert.pem"
 export LICENSE_SERVER_TLS_KEY="/path/to/key.pem"
 
 # Start the server
-go run cmd/server/main.go
+go run ./cmd server --allow-insecure-http   # local dev only; see QUICK_START.md
 ```
 
 For development/testing, you can disable TLS:
 
 ```bash
 export LICENSE_SERVER_ALLOW_INSECURE_HTTP=1
-go run cmd/server/main.go
+go run ./cmd server --allow-insecure-http   # local dev only; see QUICK_START.md
 ```
 
 ### 2. Create a License
@@ -114,11 +116,11 @@ Choose your language and follow the installation instructions below.
 ### Go SDK
 
 ```bash
-go get github.com/oarkflow/licensing/sdks/golang
+go get github.com/oarkflow/licensing-go@v0.2.0
 ```
 
 ```go
-import licensing "github.com/oarkflow/licensing/sdks/golang"
+import licensing "github.com/oarkflow/licensing-go"
 ```
 
 ### TypeScript/Node.js SDK
@@ -237,7 +239,7 @@ Licenses are stored locally in JSON format:
 }
 ```
 
-A companion checksum file (`.license.dat.chk`) prevents tampering:
+A companion checksum file (`.license.dat.chk`) provides tamper-evidence (not proof against a local attacker who can read the SDK source):
 
 ```json
 {
@@ -1147,7 +1149,7 @@ go test -v ./pkg/client -run TestUpdateFixtures -update-fixtures
 1. Re-activate on the new device
 2. If fingerprint shouldn't have changed, check for:
    - VM UUID changes
-   - MAC address changes
+   - Device key file deleted/regenerated or key provider changed (TPM/OS/software) — fingerprint is proof-key based, not MAC/hostname based
    - Hostname changes
 
 ### "Server unavailable"
@@ -1200,7 +1202,7 @@ If you're upgrading from an earlier version:
 2. **Checksum file added**: The SDK now creates `.license.dat.chk`
 3. **API changes**:
    - `Client.Activate()` now returns `error` instead of `(*License, error)`
-   - Use `Client.License()` to get license data after activation
+   - Use `client.Verify()` to get license data after activation
 
 ### Cross-Language Migration
 

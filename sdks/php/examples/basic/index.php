@@ -249,13 +249,14 @@ function main(): int
 
             if ($args['activate'] || $args['verify']) {
                 $client = new Client([
+                    'trusted_signing_public_keys_pem' => trustedSigningKeys($args['trusted_signing_key']),
                     'server_url' => $args['server_url'] ?? 'https://localhost:6601',
                     'allow_insecure_http' => $args['allow_insecure_http'],
                     'config_dir' => $args['config_dir'] ?? null,
                     'license_file' => $args['license_file'] ?? null,
                     'product_id' => $args['product_id'] ?? null,
                     'app_name' => 'php-basic-example',
-                    'app_version' => '0.1.0',
+                    'app_version' => '0.2.0',
                 ]);
                 $result = $args['activate']
                     ? $client->activate($creds, ['product_id' => $args['product_id'], 'license_file' => $args['license_file'] ?? null])
@@ -303,7 +304,7 @@ function main(): int
             echo "🔍 Verifying signature...\n";
             echo "🔓 Decrypting license...\n";
 
-            $deviceClient = new Client(['server_url' => $args['server_url'] ?? 'https://localhost:6601', 'config_dir' => $args['config_dir'] ?? null, 'license_file' => $args['license_file'] ?? null]);
+            $deviceClient = new Client(['trusted_signing_public_keys_pem' => trustedSigningKeys($args['trusted_signing_key']), 'server_url' => $args['server_url'] ?? 'https://localhost:6601', 'config_dir' => $args['config_dir'] ?? null, 'license_file' => $args['license_file'] ?? null]);
             $result = License::decrypt($stored, $deviceClient->deviceIdentity()['fingerprint'], trustedSigningKeys($args['trusted_signing_key']));
             $license = $result['license'];
 

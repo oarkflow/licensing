@@ -9,6 +9,7 @@ use RuntimeException;
 final class Device
 {
     /**
+     * WARNING: secret_key is secret — never log/serialize/send it.
      * @return array{secret_key:string, public_key:string, fingerprint:string, key_id:string, key_provider:string}
      */
     public static function loadOrCreateIdentity(string $deviceKeyFile): array
@@ -22,6 +23,7 @@ final class Device
         }
 
         if (file_exists($deviceKeyFile)) {
+            @chmod($deviceKeyFile, 0600);
             $raw = file_get_contents($deviceKeyFile);
             if ($raw === false) {
                 throw new RuntimeException("Failed to read device key file: {$deviceKeyFile}");
@@ -42,8 +44,13 @@ final class Device
                 'secret_key' => base64_encode($secret),
                 'public_key' => base64_encode($public),
             ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
-            file_put_contents($deviceKeyFile, $json);
-            @chmod($deviceKeyFile, 0600);
+            $fh = fopen($deviceKeyFile, 'xb'); // exclusive create, no race window
+            if ($fh === false) {
+                throw new RuntimeException('Failed to create device key file');
+            }
+            chmod($deviceKeyFile, 0600);
+            fwrite($fh, $json);
+            fclose($fh);
         }
 
         $keyID = hash('sha256', $public);

@@ -11,7 +11,15 @@ import (
 	"strings"
 )
 
-const secureEnvelopeVersion = 1
+// v2 (0.2.0): AES-GCM additional data binds the envelope to this
+// protocol/version, preventing cross-protocol ciphertext reuse. The
+// transport key itself is per-device (bound to fingerprint+license at
+// issuance/rotation), so key+ AAD together bind device and protocol.
+// v1 envelopes (nil AAD) are rejected: no plaintext/legacy downgrade.
+const secureEnvelopeVersion = 2
+
+var secureEnvelopeAAD = []byte("licensing/secure-envelope/v2")
+
 const secureEnvelopeNonceSize = 12
 
 // SecureEnvelope wraps encrypted payloads exchanged between the licensing client and server.
@@ -50,7 +58,7 @@ func EncryptEnvelope(key, plaintext []byte) (*SecureEnvelope, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, fmt.Errorf("failed to read nonce: %w", err)
 	}
-	ciphertext := gcm.Seal(nil, nonce, plaintext, nil)
+	ciphertext := gcm.Seal(nil, nonce, plaintext, secureEnvelopeAAD)
 	return &SecureEnvelope{
 		Version:    secureEnvelopeVersion,
 		Nonce:      hex.EncodeToString(nonce),
@@ -82,7 +90,7 @@ func DecryptEnvelope(key []byte, envelope *SecureEnvelope) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize gcm: %w", err)
 	}
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, secureEnvelopeAAD)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt envelope: %w", err)
 	}

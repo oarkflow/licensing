@@ -1,0 +1,27 @@
+[Unit]
+Description=Licensing Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=licensing
+Group=licensing
+WorkingDirectory=/var/lib/licensing
+EnvironmentFile=-/etc/licensing/licensing.env
+Environment=LICENSE_SERVER_STORAGE=sqlite
+Environment=LICENSE_SERVER_STORAGE_SQLITE_PATH=/var/lib/licensing/licensing.db
+Environment=LICENSE_SERVER_AUDIT_DB_PATH=/var/lib/licensing/audit.db
+Environment=LICENSE_SERVER_BACKUP_MARKER_FILE=/var/backups/licensing/latest.json
+ExecStart=/usr/local/bin/licensing-server server
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=40s
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/licensing /var/backups/licensing
+
+[Install]
+WantedBy=multi-user.target

@@ -62,17 +62,26 @@ func TestResolveLicenseIdentity(t *testing.T) {
 		}
 	})
 
-	t.Run("delegated identity", func(t *testing.T) {
+	t.Run("arbitrary identity is not auto-attached", func(t *testing.T) {
 		req := &ActivationRequest{
 			Email:    "delegate@example.com",
 			ClientID: "client-owner",
 		}
+		if _, _, err := lm.resolveLicenseIdentity(license, req, true); err == nil {
+			t.Fatalf("expected unauthorized delegate to be rejected")
+		}
+		// Admin pre-authorizes the delegate; then it resolves.
+		attachAuthorizedIdentity(license, &LicenseIdentity{
+			Email:            "delegate@example.com",
+			ClientID:         "client-delegate",
+			ProviderClientID: "client-owner",
+		})
 		identity, needsAttach, err := lm.resolveLicenseIdentity(license, req, true)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !needsAttach {
-			t.Fatalf("expected delegated identity to require persistence")
+		if needsAttach {
+			t.Fatalf("pre-authorized identity should not require persistence")
 		}
 		if identity == nil || identity.Email != "delegate@example.com" {
 			t.Fatalf("unexpected identity returned: %+v", identity)
@@ -80,7 +89,6 @@ func TestResolveLicenseIdentity(t *testing.T) {
 		if identity.ProviderClientID != "client-owner" {
 			t.Fatalf("expected provider id to match owner, got %+v", identity)
 		}
-		attachAuthorizedIdentity(license, identity)
 	})
 
 	t.Run("reuse without source", func(t *testing.T) {

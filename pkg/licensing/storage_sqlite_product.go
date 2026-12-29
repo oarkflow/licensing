@@ -128,9 +128,9 @@ func ensureProductSchema(db *squealx.DB) error {
 			approval_status TEXT,
 			created_at TIMESTAMP NOT NULL,
 			updated_at TIMESTAMP NOT NULL,
-			FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE,
-			FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE,
-			FOREIGN KEY(plan_id) REFERENCES plans(id) ON DELETE CASCADE,
+			FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE RESTRICT,
+			FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT,
+			FOREIGN KEY(plan_id) REFERENCES plans(id) ON DELETE RESTRICT,
 			FOREIGN KEY(license_id) REFERENCES licenses(id) ON DELETE SET NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS payment_gateways (
@@ -191,10 +191,10 @@ func ensureProductSchema(db *squealx.DB) error {
 			metadata TEXT,
 			created_at TIMESTAMP NOT NULL,
 			updated_at TIMESTAMP NOT NULL,
-			FOREIGN KEY(subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE,
-			FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE,
-			FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE,
-			FOREIGN KEY(plan_id) REFERENCES plans(id) ON DELETE CASCADE,
+			FOREIGN KEY(subscription_id) REFERENCES subscriptions(id) ON DELETE RESTRICT,
+			FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE RESTRICT,
+			FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT,
+			FOREIGN KEY(plan_id) REFERENCES plans(id) ON DELETE RESTRICT,
 			FOREIGN KEY(gateway_id) REFERENCES payment_gateways(id) ON DELETE SET NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS payment_attempts (
@@ -214,9 +214,9 @@ func ensureProductSchema(db *squealx.DB) error {
 			metadata TEXT,
 			created_at TIMESTAMP NOT NULL,
 			updated_at TIMESTAMP NOT NULL,
-			FOREIGN KEY(invoice_id) REFERENCES billing_invoices(id) ON DELETE CASCADE,
-			FOREIGN KEY(subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE,
-			FOREIGN KEY(gateway_id) REFERENCES payment_gateways(id) ON DELETE CASCADE,
+			FOREIGN KEY(invoice_id) REFERENCES billing_invoices(id) ON DELETE RESTRICT,
+			FOREIGN KEY(subscription_id) REFERENCES subscriptions(id) ON DELETE RESTRICT,
+			FOREIGN KEY(gateway_id) REFERENCES payment_gateways(id) ON DELETE RESTRICT,
 			FOREIGN KEY(payment_method_id) REFERENCES payment_methods(id) ON DELETE SET NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS billing_approval_requests (
@@ -283,9 +283,9 @@ func ensureProductSchema(db *squealx.DB) error {
 			redeemed_by TEXT,
 			redeemed_at TIMESTAMP NOT NULL,
 			metadata TEXT,
-			FOREIGN KEY(coupon_id) REFERENCES coupons(id) ON DELETE CASCADE,
-			FOREIGN KEY(license_id) REFERENCES licenses(id) ON DELETE CASCADE,
-			FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE CASCADE
+			FOREIGN KEY(coupon_id) REFERENCES coupons(id) ON DELETE RESTRICT,
+			FOREIGN KEY(license_id) REFERENCES licenses(id) ON DELETE RESTRICT,
+			FOREIGN KEY(client_id) REFERENCES clients(id) ON DELETE RESTRICT
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_plans_product_id ON plans(product_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_features_product_id ON features(product_id);`,
@@ -471,6 +471,7 @@ func ensureColumns(db *squealx.DB, table string, alters map[string]string) error
 // ==================== Product Storage Methods ====================
 
 func (s *SQLiteStorage) SaveProduct(ctx context.Context, product *Product) error {
+	defer s.invalidateEntitlements()
 	if product == nil {
 		return fmt.Errorf("product is nil")
 	}
@@ -481,9 +482,10 @@ func (s *SQLiteStorage) SaveProduct(ctx context.Context, product *Product) error
 	product.UpdatedAt = now
 	slugLower := strings.ToLower(product.Slug)
 
-	query := `INSERT INTO products (id, name, slug, slug_lower, description, logo_url, created_at, updated_at)
-			  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	product.Version = 1
+	query := `INSERT INTO products (id, name, slug, slug_lower, description, logo_url, created_at, updated_at, version)
+			  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		product.ID, product.Name, product.Slug, slugLower,
 		product.Description, product.LogoURL,
 		product.CreatedAt, product.UpdatedAt)
@@ -503,11 +505,11 @@ func (s *SQLiteStorage) UpdateProduct(ctx context.Context, product *Product) err
 	product.UpdatedAt = time.Now()
 	slugLower := strings.ToLower(product.Slug)
 
-	query := `UPDATE products SET name=?, slug=?, slug_lower=?, description=?, logo_url=?, updated_at=? WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query,
+	query := `UPDATE products SET name=?, slug=?, slug_lower=?, description=?, logo_url=?, updated_at=?, version=version+1 WHERE id=? AND deleted_at IS NULL AND (? = 0 OR version = ?)`
+	result, err := s.q(ctx).ExecContext(ctx, query,
 		product.Name, product.Slug, slugLower,
 		product.Description, product.LogoURL,
-		product.UpdatedAt, product.ID)
+		product.UpdatedAt, product.ID, product.Version, product.Version)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return errProductExists
@@ -516,18 +518,25 @@ func (s *SQLiteStorage) UpdateProduct(ctx context.Context, product *Product) err
 	}
 	rowsAffected, _ := result.RowsAffected()
 	if rowsAffected == 0 {
+		if product.Version > 0 {
+			if _, gerr := s.GetProduct(ctx, product.ID); gerr == nil {
+				return ErrVersionConflict
+			}
+		}
 		return errProductMissing
 	}
+	product.Version++
+	s.invalidateEntitlements()
 	return nil
 }
 
 func (s *SQLiteStorage) GetProduct(ctx context.Context, productID string) (*Product, error) {
-	query := `SELECT id, name, slug, description, logo_url, created_at, updated_at FROM products WHERE id=?`
-	row := s.db.QueryRowContext(ctx, query, productID)
+	query := `SELECT id, name, slug, description, logo_url, created_at, updated_at, version FROM products WHERE id=? AND deleted_at IS NULL`
+	row := s.q(ctx).QueryRowContext(ctx, query, productID)
 	product := &Product{}
 	var description, logoURL sql.NullString
 	var createdAt, updatedAt sqliteTimeValue
-	err := row.Scan(&product.ID, &product.Name, &product.Slug, &description, &logoURL, &createdAt, &updatedAt)
+	err := row.Scan(&product.ID, &product.Name, &product.Slug, &description, &logoURL, &createdAt, &updatedAt, &product.Version)
 	if err == sql.ErrNoRows {
 		return nil, errProductMissing
 	}
@@ -542,12 +551,12 @@ func (s *SQLiteStorage) GetProduct(ctx context.Context, productID string) (*Prod
 }
 
 func (s *SQLiteStorage) GetProductBySlug(ctx context.Context, slug string) (*Product, error) {
-	query := `SELECT id, name, slug, description, logo_url, created_at, updated_at FROM products WHERE slug_lower=?`
-	row := s.db.QueryRowContext(ctx, query, strings.ToLower(slug))
+	query := `SELECT id, name, slug, description, logo_url, created_at, updated_at, version FROM products WHERE slug_lower=? AND deleted_at IS NULL`
+	row := s.q(ctx).QueryRowContext(ctx, query, strings.ToLower(slug))
 	product := &Product{}
 	var description, logoURL sql.NullString
 	var createdAt, updatedAt sqliteTimeValue
-	err := row.Scan(&product.ID, &product.Name, &product.Slug, &description, &logoURL, &createdAt, &updatedAt)
+	err := row.Scan(&product.ID, &product.Name, &product.Slug, &description, &logoURL, &createdAt, &updatedAt, &product.Version)
 	if err == sql.ErrNoRows {
 		return nil, errProductMissing
 	}
@@ -562,8 +571,8 @@ func (s *SQLiteStorage) GetProductBySlug(ctx context.Context, slug string) (*Pro
 }
 
 func (s *SQLiteStorage) ListProducts(ctx context.Context) ([]*Product, error) {
-	query := `SELECT id, name, slug, description, logo_url, created_at, updated_at FROM products ORDER BY name`
-	rows, err := s.db.QueryContext(ctx, query)
+	query := `SELECT id, name, slug, description, logo_url, created_at, updated_at, version FROM products WHERE deleted_at IS NULL ORDER BY name`
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +582,7 @@ func (s *SQLiteStorage) ListProducts(ctx context.Context) ([]*Product, error) {
 		product := &Product{}
 		var description, logoURL sql.NullString
 		var createdAt, updatedAt sqliteTimeValue
-		if err := rows.Scan(&product.ID, &product.Name, &product.Slug, &description, &logoURL, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&product.ID, &product.Name, &product.Slug, &description, &logoURL, &createdAt, &updatedAt, &product.Version); err != nil {
 			return nil, err
 		}
 		product.Description = description.String
@@ -585,22 +594,45 @@ func (s *SQLiteStorage) ListProducts(ctx context.Context) ([]*Product, error) {
 	return products, rows.Err()
 }
 
+// DeleteProduct soft-deletes a product only when nothing references it.
+// Products with subscriptions, invoices, or licenses are refused with
+// ErrProductInUse: financial/license history is never cascade-destroyed.
 func (s *SQLiteStorage) DeleteProduct(ctx context.Context, productID string) error {
-	query := `DELETE FROM products WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query, productID)
-	if err != nil {
-		return err
-	}
-	rowsAffected, _ := result.RowsAffected()
-	if rowsAffected == 0 {
-		return errProductMissing
-	}
-	return nil
+	return s.withTx(ctx, func(tx squealx.SQLTx) error {
+		var subs, invoices, licenses int
+		for _, q := range []struct {
+			sql string
+			dst *int
+		}{
+			{`SELECT COUNT(*) FROM subscriptions WHERE product_id = ?`, &subs},
+			{`SELECT COUNT(*) FROM billing_invoices WHERE product_id = ?`, &invoices},
+			{`SELECT COUNT(*) FROM licenses WHERE product_id = ?`, &licenses},
+		} {
+			if err := tx.QueryRowContext(ctx, q.sql, productID).Scan(q.dst); err != nil {
+				return err
+			}
+		}
+		if subs+invoices+licenses > 0 {
+			return fmt.Errorf("%w: %d subscription(s), %d invoice(s), %d license(s) reference product %s", ErrProductInUse, subs, invoices, licenses, productID)
+		}
+		now := time.Now().UTC()
+		result, err := tx.ExecContext(ctx, `UPDATE products SET deleted_at = ?, slug_lower = slug_lower || '#deleted#' || id, version = version + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL`, now, now, productID)
+		if err != nil {
+			return err
+		}
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
+			return errProductMissing
+		}
+		s.invalidateEntitlements()
+		return nil
+	})
 }
 
 // ==================== Plan Storage Methods ====================
 
 func (s *SQLiteStorage) SavePlan(ctx context.Context, plan *Plan) error {
+	defer s.invalidateEntitlements()
 	if plan == nil {
 		return fmt.Errorf("plan is nil")
 	}
@@ -628,7 +660,7 @@ func (s *SQLiteStorage) SavePlan(ctx context.Context, plan *Plan) error {
 
 	query := `INSERT INTO plans (id, product_id, name, slug, slug_key, description, price, min_devices, max_devices, duration_days, price_per_device, currency, billing_cycle, trial_days, is_trial, is_active, display_order, metadata, created_at, updated_at)
 			  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = s.q(ctx).ExecContext(ctx, query,
 		plan.ID, plan.ProductID, plan.Name, plan.Slug, slugKey,
 		plan.Description, plan.Price, plan.MinDevices, plan.MaxDevices, plan.DurationDays, plan.PricePerDevice, plan.Currency, plan.BillingCycle,
 		plan.TrialDays, plan.IsTrial, plan.IsActive, plan.DisplayOrder, string(metadataJSON),
@@ -643,6 +675,7 @@ func (s *SQLiteStorage) SavePlan(ctx context.Context, plan *Plan) error {
 }
 
 func (s *SQLiteStorage) UpdatePlan(ctx context.Context, plan *Plan) error {
+	defer s.invalidateEntitlements()
 	if plan == nil {
 		return fmt.Errorf("plan is nil")
 	}
@@ -665,7 +698,7 @@ func (s *SQLiteStorage) UpdatePlan(ctx context.Context, plan *Plan) error {
 	}
 
 	query := `UPDATE plans SET product_id=?, name=?, slug=?, slug_key=?, description=?, price=?, min_devices=?, max_devices=?, duration_days=?, price_per_device=?, currency=?, billing_cycle=?, trial_days=?, is_trial=?, is_active=?, display_order=?, metadata=?, updated_at=? WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query,
+	result, err := s.q(ctx).ExecContext(ctx, query,
 		plan.ProductID, plan.Name, plan.Slug, slugKey,
 		plan.Description, plan.Price, plan.MinDevices, plan.MaxDevices, plan.DurationDays, plan.PricePerDevice, plan.Currency, plan.BillingCycle,
 		plan.TrialDays, plan.IsTrial, plan.IsActive, plan.DisplayOrder, string(metadataJSON),
@@ -685,26 +718,26 @@ func (s *SQLiteStorage) UpdatePlan(ctx context.Context, plan *Plan) error {
 
 func (s *SQLiteStorage) GetPlan(ctx context.Context, planID string) (*Plan, error) {
 	query := `SELECT id, product_id, name, slug, description, price, min_devices, max_devices, duration_days, price_per_device, currency, billing_cycle, trial_days, is_trial, is_active, display_order, metadata, created_at, updated_at FROM plans WHERE id=?`
-	row := s.db.QueryRowContext(ctx, query, planID)
+	row := s.q(ctx).QueryRowContext(ctx, query, planID)
 	return s.scanPlan(row)
 }
 
 func (s *SQLiteStorage) GetPlanBySlug(ctx context.Context, productID, slug string) (*Plan, error) {
 	slugKey := productID + ":" + strings.ToLower(slug)
 	query := `SELECT id, product_id, name, slug, description, price, min_devices, max_devices, duration_days, price_per_device, currency, billing_cycle, trial_days, is_trial, is_active, display_order, metadata, created_at, updated_at FROM plans WHERE slug_key=?`
-	row := s.db.QueryRowContext(ctx, query, slugKey)
+	row := s.q(ctx).QueryRowContext(ctx, query, slugKey)
 	return s.scanPlan(row)
 }
 
 func (s *SQLiteStorage) FindPlanBySlug(ctx context.Context, slug string) (*Plan, error) {
 	query := `SELECT id, product_id, name, slug, description, price, min_devices, max_devices, duration_days, price_per_device, currency, billing_cycle, trial_days, is_trial, is_active, display_order, metadata, created_at, updated_at FROM plans WHERE LOWER(slug)=LOWER(?) LIMIT 1`
-	row := s.db.QueryRowContext(ctx, query, slug)
+	row := s.q(ctx).QueryRowContext(ctx, query, slug)
 	return s.scanPlan(row)
 }
 
 func (s *SQLiteStorage) ListPlansByProduct(ctx context.Context, productID string) ([]*Plan, error) {
 	query := `SELECT id, product_id, name, slug, description, price, min_devices, max_devices, duration_days, price_per_device, currency, billing_cycle, trial_days, is_trial, is_active, display_order, metadata, created_at, updated_at FROM plans WHERE product_id=? ORDER BY display_order, name`
-	rows, err := s.db.QueryContext(ctx, query, productID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, productID)
 	if err != nil {
 		return nil, err
 	}
@@ -722,13 +755,21 @@ func (s *SQLiteStorage) ListPlansByProduct(ctx context.Context, productID string
 
 func (s *SQLiteStorage) GetTrialPlanForProduct(ctx context.Context, productID string) (*Plan, error) {
 	query := `SELECT id, product_id, name, slug, description, price, min_devices, max_devices, duration_days, price_per_device, currency, billing_cycle, trial_days, is_trial, is_active, display_order, metadata, created_at, updated_at FROM plans WHERE product_id=? AND is_trial=1 LIMIT 1`
-	row := s.db.QueryRowContext(ctx, query, productID)
+	row := s.q(ctx).QueryRowContext(ctx, query, productID)
 	return s.scanPlan(row)
 }
 
 func (s *SQLiteStorage) DeletePlan(ctx context.Context, planID string) error {
+	var refs int
+	if err := s.q(ctx).QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM subscriptions WHERE plan_id = ?) + (SELECT COUNT(*) FROM billing_invoices WHERE plan_id = ?) + (SELECT COUNT(*) FROM licenses WHERE plan_id = ?)`, planID, planID, planID).Scan(&refs); err != nil {
+		return err
+	}
+	if refs > 0 {
+		return fmt.Errorf("%w: %d subscription/invoice/license row(s) reference plan %s", ErrProductInUse, refs, planID)
+	}
+	defer s.invalidateEntitlements()
 	query := `DELETE FROM plans WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query, planID)
+	result, err := s.q(ctx).ExecContext(ctx, query, planID)
 	if err != nil {
 		return err
 	}
@@ -795,6 +836,7 @@ func (s *SQLiteStorage) scanPlanRow(scanner productRowScanner) (*Plan, error) {
 // ==================== Feature Storage Methods ====================
 
 func (s *SQLiteStorage) SaveFeature(ctx context.Context, feature *Feature) error {
+	defer s.invalidateEntitlements()
 	if feature == nil {
 		return fmt.Errorf("feature is nil")
 	}
@@ -812,7 +854,7 @@ func (s *SQLiteStorage) SaveFeature(ctx context.Context, feature *Feature) error
 
 	query := `INSERT INTO features (id, product_id, name, slug, slug_key, description, type, category, metadata, created_at, updated_at)
 			  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = s.q(ctx).ExecContext(ctx, query,
 		feature.ID, feature.ProductID, feature.Name, feature.Slug, slugKey,
 		feature.Description, feature.Type, feature.Category, string(metadataJSON),
 		feature.CreatedAt, feature.UpdatedAt)
@@ -826,6 +868,7 @@ func (s *SQLiteStorage) SaveFeature(ctx context.Context, feature *Feature) error
 }
 
 func (s *SQLiteStorage) UpdateFeature(ctx context.Context, feature *Feature) error {
+	defer s.invalidateEntitlements()
 	if feature == nil {
 		return fmt.Errorf("feature is nil")
 	}
@@ -838,7 +881,7 @@ func (s *SQLiteStorage) UpdateFeature(ctx context.Context, feature *Feature) err
 	}
 
 	query := `UPDATE features SET product_id=?, name=?, slug=?, slug_key=?, description=?, type=?, category=?, metadata=?, updated_at=? WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query,
+	result, err := s.q(ctx).ExecContext(ctx, query,
 		feature.ProductID, feature.Name, feature.Slug, slugKey,
 		feature.Description, feature.Type, feature.Category, string(metadataJSON),
 		feature.UpdatedAt, feature.ID)
@@ -857,7 +900,7 @@ func (s *SQLiteStorage) UpdateFeature(ctx context.Context, feature *Feature) err
 
 func (s *SQLiteStorage) GetFeature(ctx context.Context, featureID string) (*Feature, error) {
 	query := `SELECT id, product_id, name, slug, description, type, category, metadata, created_at, updated_at FROM features WHERE id=?`
-	row := s.db.QueryRowContext(ctx, query, featureID)
+	row := s.q(ctx).QueryRowContext(ctx, query, featureID)
 	feature := &Feature{}
 	var description, featureType, category, metadataJSON sql.NullString
 	var createdAt, updatedAt sqliteTimeValue
@@ -882,7 +925,7 @@ func (s *SQLiteStorage) GetFeature(ctx context.Context, featureID string) (*Feat
 func (s *SQLiteStorage) GetFeatureBySlug(ctx context.Context, productID, slug string) (*Feature, error) {
 	slugKey := productID + ":" + strings.ToLower(slug)
 	query := `SELECT id, product_id, name, slug, description, type, category, metadata, created_at, updated_at FROM features WHERE slug_key=?`
-	row := s.db.QueryRowContext(ctx, query, slugKey)
+	row := s.q(ctx).QueryRowContext(ctx, query, slugKey)
 	feature := &Feature{}
 	var description, featureType, category, metadataJSON sql.NullString
 	var createdAt, updatedAt sqliteTimeValue
@@ -906,7 +949,7 @@ func (s *SQLiteStorage) GetFeatureBySlug(ctx context.Context, productID, slug st
 
 func (s *SQLiteStorage) ListFeaturesByProduct(ctx context.Context, productID string) ([]*Feature, error) {
 	query := `SELECT id, product_id, name, slug, description, type, category, metadata, created_at, updated_at FROM features WHERE product_id=? ORDER BY category, name`
-	rows, err := s.db.QueryContext(ctx, query, productID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, productID)
 	if err != nil {
 		return nil, err
 	}
@@ -933,8 +976,9 @@ func (s *SQLiteStorage) ListFeaturesByProduct(ctx context.Context, productID str
 }
 
 func (s *SQLiteStorage) DeleteFeature(ctx context.Context, featureID string) error {
+	defer s.invalidateEntitlements()
 	query := `DELETE FROM features WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query, featureID)
+	result, err := s.q(ctx).ExecContext(ctx, query, featureID)
 	if err != nil {
 		return err
 	}
@@ -948,6 +992,7 @@ func (s *SQLiteStorage) DeleteFeature(ctx context.Context, featureID string) err
 // ==================== Feature Scope Storage Methods ====================
 
 func (s *SQLiteStorage) SaveFeatureScope(ctx context.Context, scope *FeatureScope) error {
+	defer s.invalidateEntitlements()
 	if scope == nil {
 		return fmt.Errorf("feature scope is nil")
 	}
@@ -964,7 +1009,7 @@ func (s *SQLiteStorage) SaveFeatureScope(ctx context.Context, scope *FeatureScop
 
 	query := `INSERT INTO feature_scopes (id, feature_id, name, slug, permission, scope_limit, metadata, created_at, updated_at)
 			  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = s.q(ctx).ExecContext(ctx, query,
 		scope.ID, scope.FeatureID, scope.Name, scope.Slug,
 		string(scope.Permission), scope.Limit, string(metadataJSON),
 		scope.CreatedAt, scope.UpdatedAt)
@@ -978,6 +1023,7 @@ func (s *SQLiteStorage) SaveFeatureScope(ctx context.Context, scope *FeatureScop
 }
 
 func (s *SQLiteStorage) UpdateFeatureScope(ctx context.Context, scope *FeatureScope) error {
+	defer s.invalidateEntitlements()
 	if scope == nil {
 		return fmt.Errorf("feature scope is nil")
 	}
@@ -989,7 +1035,7 @@ func (s *SQLiteStorage) UpdateFeatureScope(ctx context.Context, scope *FeatureSc
 	}
 
 	query := `UPDATE feature_scopes SET feature_id=?, name=?, slug=?, permission=?, scope_limit=?, metadata=?, updated_at=? WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query,
+	result, err := s.q(ctx).ExecContext(ctx, query,
 		scope.FeatureID, scope.Name, scope.Slug,
 		string(scope.Permission), scope.Limit, string(metadataJSON),
 		scope.UpdatedAt, scope.ID)
@@ -1005,13 +1051,13 @@ func (s *SQLiteStorage) UpdateFeatureScope(ctx context.Context, scope *FeatureSc
 
 func (s *SQLiteStorage) GetFeatureScope(ctx context.Context, scopeID string) (*FeatureScope, error) {
 	query := `SELECT id, feature_id, name, slug, permission, scope_limit, metadata, created_at, updated_at FROM feature_scopes WHERE id=?`
-	row := s.db.QueryRowContext(ctx, query, scopeID)
+	row := s.q(ctx).QueryRowContext(ctx, query, scopeID)
 	return s.scanFeatureScope(row)
 }
 
 func (s *SQLiteStorage) ListFeatureScopes(ctx context.Context, featureID string) ([]*FeatureScope, error) {
 	query := `SELECT id, feature_id, name, slug, permission, scope_limit, metadata, created_at, updated_at FROM feature_scopes WHERE feature_id=? ORDER BY name`
-	rows, err := s.db.QueryContext(ctx, query, featureID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, featureID)
 	if err != nil {
 		return nil, err
 	}
@@ -1028,8 +1074,9 @@ func (s *SQLiteStorage) ListFeatureScopes(ctx context.Context, featureID string)
 }
 
 func (s *SQLiteStorage) DeleteFeatureScope(ctx context.Context, scopeID string) error {
+	defer s.invalidateEntitlements()
 	query := `DELETE FROM feature_scopes WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query, scopeID)
+	result, err := s.q(ctx).ExecContext(ctx, query, scopeID)
 	if err != nil {
 		return err
 	}
@@ -1086,6 +1133,7 @@ func (s *SQLiteStorage) scanFeatureScopeRow(scanner productRowScanner) (*Feature
 // ==================== Plan Feature Storage Methods ====================
 
 func (s *SQLiteStorage) SavePlanFeature(ctx context.Context, pf *PlanFeature) error {
+	defer s.invalidateEntitlements()
 	if pf == nil {
 		return fmt.Errorf("plan feature is nil")
 	}
@@ -1102,7 +1150,7 @@ func (s *SQLiteStorage) SavePlanFeature(ctx context.Context, pf *PlanFeature) er
 
 	query := `INSERT INTO plan_features (id, plan_id, feature_id, enabled, scope_overrides, created_at, updated_at)
 			  VALUES (?, ?, ?, ?, ?, ?, ?)`
-	_, err = s.db.ExecContext(ctx, query,
+	_, err = s.q(ctx).ExecContext(ctx, query,
 		pf.ID, pf.PlanID, pf.FeatureID, pf.Enabled, string(overridesJSON),
 		pf.CreatedAt, pf.UpdatedAt)
 	if err != nil {
@@ -1115,6 +1163,7 @@ func (s *SQLiteStorage) SavePlanFeature(ctx context.Context, pf *PlanFeature) er
 }
 
 func (s *SQLiteStorage) UpdatePlanFeature(ctx context.Context, pf *PlanFeature) error {
+	defer s.invalidateEntitlements()
 	if pf == nil {
 		return fmt.Errorf("plan feature is nil")
 	}
@@ -1126,7 +1175,7 @@ func (s *SQLiteStorage) UpdatePlanFeature(ctx context.Context, pf *PlanFeature) 
 	}
 
 	query := `UPDATE plan_features SET enabled=?, scope_overrides=?, updated_at=? WHERE plan_id=? AND feature_id=?`
-	result, err := s.db.ExecContext(ctx, query,
+	result, err := s.q(ctx).ExecContext(ctx, query,
 		pf.Enabled, string(overridesJSON), pf.UpdatedAt,
 		pf.PlanID, pf.FeatureID)
 	if err != nil {
@@ -1141,13 +1190,13 @@ func (s *SQLiteStorage) UpdatePlanFeature(ctx context.Context, pf *PlanFeature) 
 
 func (s *SQLiteStorage) GetPlanFeature(ctx context.Context, planID, featureID string) (*PlanFeature, error) {
 	query := `SELECT id, plan_id, feature_id, enabled, scope_overrides, created_at, updated_at FROM plan_features WHERE plan_id=? AND feature_id=?`
-	row := s.db.QueryRowContext(ctx, query, planID, featureID)
+	row := s.q(ctx).QueryRowContext(ctx, query, planID, featureID)
 	return s.scanPlanFeature(row)
 }
 
 func (s *SQLiteStorage) ListPlanFeatures(ctx context.Context, planID string) ([]*PlanFeature, error) {
 	query := `SELECT id, plan_id, feature_id, enabled, scope_overrides, created_at, updated_at FROM plan_features WHERE plan_id=?`
-	rows, err := s.db.QueryContext(ctx, query, planID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, planID)
 	if err != nil {
 		return nil, err
 	}
@@ -1164,8 +1213,9 @@ func (s *SQLiteStorage) ListPlanFeatures(ctx context.Context, planID string) ([]
 }
 
 func (s *SQLiteStorage) DeletePlanFeature(ctx context.Context, planID, featureID string) error {
+	defer s.invalidateEntitlements()
 	query := `DELETE FROM plan_features WHERE plan_id=? AND feature_id=?`
-	result, err := s.db.ExecContext(ctx, query, planID, featureID)
+	result, err := s.q(ctx).ExecContext(ctx, query, planID, featureID)
 	if err != nil {
 		return err
 	}
@@ -1216,6 +1266,9 @@ func (s *SQLiteStorage) scanPlanFeatureRow(scanner productRowScanner) (*PlanFeat
 // ==================== Entitlement Computation ====================
 
 func (s *SQLiteStorage) ComputeLicenseEntitlements(ctx context.Context, productID, planID string) (*LicenseEntitlements, error) {
+	if cached := s.cachedEntitlements(productID, planID); cached != nil {
+		return cached, nil
+	}
 	// Get product
 	product, err := s.GetProduct(ctx, productID)
 	if err != nil {
@@ -1279,6 +1332,7 @@ func (s *SQLiteStorage) ComputeLicenseEntitlements(ctx context.Context, productI
 		entitlements.Features[feature.Slug] = featureGrant
 	}
 
+	s.storeEntitlements(productID, planID, entitlements)
 	return entitlements, nil
 }
 
@@ -1297,10 +1351,11 @@ func (s *SQLiteStorage) SaveSubscription(ctx context.Context, sub *Subscription)
 	}
 	sub.UpdatedAt = now
 	normalizeSubscriptionBillingDefaults(sub)
+	sub.Version = 1
 
-	query := `INSERT INTO subscriptions (id, client_id, product_id, plan_id, license_id, status, start_date, end_date, billing_cycle, next_billing_date, cancelled_at, cancel_reason, auto_renew, collection_method, gateway_id, payment_method_id, gateway_customer_id, gateway_subscription_id, quantity, grace_period_days, failure_count, last_reminder_at, next_reminder_at, approval_status, created_at, updated_at)
-			  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query,
+	query := `INSERT INTO subscriptions (id, client_id, product_id, plan_id, license_id, status, start_date, end_date, billing_cycle, next_billing_date, cancelled_at, cancel_reason, auto_renew, collection_method, gateway_id, payment_method_id, gateway_customer_id, gateway_subscription_id, quantity, grace_period_days, failure_count, last_reminder_at, next_reminder_at, approval_status, created_at, updated_at, version)
+			  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+	_, err := s.q(ctx).ExecContext(ctx, query,
 		sub.ID, sub.ClientID, sub.ProductID, sub.PlanID, nullString(sub.LicenseID),
 		sub.Status, sub.StartDate, sub.EndDate, sub.BillingCycle,
 		nullTime(sub.NextBillingDate), nullTime(sub.CancelledAt), nullString(sub.CancelReason),
@@ -1324,34 +1379,40 @@ func (s *SQLiteStorage) UpdateSubscription(ctx context.Context, sub *Subscriptio
 	sub.UpdatedAt = time.Now()
 	normalizeSubscriptionBillingDefaults(sub)
 
-	query := `UPDATE subscriptions SET client_id=?, product_id=?, plan_id=?, license_id=?, status=?, start_date=?, end_date=?, billing_cycle=?, next_billing_date=?, cancelled_at=?, cancel_reason=?, auto_renew=?, collection_method=?, gateway_id=?, payment_method_id=?, gateway_customer_id=?, gateway_subscription_id=?, quantity=?, grace_period_days=?, failure_count=?, last_reminder_at=?, next_reminder_at=?, approval_status=?, updated_at=? WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query,
+	query := `UPDATE subscriptions SET client_id=?, product_id=?, plan_id=?, license_id=?, status=?, start_date=?, end_date=?, billing_cycle=?, next_billing_date=?, cancelled_at=?, cancel_reason=?, auto_renew=?, collection_method=?, gateway_id=?, payment_method_id=?, gateway_customer_id=?, gateway_subscription_id=?, quantity=?, grace_period_days=?, failure_count=?, last_reminder_at=?, next_reminder_at=?, approval_status=?, updated_at=?, version=version+1 WHERE id=? AND (? = 0 OR version = ?)`
+	result, err := s.q(ctx).ExecContext(ctx, query,
 		sub.ClientID, sub.ProductID, sub.PlanID, nullString(sub.LicenseID),
 		sub.Status, sub.StartDate, sub.EndDate, sub.BillingCycle,
 		nullTime(sub.NextBillingDate), nullTime(sub.CancelledAt), nullString(sub.CancelReason),
 		boolToInt(sub.AutoRenew), sub.CollectionMethod, nullString(sub.GatewayID), nullString(sub.PaymentMethodID),
 		nullString(sub.GatewayCustomerID), nullString(sub.GatewaySubscriptionID), sub.Quantity, sub.GracePeriodDays,
 		sub.FailureCount, nullTime(sub.LastReminderAt), nullTime(sub.NextReminderAt), nullString(sub.ApprovalStatus),
-		sub.UpdatedAt, sub.ID)
+		sub.UpdatedAt, sub.ID, sub.Version, sub.Version)
 	if err != nil {
 		return err
 	}
 	rowsAffected, _ := result.RowsAffected()
 	if rowsAffected == 0 {
+		if sub.Version > 0 {
+			if _, gerr := s.GetSubscription(ctx, sub.ID); gerr == nil {
+				return ErrVersionConflict
+			}
+		}
 		return errSubscriptionMissing
 	}
+	sub.Version++
 	return nil
 }
 
 func (s *SQLiteStorage) GetSubscription(ctx context.Context, subID string) (*Subscription, error) {
 	query := subscriptionSelectSQL() + ` WHERE id=?`
-	row := s.db.QueryRowContext(ctx, query, subID)
+	row := s.q(ctx).QueryRowContext(ctx, query, subID)
 	return s.scanSubscription(row)
 }
 
 func (s *SQLiteStorage) ListSubscriptions(ctx context.Context) ([]*Subscription, error) {
 	query := subscriptionSelectSQL() + ` ORDER BY created_at DESC`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.q(ctx).QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1369,7 +1430,7 @@ func (s *SQLiteStorage) ListSubscriptions(ctx context.Context) ([]*Subscription,
 
 func (s *SQLiteStorage) ListSubscriptionsByClient(ctx context.Context, clientID string) ([]*Subscription, error) {
 	query := subscriptionSelectSQL() + ` WHERE client_id=? ORDER BY created_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, clientID)
+	rows, err := s.q(ctx).QueryContext(ctx, query, clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -1386,8 +1447,15 @@ func (s *SQLiteStorage) ListSubscriptionsByClient(ctx context.Context, clientID 
 }
 
 func (s *SQLiteStorage) DeleteSubscription(ctx context.Context, subID string) error {
+	var invoices int
+	if err := s.q(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM billing_invoices WHERE subscription_id = ?`, subID).Scan(&invoices); err != nil {
+		return err
+	}
+	if invoices > 0 {
+		return fmt.Errorf("%w: subscription %s has %d invoice(s); cancel it instead of deleting financial history", ErrProductInUse, subID, invoices)
+	}
 	query := `DELETE FROM subscriptions WHERE id=?`
-	result, err := s.db.ExecContext(ctx, query, subID)
+	result, err := s.q(ctx).ExecContext(ctx, query, subID)
 	if err != nil {
 		return err
 	}
@@ -1399,7 +1467,7 @@ func (s *SQLiteStorage) DeleteSubscription(ctx context.Context, subID string) er
 }
 
 func subscriptionSelectSQL() string {
-	return `SELECT id, client_id, product_id, plan_id, license_id, status, start_date, end_date, billing_cycle, next_billing_date, cancelled_at, cancel_reason, auto_renew, collection_method, gateway_id, payment_method_id, gateway_customer_id, gateway_subscription_id, quantity, grace_period_days, failure_count, last_reminder_at, next_reminder_at, approval_status, created_at, updated_at FROM subscriptions`
+	return `SELECT id, client_id, product_id, plan_id, license_id, status, start_date, end_date, billing_cycle, next_billing_date, cancelled_at, cancel_reason, auto_renew, collection_method, gateway_id, payment_method_id, gateway_customer_id, gateway_subscription_id, quantity, grace_period_days, failure_count, last_reminder_at, next_reminder_at, approval_status, created_at, updated_at, version FROM subscriptions`
 }
 
 func normalizeSubscriptionBillingDefaults(sub *Subscription) {
@@ -1427,7 +1495,7 @@ func (s *SQLiteStorage) scanSubscription(scanner productRowScanner) (*Subscripti
 		&nextBillingDate, &cancelledAt, &cancelReason,
 		&autoRenew, &collectionMethod, &gatewayID, &paymentMethodID, &gatewayCustomerID, &gatewaySubscriptionID,
 		&sub.Quantity, &sub.GracePeriodDays, &sub.FailureCount, &lastReminderAt, &nextReminderAt, &approvalStatus,
-		&createdAt, &updatedAt)
+		&createdAt, &updatedAt, &sub.Version)
 	if err == sql.ErrNoRows {
 		return nil, errSubscriptionMissing
 	}
@@ -1465,7 +1533,7 @@ func (s *SQLiteStorage) scanSubscriptionRow(scanner productRowScanner) (*Subscri
 		&nextBillingDate, &cancelledAt, &cancelReason,
 		&autoRenew, &collectionMethod, &gatewayID, &paymentMethodID, &gatewayCustomerID, &gatewaySubscriptionID,
 		&sub.Quantity, &sub.GracePeriodDays, &sub.FailureCount, &lastReminderAt, &nextReminderAt, &approvalStatus,
-		&createdAt, &updatedAt)
+		&createdAt, &updatedAt, &sub.Version)
 	if err != nil {
 		return nil, err
 	}

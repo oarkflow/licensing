@@ -201,11 +201,18 @@ func main() {
 `)
 	})
 
-	log.Printf("Starting server on port %s", port)
+	// Demo only: loopback by default. Set BIND_ADDR=0.0.0.0 explicitly to
+	// expose device info beyond this host (not recommended).
+	bind := os.Getenv("BIND_ADDR")
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
+	log.Printf("Starting server on %s:%s", bind, port)
 	log.Printf("Server is running in container: %t", device.IsRunningInContainer())
 	log.Printf("Persistent volume path: %s", persistentDir)
 
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
+	server := &http.Server{Addr: bind + ":" + port, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal("Server failed to start:", err)
 	}
 }

@@ -3,15 +3,13 @@ package web
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
-	"net/smtp"
+	"net/mail"
 	"regexp"
 	"strconv"
 	"strings"
@@ -101,82 +99,36 @@ func (ws *WebServer) testEmailProvider(ctx context.Context, provider *email.Emai
 
 func testSMTPProvider(ctx context.Context, provider *email.EmailProvider, testEmail string) error {
 	config := provider.Config
-	host := getString(config, "host")
-	port := getInt(config, "port", 587)
-	username := getString(config, "username")
-	password := getString(config, "password")
 	fromEmail := getString(config, "from_email")
-	useTLS := getBool(config, "use_tls")
-	startTLS := getBool(config, "start_tls")
-	skipVerify := getBool(config, "skip_tls_verify")
-	timeout := time.Duration(getInt(config, "timeout_seconds", 10)) * time.Second
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	if host == "" {
-		return fmt.Errorf("smtp host is required in config")
-	}
 	if fromEmail == "" {
 		return fmt.Errorf("from_email is required in config for test sends")
 	}
-	addr := fmt.Sprintf("%s:%d", host, port)
-	dialer := &net.Dialer{Timeout: timeout}
-	var conn net.Conn
-	var err error
-	if useTLS {
-		tlsCfg := &tls.Config{ServerName: host, InsecureSkipVerify: skipVerify}
-		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	if _, err := mail.ParseAddress(testEmail); err != nil {
+		return fmt.Errorf("invalid test email address")
 	}
+	client, cleanup, err := dialSMTP(ctx, config)
 	if err != nil {
-		return fmt.Errorf("smtp dial failed: %w", err)
+		return err
 	}
-	defer conn.Close()
-	client, err := smtp.NewClient(conn, host)
-	if err != nil {
-		return fmt.Errorf("smtp client init failed: %w", err)
-	}
-	defer client.Close()
-	if !useTLS && startTLS {
-		if ok, _ := client.Extension("STARTTLS"); !ok {
-			log.Printf("Warning: SMTP server does not advertise STARTTLS support, continuing without TLS")
-			// Don't fail the test for missing STARTTLS support
-		} else {
-			tlsCfg := &tls.Config{ServerName: host, InsecureSkipVerify: skipVerify}
-			if err := client.StartTLS(tlsCfg); err != nil {
-				log.Printf("Warning: SMTP STARTTLS failed (but test may still succeed): %v", err)
-				// Don't fail the test for STARTTLS failures
-			}
-		}
-	}
-	if username != "" {
-		auth := smtp.PlainAuth("", username, password, host)
-		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("smtp auth failed: %w", err)
-		}
-	}
+	defer cleanup()
 	if err := client.Mail(fromEmail); err != nil {
-		return fmt.Errorf("smtp MAIL FROM failed: %w", err)
+		return fmt.Errorf("smtp MAIL FROM failed")
 	}
 	if err := client.Rcpt(testEmail); err != nil {
-		return fmt.Errorf("smtp RCPT TO failed: %w", err)
+		return fmt.Errorf("smtp RCPT TO failed")
 	}
 	wc, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("smtp DATA failed: %w", err)
+		return fmt.Errorf("smtp DATA failed")
 	}
 	defer wc.Close()
-	body := fmt.Sprintf("To: %s\r\nSubject: %s\r\n\r\nProvider %s (%s) test successful at %s.\r\n", testEmail, "Licensing Provider Test", provider.Name, provider.Slug, time.Now().Format(time.RFC3339))
+	body := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\nProvider %s (%s) test successful at %s.\r\n",
+		sanitizeHeaderValue(fromEmail), sanitizeHeaderValue(testEmail), "Licensing Provider Test",
+		sanitizeHeaderValue(provider.Name), sanitizeHeaderValue(provider.Slug), time.Now().Format(time.RFC3339))
 	if _, err := io.WriteString(wc, body); err != nil {
-		return fmt.Errorf("smtp write failed: %w", err)
+		return fmt.Errorf("smtp write failed")
 	}
-	// Try to quit gracefully, but don't fail the test if quit fails
-	// Some SMTP servers (like MailHog) may not properly support QUIT or may have already closed the connection
-	if err := client.Quit(); err != nil {
-		log.Printf("Info: SMTP quit failed (but test succeeded): %v - This is normal for some SMTP servers", err)
-		// Don't return error for quit failures
-	}
+	_ = client.Quit()
 	return nil
 }
 
@@ -297,7 +249,8 @@ func renderEmailTemplate(tpl *email.EmailTemplate, client *licensing.Client, rec
 	if err != nil {
 		return "", "", "", err
 	}
-	htmlBody, err := renderTextBlock("html", tpl.HTMLBody, ctx)
+	subject = sanitizeHeaderValue(subject)
+	htmlBody, err := renderHTMLBlock("html", tpl.HTMLBody, ctx)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -417,6 +370,9 @@ func buildComposeRecipients(clientIDs []string, clients []*licensing.Client, add
 		if client == nil || strings.TrimSpace(client.Email) == "" {
 			continue
 		}
+		if client.Status == licensing.ClientStatusBanned || client.Status == "unverified" {
+			continue
+		}
 		emailKey := strings.ToLower(strings.TrimSpace(client.Email))
 		if _, exists := seen[emailKey]; exists {
 			continue
@@ -482,10 +438,10 @@ func (ws *WebServer) handleAPIEmailProviders(w http.ResponseWriter, r *http.Requ
 		includeDisabled := r.URL.Query().Get("include_disabled") == "1"
 		providers, err := ws.lm.Storage().ListEmailProviders(ctx, includeDisabled)
 		if err != nil {
-			ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
-		ws.respondJSON(w, http.StatusOK, providers)
+		ws.respondJSON(w, http.StatusOK, providerResponses(providers))
 
 	case http.MethodPost:
 		// Create new provider
@@ -505,7 +461,6 @@ func (ws *WebServer) handleAPIEmailProviders(w http.ResponseWriter, r *http.Requ
 					},
 				},
 				"error_type":       "json_decode_failed",
-				"parse_error":      err.Error(),
 				"suggested_action": "Ensure the request body is valid JSON with provider configuration fields",
 			})
 			return
@@ -523,11 +478,11 @@ func (ws *WebServer) handleAPIEmailProviders(w http.ResponseWriter, r *http.Requ
 		}
 
 		if err := ws.lm.Storage().SaveEmailProvider(ctx, provider); err != nil {
-			ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
 
-		ws.respondJSON(w, http.StatusCreated, provider)
+		ws.respondJSON(w, http.StatusCreated, newProviderResponse(provider))
 
 	default:
 		ws.respondAPIError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -559,7 +514,7 @@ func (ws *WebServer) handleAPIEmailProviderDetail(w http.ResponseWriter, r *http
 	switch r.Method {
 	case http.MethodGet:
 		// Get provider details
-		ws.respondJSON(w, http.StatusOK, provider)
+		ws.respondJSON(w, http.StatusOK, newProviderResponse(provider))
 
 	case http.MethodPut:
 		// Update provider
@@ -579,7 +534,6 @@ func (ws *WebServer) handleAPIEmailProviderDetail(w http.ResponseWriter, r *http
 					},
 				},
 				"error_type":       "json_decode_failed",
-				"parse_error":      err.Error(),
 				"suggested_action": "Ensure the request body is valid JSON with provider configuration fields to update",
 			})
 			return
@@ -593,16 +547,16 @@ func (ws *WebServer) handleAPIEmailProviderDetail(w http.ResponseWriter, r *http
 		provider.UpdatedAt = time.Now()
 
 		if err := ws.lm.Storage().UpdateEmailProvider(ctx, provider); err != nil {
-			ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
 
-		ws.respondJSON(w, http.StatusOK, provider)
+		ws.respondJSON(w, http.StatusOK, newProviderResponse(provider))
 
 	case http.MethodDelete:
 		// Delete provider
 		if err := ws.lm.Storage().DeleteEmailProvider(ctx, providerID); err != nil {
-			ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
 		ws.respondJSON(w, http.StatusOK, map[string]string{"message": "Provider deleted"})
@@ -648,7 +602,6 @@ func (ws *WebServer) handleAPIEmailProviderTest(w http.ResponseWriter, r *http.R
 				"test_email": "test@example.com",
 			},
 			"error_type":       "json_decode_failed",
-			"parse_error":      err.Error(),
 			"suggested_action": "Ensure the request body contains valid JSON with 'provider' and 'test_email' fields",
 		})
 		return
@@ -674,7 +627,7 @@ func (ws *WebServer) handleAPIEmailProviderTest(w http.ResponseWriter, r *http.R
 
 	// Test the provider
 	if err := ws.testEmailProvider(ctx, provider, req.TestEmail); err != nil {
-		ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+		ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
@@ -705,18 +658,18 @@ func (ws *WebServer) handleAPIEmailProviderDefault(w http.ResponseWriter, r *htt
 	}
 
 	if err := ws.setDefaultEmailProvider(ctx, providerID); err != nil {
-		ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+		ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
 	// Return the updated provider
 	provider, err := ws.lm.Storage().GetEmailProvider(ctx, providerID)
 	if err != nil {
-		ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+		ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
-	ws.respondJSON(w, http.StatusOK, provider)
+	ws.respondJSON(w, http.StatusOK, newProviderResponse(provider))
 }
 
 func (ws *WebServer) handleAPIEmailProviderToggle(w http.ResponseWriter, r *http.Request) {
@@ -750,7 +703,6 @@ func (ws *WebServer) handleAPIEmailProviderToggle(w http.ResponseWriter, r *http
 				"enabled": true,
 			},
 			"error_type":       "json_decode_failed",
-			"parse_error":      err.Error(),
 			"suggested_action": "Ensure the request body contains valid JSON with an 'enabled' boolean field",
 		})
 		return
@@ -766,11 +718,11 @@ func (ws *WebServer) handleAPIEmailProviderToggle(w http.ResponseWriter, r *http
 	provider.UpdatedAt = time.Now()
 
 	if err := ws.lm.Storage().UpdateEmailProvider(ctx, provider); err != nil {
-		ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+		ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
-	ws.respondJSON(w, http.StatusOK, provider)
+	ws.respondJSON(w, http.StatusOK, newProviderResponse(provider))
 }
 
 func (ws *WebServer) handleAPIEmailTemplates(w http.ResponseWriter, r *http.Request) {
@@ -786,7 +738,7 @@ func (ws *WebServer) handleAPIEmailTemplates(w http.ResponseWriter, r *http.Requ
 		// List templates
 		templates, err := ws.lm.Storage().ListEmailTemplates(ctx)
 		if err != nil {
-			ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
 		ws.respondJSON(w, http.StatusOK, templates)
@@ -805,7 +757,6 @@ func (ws *WebServer) handleAPIEmailTemplates(w http.ResponseWriter, r *http.Requ
 					"variables":    []string{"Name", "Email"},
 				},
 				"error_type":       "json_decode_failed",
-				"parse_error":      err.Error(),
 				"suggested_action": "Ensure the request body contains valid JSON with template fields like name, subject, body, etc.",
 			})
 			return
@@ -823,7 +774,7 @@ func (ws *WebServer) handleAPIEmailTemplates(w http.ResponseWriter, r *http.Requ
 		}
 
 		if err := ws.lm.Storage().SaveEmailTemplate(ctx, template); err != nil {
-			ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
 
@@ -875,7 +826,6 @@ func (ws *WebServer) handleAPIEmailTemplateDetail(w http.ResponseWriter, r *http
 					"variables":    []string{"Name", "Email"},
 				},
 				"error_type":       "json_decode_failed",
-				"parse_error":      err.Error(),
 				"suggested_action": "Ensure the request body contains valid JSON with template fields to update",
 			})
 			return
@@ -889,7 +839,7 @@ func (ws *WebServer) handleAPIEmailTemplateDetail(w http.ResponseWriter, r *http
 		template.UpdatedAt = time.Now()
 
 		if err := ws.lm.Storage().UpdateEmailTemplate(ctx, template); err != nil {
-			ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
 
@@ -898,7 +848,7 @@ func (ws *WebServer) handleAPIEmailTemplateDetail(w http.ResponseWriter, r *http
 	case http.MethodDelete:
 		// Delete template
 		if err := ws.lm.Storage().DeleteEmailTemplate(ctx, templateID); err != nil {
-			ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+			ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
 		ws.respondJSON(w, http.StatusOK, map[string]string{"message": "Template deleted"})
@@ -927,12 +877,32 @@ func bindProviderFormFromMap(provider *email.EmailProvider, data map[string]any)
 	provider.IsDefault = getBool(data, "is_default")
 	provider.Enabled = getBool(data, "enabled")
 
-	// Handle config
+	// Config allowlist; secrets are write-only. On update, an omitted,
+	// empty, or masked secret preserves the stored value.
 	configData := getAnyMap(data, "config")
 	if configData == nil {
 		configData = make(map[string]any)
 	}
-	provider.Config = configData
+	for key := range configData {
+		if !providerConfigAllowlist[strings.ToLower(strings.TrimSpace(key))] {
+			return fmt.Errorf("config key %q is not allowed", key)
+		}
+	}
+	merged := make(map[string]any, len(configData))
+	for key, value := range configData {
+		merged[key] = value
+	}
+	for key, oldValue := range provider.Config {
+		if !isSecretConfigKey(key) {
+			continue
+		}
+		if newValue, present := merged[key]; !present ||
+			getString(map[string]any{"v": newValue}, "v") == "" ||
+			getString(map[string]any{"v": newValue}, "v") == "********" {
+			merged[key] = oldValue
+		}
+	}
+	provider.Config = merged
 
 	// Handle metadata
 	metadataData := getAnyMap(data, "metadata")
@@ -1014,76 +984,27 @@ func getAnyMap(m map[string]any, key string) map[string]any {
 // sendEmailImmediately sends an email directly without queueing
 func sendEmailImmediately(ctx context.Context, provider *email.EmailProvider, toEmail, subject, htmlBody, textBody string, attachments []*email.EmailAttachment) error {
 	config := provider.Config
-	host := getString(config, "host")
-	port := getInt(config, "port", 587)
-	username := getString(config, "username")
-	password := getString(config, "password")
 	fromEmail := getString(config, "from_email")
-	useTLS := getBool(config, "use_tls")
-	startTLS := getBool(config, "start_tls")
-	skipVerify := getBool(config, "skip_tls_verify")
-	timeout := time.Duration(getInt(config, "timeout_seconds", 10)) * time.Second
-
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-
-	if host == "" {
-		return fmt.Errorf("smtp host is required in config")
-	}
-
 	if fromEmail == "" {
 		return fmt.Errorf("from_email is required in config")
 	}
-
-	addr := fmt.Sprintf("%s:%d", host, port)
-	dialer := &net.Dialer{Timeout: timeout}
-
-	var conn net.Conn
-	var err error
-	if useTLS {
-		tlsCfg := &tls.Config{ServerName: host, InsecureSkipVerify: skipVerify}
-		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	if _, err := mail.ParseAddress(toEmail); err != nil {
+		return fmt.Errorf("invalid recipient address")
 	}
-
+	if _, err := mail.ParseAddress(fromEmail); err != nil {
+		return fmt.Errorf("invalid from_email address")
+	}
+	client, cleanup, err := dialSMTP(ctx, config)
 	if err != nil {
-		return fmt.Errorf("smtp dial failed: %w", err)
+		return err
 	}
-	defer conn.Close()
-
-	client, err := smtp.NewClient(conn, host)
-	if err != nil {
-		return fmt.Errorf("smtp client init failed: %w", err)
-	}
-	defer client.Close()
-
-	if !useTLS && startTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			tlsCfg := &tls.Config{ServerName: host, InsecureSkipVerify: skipVerify}
-			if err := client.StartTLS(tlsCfg); err != nil {
-				log.Printf("Warning: SMTP STARTTLS failed: %v", err)
-				// Continue without TLS if STARTTLS fails
-			}
-		}
-	}
-
-	if username != "" {
-		auth := smtp.PlainAuth("", username, password, host)
-		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("smtp auth failed: %w", err)
-		}
-	}
-
+	defer cleanup()
 	if err := client.Mail(fromEmail); err != nil {
-		return fmt.Errorf("smtp MAIL FROM failed: %w", err)
+		return fmt.Errorf("smtp MAIL FROM failed")
 	}
-
 	if err := client.Rcpt(toEmail); err != nil {
-		return fmt.Errorf("smtp RCPT TO failed: %w", err)
+		return fmt.Errorf("smtp RCPT TO failed")
 	}
-
 	wc, err := client.Data()
 	if err != nil {
 		return fmt.Errorf("smtp DATA failed: %w", err)
@@ -1094,9 +1015,9 @@ func sendEmailImmediately(ctx context.Context, provider *email.EmailProvider, to
 	boundary := fmt.Sprintf("----=_Part_%s", uuid.NewString())
 
 	var emailMessage strings.Builder
-	emailMessage.WriteString(fmt.Sprintf("From: %s\r\n", fromEmail))
-	emailMessage.WriteString(fmt.Sprintf("To: %s\r\n", toEmail))
-	emailMessage.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
+	emailMessage.WriteString(fmt.Sprintf("From: %s\r\n", sanitizeHeaderValue(fromEmail)))
+	emailMessage.WriteString(fmt.Sprintf("To: %s\r\n", sanitizeHeaderValue(toEmail)))
+	emailMessage.WriteString(fmt.Sprintf("Subject: %s\r\n", sanitizeHeaderValue(subject)))
 	emailMessage.WriteString("MIME-Version: 1.0\r\n")
 
 	if len(attachments) > 0 {
@@ -1119,9 +1040,9 @@ func sendEmailImmediately(ctx context.Context, provider *email.EmailProvider, to
 			if contentType == "" {
 				contentType = "application/octet-stream"
 			}
-			emailMessage.WriteString(fmt.Sprintf("Content-Type: %s; name=\"%s\"\r\n", contentType, att.Filename))
+			emailMessage.WriteString(fmt.Sprintf("Content-Type: %s; name=\"%s\"\r\n", sanitizeHeaderValue(contentType), sanitizeHeaderValue(att.Filename)))
 			emailMessage.WriteString("Content-Transfer-Encoding: base64\r\n")
-			emailMessage.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=\"%s\"\r\n", att.Filename))
+			emailMessage.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=\"%s\"\r\n", sanitizeHeaderValue(att.Filename)))
 			emailMessage.WriteString("\r\n")
 
 			// Use the base64 data directly if available, otherwise encode the raw data
@@ -1197,7 +1118,6 @@ func (ws *WebServer) handleAPIEmailComposePreview(w http.ResponseWriter, r *http
 				},
 			},
 			"error_type":       "json_decode_failed",
-			"parse_error":      err.Error(),
 			"suggested_action": "Ensure the request body contains valid JSON with template_id and optional client_ids, additional_emails, and variables",
 		})
 		return
@@ -1243,7 +1163,7 @@ func (ws *WebServer) handleAPIEmailComposePreview(w http.ResponseWriter, r *http
 	// Render the template
 	subject, htmlBody, textBody, err := renderEmailTemplate(template, previewRecipient.Client, previewRecipient.Email, req.Variables)
 	if err != nil {
-		ws.respondAPIError(w, http.StatusInternalServerError, err.Error())
+		ws.respondAPIError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 
@@ -1305,7 +1225,6 @@ func (ws *WebServer) handleAPIEmailComposeSend(w http.ResponseWriter, r *http.Re
 				},
 			},
 			"error_type":       "json_decode_failed",
-			"parse_error":      err.Error(),
 			"suggested_action": "Ensure the request body contains valid JSON with template_id and optional client_ids, additional_emails, variables, and attachments",
 		})
 		return
@@ -1357,6 +1276,14 @@ func (ws *WebServer) handleAPIEmailComposeSend(w http.ResponseWriter, r *http.Re
 		ws.respondAPIError(w, http.StatusBadRequest, "No valid recipients")
 		return
 	}
+	if len(recipients) > 500 {
+		ws.respondAPIError(w, http.StatusBadRequest, "too many recipients (max 500)")
+		return
+	}
+	if len(req.Attachments) > 10 {
+		ws.respondAPIError(w, http.StatusBadRequest, "too many attachments (max 10)")
+		return
+	}
 
 	// Send emails immediately in goroutines
 	queuedCount := 0
@@ -1377,13 +1304,12 @@ func (ws *WebServer) handleAPIEmailComposeSend(w http.ResponseWriter, r *http.Re
 			// Resolve provider for this template
 			provider, err := ws.resolveProviderForTemplate(sendCtx, template)
 			if err != nil {
-				log.Printf("DEBUG: Failed to resolve provider for email %s: %v", msgID, err)
+				log.Printf("Failed to resolve provider for email %s: %v", msgID, err)
 				return
 			}
 
 			// Debug: Log provider details
-			log.Printf("DEBUG: Using provider %s (%s) for email %s", provider.Name, provider.Type, msgID)
-			log.Printf("DEBUG: Provider config: %+v", provider.Config)
+			log.Printf("Using provider %s (%s) for email %s", provider.Name, provider.Type, msgID)
 
 			// Render the email template
 			subject, htmlBody, textBody, err := renderEmailTemplate(template, recipient.Client, recipient.Email, req.Variables)

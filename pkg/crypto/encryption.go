@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -49,8 +50,24 @@ func GenerateKey() ([]byte, error) {
 	return key, nil
 }
 
+// DeriveKey derives a 32-byte key from a password with Argon2id
+// (t=3, m=64MiB, p=4). The caller must supply a unique random salt of at
+// least 16 bytes per password and store it alongside the ciphertext;
+// DeriveKeyWithSalt enforces that. Note: parameters changed in 0.2.0
+// (was t=1), so keys derived by older versions will not match.
 func DeriveKey(password, salt []byte) []byte {
-	return argon2.IDKey(password, salt, 1, 64*1024, 4, 32)
+	return argon2.IDKey(password, salt, 3, 64*1024, 4, 32)
+}
+
+// DeriveKeyWithSalt is DeriveKey with salt-length validation.
+func DeriveKeyWithSalt(password, salt []byte) ([]byte, error) {
+	if len(password) == 0 {
+		return nil, errors.New("password is required")
+	}
+	if len(salt) < 16 {
+		return nil, errors.New("salt must be at least 16 random bytes")
+	}
+	return DeriveKey(password, salt), nil
 }
 
 func (e *AESGCMEncryptor) Encrypt(plaintext []byte) ([]byte, error) {
@@ -140,23 +157,17 @@ func HashData(data []byte) string {
 	return base64.StdEncoding.EncodeToString(hash[:])
 }
 
+// VerifyHash compares in constant time. Note HashData is an unkeyed
+// SHA-256: it detects accidental corruption, not tampering by anyone who
+// can recompute the hash. Use a signature or MAC for authenticity.
 func VerifyHash(data []byte, expectedHash string) error {
 	actualHash := HashData(data)
-	if actualHash != expectedHash {
+	if subtle.ConstantTimeCompare([]byte(actualHash), []byte(expectedHash)) != 1 {
 		return errors.New("hash verification failed")
 	}
 	return nil
 }
 
 func SecureCompare(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-
-	var result byte
-	for i := range a {
-		result |= a[i] ^ b[i]
-	}
-
-	return result == 0
+	return subtle.ConstantTimeCompare(a, b) == 1
 }

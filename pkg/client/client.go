@@ -12,7 +12,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	licensingcrypto "github.com/oarkflow/licensing/pkg/crypto"
 	"github.com/oarkflow/licensing/pkg/device"
 	licensingcore "github.com/oarkflow/licensing/pkg/licensing"
 	"github.com/oarkflow/licensing/pkg/utils"
@@ -80,11 +80,31 @@ type Config struct {
 	// TrustedSigningPublicKeysPEM is the server's RSA public key set, supplied by
 	// the application independently of the downloaded or stored license.
 	TrustedSigningPublicKeysPEM []string
-	AllowInsecureHTTP           bool
-	DeviceKeyFile               string
-	DeviceKeyProvider           string // auto, tpm, os, or software
-	DeviceKeyName               string // stable OS keyring account/key label
-	TPMDevice                   string
+	// RevokedSigningKeyIDs are server signing key IDs that must never be
+	// trusted again, even if present in TrustedSigningPublicKeysPEM.
+	RevokedSigningKeyIDs []string
+	// AllowLegacyLicenseFormat accepts the pre-0.2.0 license format whose
+	// encryption key was derivable from the public fingerprint+nonce.
+	// Default false; enable only for migration, then re-activate.
+	AllowLegacyLicenseFormat bool
+	// MaxCheckInterval caps how long the client goes between server
+	// checks regardless of server check mode (revocation latency bound).
+	// Default 7 days.
+	MaxCheckInterval time.Duration
+	// AllowNoCheckMode honors a server "none" check mode. Default false:
+	// "none" is treated as a 24h custom check.
+	AllowNoCheckMode bool
+	// RequireHardwareDeviceKey fails closed unless the device key is in
+	// a TPM; auto provider downgrade is otherwise logged via Logger.
+	RequireHardwareDeviceKey bool
+	// Logger receives progress/downgrade messages. The library never
+	// prints to stdout. Nil discards messages.
+	Logger            func(format string, args ...interface{})
+	AllowInsecureHTTP bool
+	DeviceKeyFile     string
+	DeviceKeyProvider string // auto, tpm, os, or software
+	DeviceKeyName     string // stable OS keyring account/key label
+	TPMDevice         string
 }
 
 // Client manages license activation and verification for Go applications.
@@ -96,10 +116,17 @@ type Client struct {
 	productID          string
 	publicKey          *rsa.PublicKey
 	trustedSigningKeys [][]byte
+	revokedSigningKeys map[string]bool
 	httpClient         *http.Client
 	sessionKey         []byte
 	boundFingerprint   string
 	boundLicenseKey    string
+}
+
+func (lc *Client) logf(format string, args ...interface{}) {
+	if lc != nil && lc.config.Logger != nil {
+		lc.config.Logger(format, args...)
+	}
 }
 
 // ActivationRequest is sent to the licensing server.
@@ -147,10 +174,17 @@ type DeviceIdentity struct {
 	IsContainer         bool   `json:"is_container,omitempty"`
 }
 
-// StoredLicense is the encrypted payload persisted locally.
+// StoredLicense is the encrypted payload persisted locally. Version 2
+// stores the exact device-sealed envelope bytes; only the enrolled
+// device key can decrypt them. EncryptedData/Nonce are the legacy v1
+// fields, accepted only with Config.AllowLegacyLicenseFormat.
 type StoredLicense struct {
-	EncryptedData     []byte    `json:"encrypted_data"`
-	Nonce             []byte    `json:"nonce"`
+	Version           int       `json:"version,omitempty"`
+	Envelope          []byte    `json:"envelope,omitempty"`
+	SigningKeyID      string    `json:"signing_key_id,omitempty"`
+	Serial            uint64    `json:"serial,omitempty"`
+	EncryptedData     []byte    `json:"encrypted_data,omitempty"`
+	Nonce             []byte    `json:"nonce,omitempty"`
 	Signature         []byte    `json:"signature"`
 	PublicKey         []byte    `json:"public_key"`
 	DeviceFingerprint string    `json:"device_fingerprint"`
@@ -181,7 +215,10 @@ type LicenseData struct {
 	Devices            []LicenseDevice      `json:"devices"`
 	DeviceFingerprint  string               `json:"-"`
 	CheckMode          string               `json:"check_mode"`
-	CheckIntervalSecs  int64                `json:"check_interval_seconds"`
+	CheckIntervalSecs  int64                `json:"check_interval_secs"`
+	EnvelopeSerial     uint64               `json:"envelope_serial,omitempty"`
+	SigningKeyID       string               `json:"signing_key_id,omitempty"`
+	PayloadIssuedAt    time.Time            `json:"payload_issued_at,omitempty"`
 	NextCheckAt        time.Time            `json:"next_check_at"`
 	LastCheckAt        time.Time            `json:"last_check_at"`
 	Entitlements       *LicenseEntitlements `json:"entitlements,omitempty"`
@@ -484,7 +521,7 @@ func (ld *LicenseData) HasScope(featureSlug, scopeSlug string) bool {
 		return false
 	}
 	scope, exists := feature.Scopes[scopeSlug]
-	return exists && scope.Permission != ScopePermissionDeny
+	return exists && (scope.Permission == ScopePermissionAllow || scope.Permission == ScopePermissionLimit)
 }
 
 // GetScope returns the scope grant for a given feature and scope slug.
@@ -494,7 +531,7 @@ func (ld *LicenseData) GetScope(featureSlug, scopeSlug string) (ScopeGrant, bool
 		return ScopeGrant{}, false
 	}
 	scope, exists := feature.Scopes[scopeSlug]
-	return scope, exists && scope.Permission != ScopePermissionDeny
+	return scope, exists && (scope.Permission == ScopePermissionAllow || scope.Permission == ScopePermissionLimit)
 }
 
 // CanPerform checks if the license allows performing an operation (scope) on a feature.
@@ -541,12 +578,43 @@ type TrialCheckRequest struct {
 }
 
 // TrialCheckResponse is returned when checking trial eligibility.
+// Both the SDK shape (eligible/has_used_trial) and the server shape
+// (eligible_for_trial/trial_used) are accepted.
 type TrialCheckResponse struct {
 	Eligible        bool      `json:"eligible"`
 	HasUsedTrial    bool      `json:"has_used_trial"`
 	TrialExpiresAt  time.Time `json:"trial_expires_at,omitempty"`
 	Message         string    `json:"message"`
 	SubscriptionURL string    `json:"subscription_url,omitempty"`
+}
+
+func (r *TrialCheckResponse) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Eligible         *bool     `json:"eligible"`
+		EligibleForTrial *bool     `json:"eligible_for_trial"`
+		HasUsedTrial     *bool     `json:"has_used_trial"`
+		TrialUsed        *bool     `json:"trial_used"`
+		TrialExpiresAt   time.Time `json:"trial_expires_at,omitempty"`
+		Message          string    `json:"message"`
+		SubscriptionURL  string    `json:"subscription_url,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.Eligible != nil {
+		r.Eligible = *raw.Eligible
+	} else if raw.EligibleForTrial != nil {
+		r.Eligible = *raw.EligibleForTrial
+	}
+	if raw.HasUsedTrial != nil {
+		r.HasUsedTrial = *raw.HasUsedTrial
+	} else if raw.TrialUsed != nil {
+		r.HasUsedTrial = *raw.TrialUsed
+	}
+	r.TrialExpiresAt = raw.TrialExpiresAt
+	r.Message = raw.Message
+	r.SubscriptionURL = raw.SubscriptionURL
+	return nil
 }
 
 // LoadCredentialsFile loads license activation credentials from a JSON file.
@@ -591,6 +659,12 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	revoked := make(map[string]bool)
+	for _, id := range normalized.RevokedSigningKeyIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			revoked[id] = true
+		}
+	}
 	client := &Client{
 		config:             normalized,
 		configDir:          normalized.ConfigDir,
@@ -599,6 +673,7 @@ func New(cfg Config) (*Client, error) {
 		productID:          strings.TrimSpace(normalized.ProductID),
 		httpClient:         httpClient,
 		trustedSigningKeys: trustedKeys,
+		revokedSigningKeys: revoked,
 	}
 
 	return client, nil
@@ -659,6 +734,18 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if cfg.MaxOfflineGrace <= 0 {
 		cfg.MaxOfflineGrace = 24 * time.Hour
+	}
+	if cfg.MaxOfflineGrace > 30*24*time.Hour {
+		cfg.MaxOfflineGrace = 30 * 24 * time.Hour
+	}
+	if cfg.MaxCheckInterval <= 0 {
+		cfg.MaxCheckInterval = 7 * 24 * time.Hour
+	}
+	if cfg.MaxCheckInterval < 5*time.Minute {
+		cfg.MaxCheckInterval = 5 * time.Minute
+	}
+	if cfg.MaxCheckInterval > 30*24*time.Hour {
+		cfg.MaxCheckInterval = 30 * 24 * time.Hour
 	}
 
 	if strings.TrimSpace(cfg.AppName) == "" {
@@ -774,7 +861,8 @@ func (lc *Client) requestDeviceChallenge(ctx context.Context, purpose string) (*
 	return &challenge, nil
 }
 
-// IsActivated reports whether a license file already exists locally.
+// IsActivated reports only whether a license file exists locally; it
+// does not validate it. Call Verify for a validity decision.
 func (lc *Client) IsActivated() bool {
 	_, err := os.Stat(lc.licensePath)
 	return err == nil
@@ -788,7 +876,7 @@ func (lc *Client) Activate(email, clientID, licenseKey string) error {
 // ActivateWithReplacementToken enrolls this device using an admin-issued one-time
 // replacement token. Passing an empty token behaves like Activate.
 func (lc *Client) ActivateWithReplacementToken(email, clientID, licenseKey, replacementToken string) error {
-	fmt.Println("\n🔐 Starting license activation...")
+	lc.logf("starting license activation")
 	email = strings.TrimSpace(email)
 	clientID = strings.TrimSpace(clientID)
 	licenseKey = strings.TrimSpace(licenseKey)
@@ -802,9 +890,8 @@ func (lc *Client) ActivateWithReplacementToken(email, clientID, licenseKey, repl
 		return fmt.Errorf("failed to prepare device key: %w", err)
 	}
 	defer closeDeviceKeyProvider(keyProvider)
-	fmt.Println("🔍 Preparing device proof identity...")
 	fingerprint := deviceFingerprintFromProvider(keyProvider)
-	fmt.Printf("   Device ID: %s...\n", truncateFingerprint(fingerprint))
+	lc.logf("device id %s", truncateFingerprint(fingerprint))
 
 	activationReq := ActivationRequest{
 		Email:             email,
@@ -833,7 +920,6 @@ func (lc *Client) ActivateWithReplacementToken(email, clientID, licenseKey, repl
 		return fmt.Errorf("failed to encrypt activation payload: %w", err)
 	}
 
-	fmt.Println("📡 Contacting license server...")
 	req, err := http.NewRequest(http.MethodPost, lc.apiURL("/api/activate"), bytes.NewBuffer(requestBody))
 	if err != nil {
 		return fmt.Errorf("failed to build request: %w", err)
@@ -865,51 +951,51 @@ func (lc *Client) ActivateWithReplacementToken(email, clientID, licenseKey, repl
 	if !activationResp.Success {
 		return fmt.Errorf("activation failed: %s", activationResp.Message)
 	}
-	if activationResp.EncryptedLicense == "" || activationResp.Nonce == "" || activationResp.Signature == "" || activationResp.PublicKey == "" {
+	if activationResp.EncryptedLicense == "" || activationResp.Signature == "" || activationResp.PublicKey == "" {
 		return fmt.Errorf("activation payload missing cryptographic material")
 	}
-
-	fmt.Println("✓ License validated by server")
-
-	fmt.Println("🔑 Parsing server public key...")
-	fmt.Println("✍️  Verifying signature...")
 	storedLicense, err := lc.buildStoredLicenseFromResponse(&activationResp, fingerprint)
 	if err != nil {
 		return err
 	}
-	fmt.Println("✓ Signature verified")
-
-	fmt.Println("💾 Saving license file...")
-	if err := lc.writeLicenseFile(storedLicense); err != nil {
+	licenseData, err := lc.decryptLicense(storedLicense)
+	if err != nil {
 		return err
 	}
-	if _, err := lc.decryptLicense(storedLicense); err != nil {
+	if err := lc.writeLicenseFile(storedLicense, licenseData); err != nil {
 		return err
 	}
-
-	fmt.Printf("✓ License saved to: %s\n", lc.licensePath)
+	lc.logf("license saved to %s", lc.licensePath)
 	return nil
 }
 
-func (lc *Client) writeLicenseFile(stored *StoredLicense) error {
-	if stored == nil {
+// writeLicenseFile persists the stored license and its authenticated
+// anti-rollback state. State is written for the exact file bytes; a
+// failure leaves the previous license/state pair untouched where
+// possible.
+func (lc *Client) writeLicenseFile(stored *StoredLicense, data *LicenseData) error {
+	if stored == nil || data == nil {
 		return fmt.Errorf("license payload missing")
 	}
 	licenseJSON, err := json.Marshal(stored)
 	if err != nil {
 		return fmt.Errorf("failed to marshal stored license: %w", err)
 	}
+	provider, err := newDeviceKeyProvider(lc.config)
+	if err != nil {
+		return fmt.Errorf("failed to prepare device key: %w", err)
+	}
+	defer closeDeviceKeyProvider(provider)
 	tmpPath := lc.licensePath + ".tmp"
 	if err := os.WriteFile(tmpPath, licenseJSON, 0o600); err != nil {
 		return fmt.Errorf("failed to write license: %w", err)
 	}
-	if err := lc.persistLicenseChecksum(stored.DeviceFingerprint, licenseJSON); err != nil {
+	if err := lc.persistLicenseState(provider, stored, data, licenseJSON); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to secure license checksum: %w", err)
+		return fmt.Errorf("failed to secure license state: %w", err)
 	}
 	if err := os.Rename(tmpPath, lc.licensePath); err != nil {
 		_ = os.Remove(tmpPath)
-		_ = os.Remove(lc.checksumPath)
 		return fmt.Errorf("failed to finalize license: %w", err)
 	}
 	return nil
@@ -992,56 +1078,87 @@ func (lc *Client) readSecureResponse(resp *http.Response) ([]byte, error) {
 	return plaintext, nil
 }
 
+// buildStoredLicenseFromResponse verifies the server signature over
+// the exact envelope bytes against a pinned trusted key before the
+// license is stored. Self-signed/forged licenses are rejected. Legacy
+// v1 responses are rejected unless AllowLegacyLicenseFormat is set.
 func (lc *Client) buildStoredLicenseFromResponse(resp *ActivationResponse, fingerprint string) (*StoredLicense, error) {
 	if resp == nil {
 		return nil, fmt.Errorf("activation response missing")
 	}
-	if strings.TrimSpace(resp.EncryptedLicense) == "" || strings.TrimSpace(resp.Nonce) == "" || strings.TrimSpace(resp.Signature) == "" || strings.TrimSpace(resp.PublicKey) == "" {
+	if strings.TrimSpace(resp.EncryptedLicense) == "" || strings.TrimSpace(resp.Signature) == "" || strings.TrimSpace(resp.PublicKey) == "" {
 		return nil, fmt.Errorf("activation payload missing cryptographic material")
 	}
-	encryptedData, err := hex.DecodeString(resp.EncryptedLicense)
+	envelopeRaw, err := hex.DecodeString(strings.TrimSpace(resp.EncryptedLicense))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode encrypted license: %w", err)
 	}
-	nonce, err := hex.DecodeString(resp.Nonce)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode nonce: %w", err)
-	}
-	signature, err := hex.DecodeString(resp.Signature)
+	signature, err := hex.DecodeString(strings.TrimSpace(resp.Signature))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode signature: %w", err)
 	}
-	publicKeyBlock, _ := pem.Decode([]byte(resp.PublicKey))
-	if publicKeyBlock == nil {
-		return nil, fmt.Errorf("failed to parse public key PEM")
-	}
-	publicKeyInterface, err := x509.ParsePKIXPublicKey(publicKeyBlock.Bytes)
+	_, publicKeyDER, err := licensingcrypto.ParseRSAPublicKeyPEM(resp.PublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse public key: %w", err)
 	}
-	publicKey, ok := publicKeyInterface.(*rsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("not an RSA public key")
-	}
-	if err := lc.requireTrustedSigningKey(publicKeyBlock.Bytes); err != nil {
+	if err := lc.requireTrustedSigningKey(publicKeyDER); err != nil {
 		return nil, err
 	}
-	// Verify the fingerprint-bound signature format.
-	combined := append(encryptedData, []byte(strings.TrimSpace(fingerprint))...)
+	publicKey, err := parseRSAPublicDER(publicKeyDER)
+	if err != nil {
+		return nil, err
+	}
+	if envelope, parseErr := licensingcrypto.ParseDeviceEnvelope(envelopeRaw); parseErr == nil {
+		if envelope.Fingerprint != strings.TrimSpace(fingerprint) {
+			return nil, fmt.Errorf("license envelope fingerprint mismatch")
+		}
+		keyID := licensingcrypto.SigningKeyIDFromDER(publicKeyDER)
+		if envelope.SigningKeyID != keyID {
+			return nil, fmt.Errorf("license envelope signing key mismatch")
+		}
+		if lc.isSigningKeyRevoked(envelope.SigningKeyID) {
+			return nil, fmt.Errorf("license signing key is revoked")
+		}
+		digest := licensingcrypto.LicenseEnvelopeDigest(envelopeRaw, fingerprint)
+		if err := rsa.VerifyPSS(publicKey, crypto.SHA256, digest, signature, nil); err != nil {
+			return nil, fmt.Errorf("signature verification failed: %w", err)
+		}
+		lc.publicKey = publicKey
+		return &StoredLicense{
+			Version:           2,
+			Envelope:          envelopeRaw,
+			SigningKeyID:      envelope.SigningKeyID,
+			Serial:            envelope.Serial,
+			Signature:         signature,
+			PublicKey:         publicKeyDER,
+			DeviceFingerprint: fingerprint,
+			ExpiresAt:         resp.ExpiresAt,
+		}, nil
+	}
+	// Not a v2 envelope: legacy v1 format.
+	if !lc.config.AllowLegacyLicenseFormat {
+		return nil, fmt.Errorf("legacy license format rejected; re-activate against a 0.2.0 server (or set AllowLegacyLicenseFormat for migration)")
+	}
+	lc.logf("warning: accepting legacy v1 license format; re-activate to upgrade")
+	nonce, err := hex.DecodeString(strings.TrimSpace(resp.Nonce))
+	if err != nil || len(nonce) == 0 {
+		return nil, fmt.Errorf("legacy activation payload missing nonce")
+	}
+	combined := append(append([]byte(nil), envelopeRaw...), []byte(strings.TrimSpace(fingerprint))...)
 	combinedHash := sha256.Sum256(combined)
 	if err := rsa.VerifyPSS(publicKey, crypto.SHA256, combinedHash[:], signature, nil); err != nil {
 		return nil, fmt.Errorf("signature verification failed: %w", err)
 	}
 	lc.publicKey = publicKey
-	storedLicense := &StoredLicense{
-		EncryptedData:     encryptedData,
+	return &StoredLicense{
+		Version:           1,
+		EncryptedData:     envelopeRaw,
 		Nonce:             nonce,
 		Signature:         signature,
-		PublicKey:         publicKeyBlock.Bytes,
+		PublicKey:         publicKeyDER,
 		DeviceFingerprint: fingerprint,
 		ExpiresAt:         resp.ExpiresAt,
-	}
-	return storedLicense, nil
+	}, nil
 }
 
 func (lc *Client) loadStoredLicense(raw []byte) (*StoredLicense, error) {
@@ -1059,20 +1176,38 @@ func (lc *Client) validateStoredLicenseSignature(stored *StoredLicense) error {
 	if stored == nil {
 		return fmt.Errorf("stored license missing")
 	}
-	publicKeyInterface, err := x509.ParsePKIXPublicKey(stored.PublicKey)
-	if err != nil {
-		return fmt.Errorf("failed to parse public key: %w", err)
-	}
-	publicKey, ok := publicKeyInterface.(*rsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("invalid public key type")
-	}
 	if err := lc.requireTrustedSigningKey(stored.PublicKey); err != nil {
 		return err
 	}
+	publicKey, err := parseRSAPublicDER(stored.PublicKey)
+	if err != nil {
+		return err
+	}
 	lc.publicKey = publicKey
-	// Verify the fingerprint-bound signature format.
-	combined := append(stored.EncryptedData, []byte(strings.TrimSpace(stored.DeviceFingerprint))...)
+	if len(stored.Envelope) > 0 {
+		envelope, err := licensingcrypto.ParseDeviceEnvelope(stored.Envelope)
+		if err != nil {
+			return fmt.Errorf("stored license envelope invalid: %w", err)
+		}
+		if envelope.Fingerprint != stored.DeviceFingerprint {
+			return fmt.Errorf("stored license fingerprint mismatch - license may be tampered")
+		}
+		if envelope.SigningKeyID != stored.SigningKeyID || envelope.Serial != stored.Serial {
+			return fmt.Errorf("stored license metadata mismatch - license may be tampered")
+		}
+		if envelope.SigningKeyID != licensingcrypto.SigningKeyIDFromDER(stored.PublicKey) {
+			return fmt.Errorf("stored license signing key mismatch")
+		}
+		digest := licensingcrypto.LicenseEnvelopeDigest(stored.Envelope, stored.DeviceFingerprint)
+		if err := rsa.VerifyPSS(publicKey, crypto.SHA256, digest, stored.Signature, nil); err != nil {
+			return fmt.Errorf("signature verification failed - license may be tampered: %w", err)
+		}
+		return nil
+	}
+	if !lc.config.AllowLegacyLicenseFormat {
+		return fmt.Errorf("legacy license format rejected; re-activate against a 0.2.0 server (or set AllowLegacyLicenseFormat for migration)")
+	}
+	combined := append(append([]byte(nil), stored.EncryptedData...), []byte(strings.TrimSpace(stored.DeviceFingerprint))...)
 	combinedHash := sha256.Sum256(combined)
 	if err := rsa.VerifyPSS(publicKey, crypto.SHA256, combinedHash[:], stored.Signature, nil); err != nil {
 		return fmt.Errorf("signature verification failed - license may be tampered: %w", err)
@@ -1174,8 +1309,11 @@ func (lc *Client) refreshLicenseFromServer(ctx context.Context, stored *StoredLi
 	if lc.productID != "" && freshData.ProductID != lc.productID {
 		return nil, nil, fmt.Errorf("refreshed license product does not match configured product")
 	}
-	fmt.Println("🔄 License refreshed from server")
-	if err := lc.writeLicenseFile(updated); err != nil {
+	if updated.Serial < stored.Serial {
+		return nil, nil, fmt.Errorf("refreshed license serial rollback rejected")
+	}
+	lc.logf("license refreshed from server")
+	if err := lc.writeLicenseFile(updated, freshData); err != nil {
 		return nil, nil, err
 	}
 	return updated, freshData, nil
@@ -1196,25 +1334,38 @@ func normalizeClientCheckMode(value string) string {
 	}
 }
 
-func (lc *Client) enforceRemoteSchedule(ctx context.Context, stored *StoredLicense, license *LicenseData) (*LicenseData, error) {
+// enforceRemoteSchedule decides whether a server check is due. Server
+// check modes are capped by MaxCheckInterval so revocation latency is
+// bounded even for yearly/none policies (none is honored only with
+// AllowNoCheckMode). When the server is unavailable, cached use is
+// allowed only within MaxOfflineGrace of the last successful check,
+// measured against effective (watermark) time. Server rejection
+// always fails closed.
+func (lc *Client) enforceRemoteSchedule(ctx context.Context, stored *StoredLicense, license *LicenseData, effectiveNow time.Time) (*LicenseData, error) {
 	if license == nil {
 		return nil, fmt.Errorf("license payload missing")
 	}
 	mode := normalizeClientCheckMode(license.CheckMode)
-	if mode == checkModeNone {
+	if mode == checkModeNone && lc.config.AllowNoCheckMode {
 		return license, nil
 	}
-	now := time.Now()
+	lastCheck := license.LastCheckAt
+	if lastCheck.IsZero() || license.LastActivatedAt.After(lastCheck) {
+		lastCheck = license.LastActivatedAt
+	}
 	due := false
-	switch mode {
-	case checkModeEachRun:
+	switch {
+	case mode == checkModeEachRun:
 		due = true
-	default:
-		if license.NextCheckAt.IsZero() {
-			due = false
-		} else if !now.Before(license.NextCheckAt) {
-			due = true
-		}
+	case lastCheck.IsZero():
+		due = true
+	case !effectiveNow.Before(lastCheck.Add(lc.config.MaxCheckInterval)):
+		due = true
+	case !license.NextCheckAt.IsZero() && !effectiveNow.Before(license.NextCheckAt):
+		due = true
+	case license.NextCheckAt.IsZero() && mode != checkModeCustom:
+		// Monthly/yearly with no next-check must not mean "never".
+		due = !effectiveNow.Before(lastCheck.Add(lc.config.MaxCheckInterval))
 	}
 	if !due {
 		return license, nil
@@ -1222,14 +1373,10 @@ func (lc *Client) enforceRemoteSchedule(ctx context.Context, stored *StoredLicen
 	_, refreshed, err := lc.refreshLicenseFromServer(ctx, stored, license)
 	if err != nil {
 		if errors.Is(err, ErrServerUnavailable) {
-			lastCheck := license.LastCheckAt
-			if lastCheck.IsZero() || license.LastActivatedAt.After(lastCheck) {
-				lastCheck = license.LastActivatedAt
-			}
-			if lastCheck.IsZero() || now.Sub(lastCheck) > lc.config.MaxOfflineGrace {
+			if lastCheck.IsZero() || effectiveNow.Sub(lastCheck) > lc.config.MaxOfflineGrace {
 				return nil, fmt.Errorf("online license check required after offline grace period: %w", err)
 			}
-			fmt.Println("⚠️  License server unavailable — continuing with cached license")
+			lc.logf("license server unavailable; continuing with cached license within offline grace")
 			return license, nil
 		}
 		return nil, err
@@ -1247,7 +1394,10 @@ func (lc *Client) ensureLicenseFileSecure(info os.FileInfo) error {
 	return nil
 }
 
-// Verify loads, decrypts, and validates the stored license file.
+// Verify loads, decrypts, and validates the stored license file,
+// enforcing signature, device binding, authenticated anti-rollback
+// state (serial + clock watermark), expiry/revocation against
+// effective time, and the capped server-check schedule.
 func (lc *Client) Verify() (*LicenseData, error) {
 	info, err := os.Stat(lc.licensePath)
 	if err != nil {
@@ -1259,30 +1409,30 @@ func (lc *Client) Verify() (*LicenseData, error) {
 	if err := lc.ensureLicenseFileSecure(info); err != nil {
 		return nil, err
 	}
-
 	licenseJSON, err := os.ReadFile(lc.licensePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read license file: %w", err)
 	}
-
 	storedLicense, err := lc.loadStoredLicense(licenseJSON)
 	if err != nil {
 		return nil, err
 	}
-
-	currentFingerprint, err := lc.generateDeviceFingerprint()
+	provider, err := newDeviceKeyProvider(lc.config)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate current fingerprint: %w", err)
+		return nil, fmt.Errorf("failed to prepare device key: %w", err)
 	}
-
+	defer closeDeviceKeyProvider(provider)
+	currentFingerprint := deviceFingerprintFromProvider(provider)
 	if storedLicense.DeviceFingerprint != currentFingerprint {
 		return nil, fmt.Errorf("device fingerprint mismatch - license is tied to different device")
 	}
-
-	if err := lc.verifyStoredChecksum(currentFingerprint, licenseJSON); err != nil {
+	effectiveNow, _, err := lc.verifyLicenseState(provider, storedLicense, licenseJSON)
+	if err != nil {
 		if errors.Is(err, errChecksumMissing) {
-			fmt.Println("⚠️  License checksum missing — revalidating with server...")
-			recovered, _, recErr := lc.refreshLicenseFromServer(context.Background(), storedLicense, nil)
+			// Missing state is recoverable only by a fresh server-issued
+			// license (device-proof refresh); never by local acceptance.
+			lc.logf("license state missing; revalidating with server")
+			recovered, recoveredData, recErr := lc.refreshLicenseFromServer(context.Background(), storedLicense, nil)
 			if recErr != nil {
 				return nil, recErr
 			}
@@ -1291,21 +1441,15 @@ func (lc *Client) Verify() (*LicenseData, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to read refreshed license file: %w", err)
 			}
-			if err := lc.verifyStoredChecksum(currentFingerprint, licenseJSON); err != nil {
-				return nil, err
-			}
-			storedLicense, err = lc.loadStoredLicense(licenseJSON)
+			effectiveNow, _, err = lc.verifyLicenseState(provider, storedLicense, licenseJSON)
 			if err != nil {
 				return nil, err
 			}
-			if storedLicense.DeviceFingerprint != currentFingerprint {
-				return nil, fmt.Errorf("device fingerprint mismatch after server verification")
-			}
+			_ = recoveredData
 		} else {
 			return nil, err
 		}
 	}
-
 	licenseData, err := lc.decryptLicense(storedLicense)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt license: %w", err)
@@ -1316,12 +1460,21 @@ func (lc *Client) Verify() (*LicenseData, error) {
 	if lc.productID != "" && licenseData.ProductID != lc.productID {
 		return nil, fmt.Errorf("license product does not match configured product")
 	}
-	licenseData, err = lc.enforceRemoteSchedule(context.Background(), storedLicense, licenseData)
+	licenseData, err = lc.enforceRemoteSchedule(context.Background(), storedLicense, licenseData, effectiveNow)
 	if err != nil {
 		return nil, err
 	}
-
-	if !time.Now().Before(licenseData.ExpiresAt) {
+	// Recompute effective time after a possible refresh.
+	if refreshedJSON, readErr := os.ReadFile(lc.licensePath); readErr == nil {
+		if refreshedStored, loadErr := lc.loadStoredLicense(refreshedJSON); loadErr == nil {
+			if eff, _, stateErr := lc.verifyLicenseState(provider, refreshedStored, refreshedJSON); stateErr == nil && eff.After(effectiveNow) {
+				effectiveNow = eff
+			}
+			storedLicense = refreshedStored
+			licenseJSON = refreshedJSON
+		}
+	}
+	if !effectiveNow.Before(licenseData.ExpiresAt) {
 		return nil, fmt.Errorf("license expired on %s", licenseData.ExpiresAt.Format("2006-01-02"))
 	}
 	if licenseData.IsRevoked {
@@ -1331,7 +1484,8 @@ func (lc *Client) Verify() (*LicenseData, error) {
 		}
 		return nil, fmt.Errorf("license revoked: %s", reason)
 	}
-
+	// Advance the watermark on successful verification.
+	_ = lc.persistLicenseState(provider, storedLicense, licenseData, licenseJSON)
 	return licenseData, nil
 }
 
@@ -1394,38 +1548,38 @@ func (lc *Client) checkTrialEligibilityWithFingerprint(productID, fingerprint st
 }
 
 // RequestTrial requests a trial license for the current device.
-// This will fail if the device has already used a trial.
+// planID and trialDays are deprecated and ignored: the server-side
+// trial plan controls duration, features and device count. This will
+// fail if a trial has already been used for the product.
 func (lc *Client) RequestTrial(email, productID, planID string, trialDays int) (*LicenseData, error) {
-	fmt.Println("\n🔐 Starting trial activation...")
+	_ = planID
+	_ = trialDays
+	lc.logf("starting trial activation")
 	email = strings.TrimSpace(email)
-
+	productID = strings.TrimSpace(productID)
+	if productID == "" {
+		productID = lc.productID
+	}
+	if productID == "" {
+		return nil, fmt.Errorf("product ID is required for a trial")
+	}
 	keyProvider, err := newDeviceKeyProvider(lc.config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare device key: %w", err)
 	}
 	defer closeDeviceKeyProvider(keyProvider)
-
-	fmt.Println("🔍 Preparing device proof identity...")
 	fingerprint := deviceFingerprintFromProvider(keyProvider)
-	fmt.Printf("   Device ID: %s...\n", truncateFingerprint(fingerprint))
-
-	// Check eligibility first
-	fmt.Println("📋 Checking trial eligibility...")
 	eligibility, err := lc.checkTrialEligibilityWithFingerprint(productID, fingerprint)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check trial eligibility: %w", err)
 	}
-
 	if !eligibility.Eligible {
 		return nil, fmt.Errorf("trial not available: %s", eligibility.Message)
 	}
-
 	trialReq := TrialRequest{
 		Email:             email,
 		DeviceFingerprint: fingerprint,
 		ProductID:         productID,
-		PlanID:            planID,
-		TrialDays:         trialDays,
 	}
 	trialActivationReq := ActivationRequest{
 		Email:             email,
@@ -1441,13 +1595,10 @@ func (lc *Client) RequestTrial(email, productID, planID string, trialDays int) (
 		return nil, fmt.Errorf("failed to build device proof: %w", err)
 	}
 	trialReq.DeviceProof = proof
-
 	reqBody, err := json.Marshal(trialReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal trial request: %w", err)
 	}
-
-	fmt.Println("📡 Contacting license server for trial...")
 	req, err := http.NewRequest(http.MethodPost, lc.apiURL("/api/trial"), bytes.NewBuffer(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to build request: %w", err)
@@ -1456,18 +1607,15 @@ func (lc *Client) RequestTrial(email, productID, planID string, trialDays int) (
 	req.Header.Set("User-Agent", lc.userAgent())
 	req.Header.Set("X-App-Version", lc.config.AppVersion)
 	req.Header.Set(headerFingerprint, fingerprint)
-
 	resp, err := lc.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to contact license server: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrServerUnavailable, err)
 	}
 	defer resp.Body.Close()
-
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read server response: %w", err)
 	}
-
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= 300 {
 		var errPayload map[string]string
 		if json.Unmarshal(body, &errPayload) == nil {
@@ -1477,40 +1625,33 @@ func (lc *Client) RequestTrial(email, productID, planID string, trialDays int) (
 		}
 		return nil, fmt.Errorf("trial activation failed: %s", resp.Status)
 	}
-
-	var activationResp ActivationResponse
-	if err := json.Unmarshal(body, &activationResp); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	var trialResp struct {
+		Success     bool                `json:"success"`
+		Message     string              `json:"message"`
+		AlreadyUsed bool                `json:"already_used"`
+		Activation  *ActivationResponse `json:"activation,omitempty"`
 	}
-
-	if !activationResp.Success {
-		return nil, fmt.Errorf("trial activation failed: %s", activationResp.Message)
+	if err := json.Unmarshal(body, &trialResp); err != nil {
+		return nil, fmt.Errorf("failed to decode trial response: %w", err)
 	}
-	if activationResp.EncryptedLicense == "" || activationResp.Nonce == "" || activationResp.Signature == "" || activationResp.PublicKey == "" {
-		return nil, fmt.Errorf("trial payload missing cryptographic material")
+	if !trialResp.Success || trialResp.Activation == nil {
+		if trialResp.AlreadyUsed {
+			return nil, fmt.Errorf("trial already used for this product")
+		}
+		return nil, fmt.Errorf("trial activation failed: %s", trialResp.Message)
 	}
-
-	fmt.Println("✓ Trial license validated by server")
-
-	fmt.Println("🔑 Parsing server public key...")
-	fmt.Println("✍️  Verifying signature...")
-	storedLicense, err := lc.buildStoredLicenseFromResponse(&activationResp, fingerprint)
+	storedLicense, err := lc.buildStoredLicenseFromResponse(trialResp.Activation, fingerprint)
 	if err != nil {
-		return nil, err
-	}
-	fmt.Println("✓ Signature verified")
-
-	fmt.Println("💾 Saving trial license file...")
-	if err := lc.writeLicenseFile(storedLicense); err != nil {
 		return nil, err
 	}
 	licenseData, err := lc.decryptLicense(storedLicense)
 	if err != nil {
 		return nil, err
 	}
-
-	fmt.Printf("✓ Trial license saved to: %s\n", lc.licensePath)
-	fmt.Printf("✓ Trial expires: %s\n", licenseData.TrialExpiresAt.Format("2006-01-02"))
+	if err := lc.writeLicenseFile(storedLicense, licenseData); err != nil {
+		return nil, err
+	}
+	lc.logf("trial license saved; expires %s", licenseData.ExpiresAt.Format("2006-01-02"))
 	return licenseData, nil
 }
 
@@ -1530,85 +1671,134 @@ func (lc *Client) CurrentDeviceIdentity() (*DeviceIdentity, error) {
 	return lc.deviceIdentityFromProvider(keyProvider), nil
 }
 
+// decryptLicense opens the device-sealed envelope with the enrolled
+// device key. Only this device can decrypt it; tampering with the
+// envelope, fingerprint, or header fails AEAD/signature checks.
 func (lc *Client) decryptLicense(stored *StoredLicense) (*LicenseData, error) {
 	if stored == nil {
 		return nil, fmt.Errorf("stored license missing")
 	}
-	transportKey, err := lc.deriveTransportKey(stored.DeviceFingerprint, stored.Nonce)
-	if err != nil {
-		return nil, err
-	}
-	block, err := aes.NewCipher(transportKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cipher: %w", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create GCM: %w", err)
-	}
-	decryptedPackage, err := gcm.Open(nil, stored.Nonce, stored.EncryptedData, nil)
-	if err != nil {
-		return nil, fmt.Errorf("decryption failed: %w", err)
+	var decryptedPackage []byte
+	if len(stored.Envelope) > 0 {
+		provider, err := newDeviceKeyProvider(lc.config)
+		if err != nil {
+			return nil, fmt.Errorf("failed to prepare device key: %w", err)
+		}
+		defer closeDeviceKeyProvider(provider)
+		if deviceFingerprintFromProvider(provider) != stored.DeviceFingerprint {
+			return nil, fmt.Errorf("device key does not match stored license fingerprint")
+		}
+		envelope, err := licensingcrypto.ParseDeviceEnvelope(stored.Envelope)
+		if err != nil {
+			return nil, err
+		}
+		decryptedPackage, err = openDeviceEnvelope(provider, envelope)
+		if err != nil {
+			return nil, fmt.Errorf("decryption failed: %w", err)
+		}
+	} else {
+		if !lc.config.AllowLegacyLicenseFormat {
+			return nil, fmt.Errorf("legacy license format rejected; re-activate against a 0.2.0 server")
+		}
+		transportKey, err := legacyDeriveTransportKey(stored.DeviceFingerprint, stored.Nonce)
+		if err != nil {
+			return nil, err
+		}
+		block, err := aes.NewCipher(transportKey)
+		if err != nil {
+			return nil, err
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
+		decryptedPackage, err = gcm.Open(nil, stored.Nonce, stored.EncryptedData, nil)
+		if err != nil {
+			return nil, fmt.Errorf("decryption failed: %w", err)
+		}
 	}
 	if len(decryptedPackage) < 32 {
 		return nil, fmt.Errorf("decrypted payload too small")
 	}
 	sessionKey := append([]byte(nil), decryptedPackage[:32]...)
 	licenseJSON := decryptedPackage[32:]
-	var licenseData LicenseData
-	if err := json.Unmarshal(licenseJSON, &licenseData); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal license: %w", err)
+	licenseData, err := parseLicensePayload(licenseJSON)
+	if err != nil {
+		return nil, err
 	}
-
-	// Backwards-compatibility: some server payloads embed device info under
-	// entitlements.restrictions.device. If the top-level device fields are
-	// missing, try to hydrate them from the entitlements restrictions.
-	var raw map[string]interface{}
-	if err := json.Unmarshal(licenseJSON, &raw); err == nil {
-		if ent, ok := raw["entitlements"].(map[string]interface{}); ok {
-			if res, ok := ent["restrictions"].(map[string]interface{}); ok {
-				if dev, ok := res["device"].(map[string]interface{}); ok {
-					if md, ok := dev["max_devices"].(float64); ok {
-						licenseData.MaxDevices = int(md)
-					}
-					if dc, ok := dev["device_count"].(float64); ok {
-						licenseData.DeviceCount = int(dc)
-					}
-					if devices, ok := dev["devices"].([]interface{}); ok {
-						var newDevices []LicenseDevice
-						for _, d := range devices {
-							if dm, ok := d.(map[string]interface{}); ok {
-								b, _ := json.Marshal(dm)
-								var ld LicenseDevice
-								if err := json.Unmarshal(b, &ld); err == nil {
-									newDevices = append(newDevices, ld)
-								}
-							}
-						}
-						if len(newDevices) > 0 {
-							licenseData.Devices = newDevices
-						}
-					}
-				}
-			}
+	if licenseData.ID == "" || licenseData.ClientID == "" || licenseData.LicenseKey == "" || licenseData.ExpiresAt.IsZero() {
+		return nil, fmt.Errorf("license payload missing required fields")
+	}
+	if len(stored.Envelope) > 0 {
+		if licenseData.EnvelopeSerial != 0 && licenseData.EnvelopeSerial != stored.Serial {
+			return nil, fmt.Errorf("license payload serial mismatch")
+		}
+		if licenseData.SigningKeyID != "" && licenseData.SigningKeyID != stored.SigningKeyID {
+			return nil, fmt.Errorf("license payload signing key mismatch")
 		}
 	}
-
-	// If entitlements contain only duplicate plan information, omit them for parity with
-	// the committed license fixture which keeps plan info at top-level.
-	if licenseData.Entitlements != nil {
-		ent := licenseData.Entitlements
-		if ent.PlanSlug == licenseData.PlanSlug && ent.ProductID == "" && ent.ProductSlug == "" && ent.PlanID == "" && (ent.Features == nil || len(ent.Features) == 0) {
-			licenseData.Entitlements = nil
-		}
-	}
-
 	licenseData.DeviceFingerprint = stored.DeviceFingerprint
 	lc.bindSessionKey(sessionKey, stored.DeviceFingerprint, licenseData.LicenseKey)
-	return &licenseData, nil
+	return licenseData, nil
 }
 
-func (lc *Client) deriveTransportKey(fingerprint string, nonce []byte) ([]byte, error) {
+// openDeviceEnvelope decrypts with whichever device key type is enrolled.
+func openDeviceEnvelope(provider deviceKeyProvider, envelope *licensingcrypto.DeviceEnvelope) ([]byte, error) {
+	if ed, ok := provider.(ed25519DeviceKeyProvider); ok {
+		return envelope.OpenWithEd25519DeviceKey(ed.Ed25519PrivateKey())
+	}
+	if rsaProvider, ok := provider.(interface {
+		DecryptOAEP([]byte) ([]byte, error)
+	}); ok {
+		return envelope.OpenWithRSADeviceKey(rsaProvider.DecryptOAEP)
+	}
+	return nil, fmt.Errorf("device key provider cannot decrypt license envelopes")
+}
+
+// parseLicensePayload decodes the signed payload. Devices arrive as a
+// map keyed by fingerprint (only this device is included by 0.2.0
+// servers); legacy payloads may use a list.
+func parseLicensePayload(licenseJSON []byte) (*LicenseData, error) {
+	type payloadAlias LicenseData
+	var raw struct {
+		payloadAlias
+		Devices            json.RawMessage `json:"devices"`
+		CheckIntervalSecs  int64           `json:"check_interval_secs"`
+		CheckIntervalSecs2 int64           `json:"check_interval_seconds"`
+	}
+	if err := json.Unmarshal(licenseJSON, &raw); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal license: %w", err)
+	}
+	data := LicenseData(raw.payloadAlias)
+	if raw.CheckIntervalSecs != 0 {
+		data.CheckIntervalSecs = raw.CheckIntervalSecs
+	} else if raw.CheckIntervalSecs2 != 0 {
+		data.CheckIntervalSecs = raw.CheckIntervalSecs2
+	}
+	if len(raw.Devices) > 0 {
+		var deviceMap map[string]LicenseDevice
+		if err := json.Unmarshal(raw.Devices, &deviceMap); err == nil {
+			for fingerprint, device := range deviceMap {
+				if device.Fingerprint == "" {
+					device.Fingerprint = fingerprint
+				}
+				data.Devices = append(data.Devices, device)
+			}
+		} else {
+			var deviceList []LicenseDevice
+			if err := json.Unmarshal(raw.Devices, &deviceList); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal license devices: %w", err)
+			}
+			data.Devices = deviceList
+		}
+	}
+	return &data, nil
+}
+
+// legacyDeriveTransportKey is the pre-0.2.0 key derivation from public
+// fingerprint+nonce. It is retained only behind
+// AllowLegacyLicenseFormat for migration; it provides no confidentiality.
+func legacyDeriveTransportKey(fingerprint string, nonce []byte) ([]byte, error) {
 	if fingerprint == "" {
 		return nil, fmt.Errorf("device fingerprint missing")
 	}
@@ -1673,18 +1863,20 @@ func truncateFingerprint(fp string) string {
 	return fp[:16]
 }
 
-func nextCustomWait(license *LicenseData) time.Duration {
+func (lc *Client) nextCheckWait(license *LicenseData) time.Duration {
+	wait := defaultCustomWait
 	if license != nil && !license.NextCheckAt.IsZero() {
-		if wait := time.Until(license.NextCheckAt); wait > 0 {
-			return wait
-		}
+		wait = time.Until(license.NextCheckAt)
+	} else if license != nil && license.CheckIntervalSecs > 0 {
+		wait = time.Duration(license.CheckIntervalSecs) * time.Second
 	}
-	if license != nil {
-		if secs := time.Duration(license.CheckIntervalSecs) * time.Second; secs > 0 {
-			return secs
-		}
+	if wait < time.Minute {
+		wait = time.Minute
 	}
-	return defaultCustomWait
+	if wait > lc.config.MaxCheckInterval {
+		wait = lc.config.MaxCheckInterval
+	}
+	return wait
 }
 
 func (lc *Client) RunBackgroundVerification(ctx context.Context, initial *LicenseData, logf func(string, ...interface{}), onUpdate func(*LicenseData)) error {
@@ -1694,7 +1886,7 @@ func (lc *Client) RunBackgroundVerification(ctx context.Context, initial *Licens
 	if initial == nil {
 		return fmt.Errorf("initial license data required")
 	}
-	if normalizeClientCheckMode(initial.CheckMode) != checkModeCustom {
+	if normalizeClientCheckMode(initial.CheckMode) == checkModeNone && lc.config.AllowNoCheckMode {
 		return nil
 	}
 	if ctx == nil {
@@ -1705,7 +1897,7 @@ func (lc *Client) RunBackgroundVerification(ctx context.Context, initial *Licens
 	for {
 		wait := waitOverride
 		if wait <= 0 {
-			wait = nextCustomWait(current)
+			wait = lc.nextCheckWait(current)
 		}
 		timer := time.NewTimer(wait)
 		select {

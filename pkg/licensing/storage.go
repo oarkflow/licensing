@@ -2,7 +2,6 @@ package licensing
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -296,12 +295,45 @@ type SigningKey struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// Admin role values persisted on AdminUser.Role (0.2.0). They mirror
+// pkg/auth roles; storage keeps them as plain strings so the storage
+// layer does not depend on the auth package. Empty/unknown roles fail
+// closed at authorization time; storage defaults a missing role to
+// AdminRoleAdmin on create and preserves the stored role on update
+// when the caller leaves it empty.
+const (
+	AdminRoleSuperadmin = "superadmin"
+	AdminRoleAdmin      = "admin"
+	AdminRoleBilling    = "billing"
+	AdminRoleSupport    = "support"
+	AdminRoleReadOnly   = "readonly"
+)
+
+// normalizeAdminRole canonicalizes a role string; "" means unknown.
+func normalizeAdminRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case AdminRoleSuperadmin:
+		return AdminRoleSuperadmin
+	case AdminRoleAdmin, "manager":
+		return AdminRoleAdmin
+	case AdminRoleBilling:
+		return AdminRoleBilling
+	case AdminRoleSupport:
+		return AdminRoleSupport
+	case AdminRoleReadOnly, "read-only", "read_only":
+		return AdminRoleReadOnly
+	}
+	return ""
+}
+
 type AdminUser struct {
-	ID           string    `json:"id"`
-	Username     string    `json:"username"`
-	PasswordHash []byte    `json:"password_hash"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID           string `json:"id"`
+	Username     string `json:"username"`
+	PasswordHash []byte `json:"password_hash"`
+	// Role is the persisted RBAC role (see AdminRole* constants).
+	Role      string    `json:"role,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type APIKeyRecord struct {
@@ -406,6 +438,21 @@ type InMemoryStorage struct {
 	billingApprovals              map[string]*BillingApprovalRequest
 	billingWebhooks               map[string]*BillingWebhookEvent
 	billingWebhooksByProvider     map[string]string
+	schedulerLeases               map[string]schedulerLease
+	invoiceClaims                 map[string]invoiceClaim
+	emailVerificationTokens       map[string]*EmailVerificationToken // key: token hash
+	idempotencyRecords            map[string]*IdempotencyRecord      // key: scope + "\x00" + key
+	manifestSerial                uint64
+}
+
+type schedulerLease struct {
+	owner     string
+	expiresAt time.Time
+}
+
+type invoiceClaim struct {
+	token     string
+	expiresAt time.Time
 }
 
 func NewInMemoryStorage() *InMemoryStorage {
@@ -461,17 +508,29 @@ func NewInMemoryStorage() *InMemoryStorage {
 		billingApprovals:              make(map[string]*BillingApprovalRequest),
 		billingWebhooks:               make(map[string]*BillingWebhookEvent),
 		billingWebhooksByProvider:     make(map[string]string),
+		schedulerLeases:               make(map[string]schedulerLease),
+		invoiceClaims:                 make(map[string]invoiceClaim),
+		emailVerificationTokens:       make(map[string]*EmailVerificationToken),
+		idempotencyRecords:            make(map[string]*IdempotencyRecord),
 		signingKeys:                   make(map[string]*SigningKey),
 		activeSigningKeyID:            "",
 	}
 }
 
 type storageSnapshot struct {
-	Clients                 map[string]*Client                   `json:"clients"`
-	Licenses                map[string]*License                  `json:"licenses"`
+	Clients                 map[string]*snapshotClient           `json:"clients"`
+	Licenses                map[string]*snapshotLicense          `json:"licenses"`
 	Activations             map[string][]*ActivationRecord       `json:"activations"`
 	AdminUsers              map[string]*AdminUser                `json:"admin_users"`
 	APIKeys                 map[string]*APIKeyRecord             `json:"api_keys"`
+	Products                map[string]*Product                  `json:"products,omitempty"`
+	Plans                   map[string]*Plan                     `json:"plans,omitempty"`
+	Features                map[string]*Feature                  `json:"features,omitempty"`
+	FeatureScopes           map[string]*FeatureScope             `json:"feature_scopes,omitempty"`
+	PlanFeatures            map[string]*PlanFeature              `json:"plan_features,omitempty"`
+	DeviceTrials            map[string]*DeviceTrial              `json:"device_trials,omitempty"`
+	OfflineTokens           map[string]*OfflineValidationToken   `json:"offline_tokens,omitempty"`
+	OfflineLogs             map[string][]*OfflineValidationLog   `json:"offline_logs,omitempty"`
 	EmailProviders          map[string]*email.EmailProvider      `json:"email_providers,omitempty"`
 	EmailTemplates          map[string]*email.EmailTemplate      `json:"email_templates,omitempty"`
 	EmailRoutes             map[string]*email.EmailTemplateRoute `json:"email_routes,omitempty"`
@@ -482,13 +541,16 @@ type storageSnapshot struct {
 	Subscriptions           map[string]*Subscription             `json:"subscriptions,omitempty"`
 	Coupons                 map[string]*CouponCode               `json:"coupons,omitempty"`
 	CouponRedemptions       map[string]*CouponRedemption         `json:"coupon_redemptions,omitempty"`
-	DeviceReplacementTokens map[string]*DeviceReplacementToken   `json:"device_replacement_tokens,omitempty"`
+	DeviceReplacementTokens map[string]*snapshotReplacementToken `json:"device_replacement_tokens,omitempty"`
 	PaymentGateways         map[string]*PaymentGatewayConfig     `json:"payment_gateways,omitempty"`
 	PaymentMethods          map[string]*PaymentMethod            `json:"payment_methods,omitempty"`
 	BillingInvoices         map[string]*BillingInvoice           `json:"billing_invoices,omitempty"`
 	PaymentAttempts         map[string]*PaymentAttempt           `json:"payment_attempts,omitempty"`
 	BillingApprovals        map[string]*BillingApprovalRequest   `json:"billing_approvals,omitempty"`
 	BillingWebhooks         map[string]*BillingWebhookEvent      `json:"billing_webhooks,omitempty"`
+	EmailVerificationTokens map[string]*EmailVerificationToken   `json:"email_verification_tokens,omitempty"`
+	IdempotencyRecords      map[string]*IdempotencyRecord        `json:"idempotency_records,omitempty"`
+	ManifestSerial          uint64                               `json:"manifest_serial,omitempty"`
 }
 
 func (s *InMemoryStorage) SaveClient(_ context.Context, client *Client) error {
@@ -593,9 +655,10 @@ func (s *InMemoryStorage) ListClients(_ context.Context) ([]*Client, error) {
 }
 
 func (s *InMemoryStorage) SaveLicense(_ context.Context, license *License) error {
-	if license == nil {
-		return fmt.Errorf("license is nil")
+	if err := validateLicenseForWrite(license); err != nil {
+		return err
 	}
+	license.Version = 1
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.licenses[license.ID]; exists {
@@ -613,8 +676,8 @@ func (s *InMemoryStorage) SaveLicense(_ context.Context, license *License) error
 }
 
 func (s *InMemoryStorage) UpdateLicense(_ context.Context, license *License) error {
-	if license == nil {
-		return fmt.Errorf("license is nil")
+	if err := validateLicenseForWrite(license); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -622,6 +685,10 @@ func (s *InMemoryStorage) UpdateLicense(_ context.Context, license *License) err
 	if !exists {
 		return errLicenseMissing
 	}
+	if license.Version > 0 && license.Version != current.Version {
+		return ErrVersionConflict
+	}
+	license.Version = current.Version + 1
 	oldKey := normalizeLicenseKey(current.LicenseKey)
 	newKey := normalizeLicenseKey(license.LicenseKey)
 	if oldKey != newKey {
@@ -704,6 +771,14 @@ func (s *InMemoryStorage) CreateAdminUser(_ context.Context, user *AdminUser) er
 		return errUserExists
 	}
 	clone := cloneAdminUser(user)
+	clone.Role = normalizeAdminRole(clone.Role)
+	if clone.Role == "" {
+		if strings.TrimSpace(user.Role) != "" {
+			return fmt.Errorf("unknown admin role %q", user.Role)
+		}
+		clone.Role = AdminRoleAdmin
+	}
+	user.Role = clone.Role
 	s.adminUsers[user.ID] = clone
 	s.adminByName[username] = user.ID
 	return nil
@@ -727,8 +802,22 @@ func (s *InMemoryStorage) UpdateAdminUser(_ context.Context, user *AdminUser) er
 	if existingID, taken := s.adminByName[newKey]; taken && existingID != user.ID {
 		return errUserExists
 	}
+	clone := cloneAdminUser(user)
+	clone.Role = normalizeAdminRole(clone.Role)
+	if clone.Role == "" {
+		if strings.TrimSpace(user.Role) != "" {
+			return fmt.Errorf("unknown admin role %q", user.Role)
+		}
+		// Empty role on update preserves the stored role; it must never
+		// silently downgrade (or upgrade) an account.
+		clone.Role = normalizeAdminRole(oldUser.Role)
+		if clone.Role == "" {
+			clone.Role = AdminRoleAdmin
+		}
+	}
+	user.Role = clone.Role
 	delete(s.adminByName, oldKey)
-	s.adminUsers[user.ID] = cloneAdminUser(user)
+	s.adminUsers[user.ID] = clone
 	s.adminByName[newKey] = user.ID
 	return nil
 }
@@ -1281,6 +1370,13 @@ func (s *InMemoryStorage) SaveDeviceTrial(_ context.Context, trial *DeviceTrial)
 	if _, exists := s.deviceTrials[trial.DeviceFingerprint]; exists {
 		return errDeviceTrialExists
 	}
+	if trial.ProductID != "" && normalizeEmail(trial.Email) != "" {
+		for _, existing := range s.deviceTrials {
+			if existing.ProductID == trial.ProductID && normalizeEmail(existing.Email) == normalizeEmail(trial.Email) {
+				return errDeviceTrialExists
+			}
+		}
+	}
 	s.deviceTrials[trial.DeviceFingerprint] = cloneDeviceTrial(trial)
 	return nil
 }
@@ -1605,6 +1701,7 @@ func (s *InMemoryStorage) SaveSubscription(_ context.Context, sub *Subscription)
 		return errSubscriptionExists
 	}
 	now := time.Now()
+	sub.Version = 1
 	clone := cloneSubscription(sub)
 	if clone.CreatedAt.IsZero() {
 		clone.CreatedAt = now
@@ -1628,6 +1725,10 @@ func (s *InMemoryStorage) UpdateSubscription(_ context.Context, sub *Subscriptio
 	if !exists {
 		return errSubscriptionMissing
 	}
+	if sub.Version > 0 && sub.Version != current.Version {
+		return ErrVersionConflict
+	}
+	sub.Version = current.Version + 1
 	if current.ClientID != sub.ClientID {
 		delete(s.subsByClient[current.ClientID], sub.ID)
 		if len(s.subsByClient[current.ClientID]) == 0 {
@@ -1692,6 +1793,9 @@ func (s *InMemoryStorage) DeleteSubscription(_ context.Context, subID string) er
 	sub, ok := s.subscriptions[subID]
 	if !ok {
 		return errSubscriptionMissing
+	}
+	if len(s.billingInvoicesBySubscription[subID]) > 0 {
+		return fmt.Errorf("%w: subscription %s has invoices; cancel instead of deleting", ErrProductInUse, subID)
 	}
 	delete(s.subscriptions, subID)
 	delete(s.subsByClient[sub.ClientID], subID)
@@ -1835,6 +1939,13 @@ func (s *InMemoryStorage) SaveBillingInvoice(_ context.Context, invoice *Billing
 	if _, exists := s.billingInvoices[invoice.ID]; exists {
 		return errBillingInvoiceExists
 	}
+	if invoice.Status != InvoiceStatusVoid {
+		for _, existing := range s.billingInvoices {
+			if existing.SubscriptionID == invoice.SubscriptionID && existing.Status != InvoiceStatusVoid && existing.PeriodStart.Equal(invoice.PeriodStart) {
+				return errBillingInvoiceExists
+			}
+		}
+	}
 	now := time.Now()
 	clone := cloneBillingInvoice(invoice)
 	if clone.CreatedAt.IsZero() {
@@ -1903,6 +2014,12 @@ func (s *InMemoryStorage) ListDueBillingInvoices(_ context.Context, dueBefore ti
 	for _, invoice := range s.billingInvoices {
 		if invoice.DueAt.After(dueBefore) {
 			continue
+		}
+		if !invoice.NextPaymentAttemptAt.IsZero() && invoice.NextPaymentAttemptAt.After(dueBefore) {
+			continue // retry backoff not yet due
+		}
+		if invoice.AttemptCount >= 10 {
+			continue // terminal: needs manual intervention
 		}
 		if invoice.Status == InvoiceStatusOpen || invoice.Status == InvoiceStatusPaymentFailed || invoice.Status == InvoiceStatusPendingPayment {
 			invoices = append(invoices, cloneBillingInvoice(invoice))
@@ -2110,291 +2227,15 @@ func removeStringID(ids []string, remove string) []string {
 	return out
 }
 
-func (s *InMemoryStorage) snapshot() *storageSnapshot {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	snapshot := &storageSnapshot{
-		Clients:                 make(map[string]*Client, len(s.clients)),
-		Licenses:                make(map[string]*License, len(s.licenses)),
-		Activations:             make(map[string][]*ActivationRecord, len(s.activations)),
-		AdminUsers:              make(map[string]*AdminUser, len(s.adminUsers)),
-		APIKeys:                 make(map[string]*APIKeyRecord, len(s.apiKeys)),
-		Subscriptions:           make(map[string]*Subscription, len(s.subscriptions)),
-		EmailProviders:          make(map[string]*email.EmailProvider, len(s.emailProviders)),
-		EmailTemplates:          make(map[string]*email.EmailTemplate, len(s.emailTemplates)),
-		EmailRoutes:             make(map[string]*email.EmailTemplateRoute, len(s.emailRoutes)),
-		EmailMessages:           make(map[string]*email.EmailMessage, len(s.emailMessages)),
-		EmailEvents:             make(map[string][]*email.EmailEvent, len(s.emailEvents)),
-		DeviceReplacementTokens: make(map[string]*DeviceReplacementToken, len(s.deviceReplacementTokens)),
-		PaymentGateways:         make(map[string]*PaymentGatewayConfig, len(s.paymentGateways)),
-		PaymentMethods:          make(map[string]*PaymentMethod, len(s.paymentMethods)),
-		BillingInvoices:         make(map[string]*BillingInvoice, len(s.billingInvoices)),
-		PaymentAttempts:         make(map[string]*PaymentAttempt, len(s.paymentAttempts)),
-		BillingApprovals:        make(map[string]*BillingApprovalRequest, len(s.billingApprovals)),
-		BillingWebhooks:         make(map[string]*BillingWebhookEvent, len(s.billingWebhooks)),
-	}
-	for id, client := range s.clients {
-		snapshot.Clients[id] = cloneClient(client)
-	}
-	for id, license := range s.licenses {
-		snapshot.Licenses[id] = cloneLicense(license)
-	}
-	for id, records := range s.activations {
-		clones := make([]*ActivationRecord, 0, len(records))
-		for _, record := range records {
-			clones = append(clones, cloneActivationRecord(record))
-		}
-		snapshot.Activations[id] = clones
-	}
-	for id, user := range s.adminUsers {
-		snapshot.AdminUsers[id] = cloneAdminUser(user)
-	}
-	for id, key := range s.apiKeys {
-		snapshot.APIKeys[id] = cloneAPIKeyRecord(key)
-	}
-	for id, sub := range s.subscriptions {
-		snapshot.Subscriptions[id] = cloneSubscription(sub)
-	}
-	for id, provider := range s.emailProviders {
-		snapshot.EmailProviders[id] = provider.Clone()
-	}
-	for id, tpl := range s.emailTemplates {
-		snapshot.EmailTemplates[id] = tpl.Clone()
-	}
-	for id, route := range s.emailRoutes {
-		snapshot.EmailRoutes[id] = route.Clone()
-	}
-	for id, msg := range s.emailMessages {
-		snapshot.EmailMessages[id] = msg.Clone()
-	}
-	for id, events := range s.emailEvents {
-		copies := make([]*email.EmailEvent, 0, len(events))
-		for _, evt := range events {
-			copies = append(copies, evt.Clone())
-		}
-		snapshot.EmailEvents[id] = copies
-	}
-	for id, token := range s.deviceReplacementTokens {
-		snapshot.DeviceReplacementTokens[id] = cloneDeviceReplacementToken(token)
-	}
-	for id, gateway := range s.paymentGateways {
-		snapshot.PaymentGateways[id] = clonePaymentGatewayConfig(gateway)
-	}
-	for id, method := range s.paymentMethods {
-		snapshot.PaymentMethods[id] = clonePaymentMethod(method)
-	}
-	for id, invoice := range s.billingInvoices {
-		snapshot.BillingInvoices[id] = cloneBillingInvoice(invoice)
-	}
-	for id, attempt := range s.paymentAttempts {
-		snapshot.PaymentAttempts[id] = clonePaymentAttempt(attempt)
-	}
-	for id, approval := range s.billingApprovals {
-		snapshot.BillingApprovals[id] = cloneBillingApprovalRequest(approval)
-	}
-	for id, event := range s.billingWebhooks {
-		snapshot.BillingWebhooks[id] = cloneBillingWebhookEvent(event)
-	}
-	if len(s.coupons) > 0 {
-		snapshot.Coupons = make(map[string]*CouponCode, len(s.coupons))
-		for id, coupon := range s.coupons {
-			snapshot.Coupons[id] = cloneCouponCode(coupon)
-		}
-	}
-	if len(s.couponRedemptions) > 0 {
-		snapshot.CouponRedemptions = make(map[string]*CouponRedemption, len(s.couponRedemptions))
-		for id, redemption := range s.couponRedemptions {
-			snapshot.CouponRedemptions[id] = cloneCouponRedemption(redemption)
-		}
-	}
-
-	// Include signing keys - DO NOT persist private keys in the file snapshot
-	if len(s.signingKeys) > 0 {
-		snapshot.SigningKeys = make(map[string]*SigningKey, len(s.signingKeys))
-		for id, key := range s.signingKeys {
-			copy := *key
-			copy.PrivateKey = nil
-			snapshot.SigningKeys[id] = &copy
-		}
-	}
-	snapshot.ActiveSigningKeyID = s.activeSigningKeyID
-	return snapshot
-}
-
-func (s *InMemoryStorage) loadSnapshot(snapshot *storageSnapshot) {
-	if snapshot == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.clients = make(map[string]*Client, len(snapshot.Clients))
-	s.clientsByEmail = make(map[string]string, len(snapshot.Clients))
-	s.clientsByUsername = make(map[string]string, len(snapshot.Clients))
-	for id, client := range snapshot.Clients {
-		cloned := cloneClient(client)
-		s.clients[id] = cloned
-		s.clientsByEmail[normalizeEmail(cloned.Email)] = id
-		if cloned.Username != "" {
-			s.clientsByUsername[strings.ToLower(strings.TrimSpace(cloned.Username))] = id
-		}
-	}
-	s.licenses = make(map[string]*License, len(snapshot.Licenses))
-	s.licensesByKey = make(map[string]string, len(snapshot.Licenses))
-	for id, license := range snapshot.Licenses {
-		cloned := cloneLicense(license)
-		s.licenses[id] = cloned
-		s.licensesByKey[normalizeLicenseKey(cloned.LicenseKey)] = id
-	}
-	s.activations = make(map[string][]*ActivationRecord, len(snapshot.Activations))
-	for id, records := range snapshot.Activations {
-		clones := make([]*ActivationRecord, 0, len(records))
-		for _, record := range records {
-			clones = append(clones, cloneActivationRecord(record))
-		}
-		s.activations[id] = clones
-	}
-	s.adminUsers = make(map[string]*AdminUser, len(snapshot.AdminUsers))
-	s.adminByName = make(map[string]string, len(snapshot.AdminUsers))
-	for id, user := range snapshot.AdminUsers {
-		cloned := cloneAdminUser(user)
-		s.adminUsers[id] = cloned
-		s.adminByName[strings.ToLower(strings.TrimSpace(cloned.Username))] = id
-	}
-	s.apiKeys = make(map[string]*APIKeyRecord, len(snapshot.APIKeys))
-	s.apiKeysByHash = make(map[string]string, len(snapshot.APIKeys))
-	s.apiKeysByUser = make(map[string]map[string]struct{})
-	s.apiKeysByClient = make(map[string]map[string]struct{})
-	for id, key := range snapshot.APIKeys {
-		cloned := cloneAPIKeyRecord(key)
-		s.apiKeys[id] = cloned
-		s.apiKeysByHash[cloned.Hash] = id
-		if _, ok := s.apiKeysByUser[cloned.UserID]; !ok {
-			s.apiKeysByUser[cloned.UserID] = make(map[string]struct{})
-		}
-		s.apiKeysByUser[cloned.UserID][id] = struct{}{}
-		if cloned.ClientID != "" {
-			if _, ok := s.apiKeysByClient[cloned.ClientID]; !ok {
-				s.apiKeysByClient[cloned.ClientID] = make(map[string]struct{})
-			}
-			s.apiKeysByClient[cloned.ClientID][id] = struct{}{}
-		}
-	}
-	s.subscriptions = make(map[string]*Subscription, len(snapshot.Subscriptions))
-	s.subsByClient = make(map[string]map[string]struct{})
-	for id, sub := range snapshot.Subscriptions {
-		cloned := cloneSubscription(sub)
-		s.subscriptions[id] = cloned
-		if _, ok := s.subsByClient[cloned.ClientID]; !ok {
-			s.subsByClient[cloned.ClientID] = make(map[string]struct{})
-		}
-		s.subsByClient[cloned.ClientID][id] = struct{}{}
-	}
-	s.paymentGateways = make(map[string]*PaymentGatewayConfig, len(snapshot.PaymentGateways))
-	for id, gateway := range snapshot.PaymentGateways {
-		s.paymentGateways[id] = clonePaymentGatewayConfig(gateway)
-	}
-	s.paymentMethods = make(map[string]*PaymentMethod, len(snapshot.PaymentMethods))
-	s.paymentMethodsByClient = make(map[string][]string)
-	for id, method := range snapshot.PaymentMethods {
-		cloned := clonePaymentMethod(method)
-		s.paymentMethods[id] = cloned
-		s.paymentMethodsByClient[cloned.ClientID] = append(s.paymentMethodsByClient[cloned.ClientID], id)
-	}
-	s.billingInvoices = make(map[string]*BillingInvoice, len(snapshot.BillingInvoices))
-	s.billingInvoicesBySubscription = make(map[string][]string)
-	s.billingInvoicesByClient = make(map[string][]string)
-	for id, invoice := range snapshot.BillingInvoices {
-		cloned := cloneBillingInvoice(invoice)
-		s.billingInvoices[id] = cloned
-		s.billingInvoicesBySubscription[cloned.SubscriptionID] = append(s.billingInvoicesBySubscription[cloned.SubscriptionID], id)
-		s.billingInvoicesByClient[cloned.ClientID] = append(s.billingInvoicesByClient[cloned.ClientID], id)
-	}
-	s.paymentAttempts = make(map[string]*PaymentAttempt, len(snapshot.PaymentAttempts))
-	s.paymentAttemptsByInvoice = make(map[string][]string)
-	for id, attempt := range snapshot.PaymentAttempts {
-		cloned := clonePaymentAttempt(attempt)
-		s.paymentAttempts[id] = cloned
-		s.paymentAttemptsByInvoice[cloned.InvoiceID] = append(s.paymentAttemptsByInvoice[cloned.InvoiceID], id)
-	}
-	s.billingApprovals = make(map[string]*BillingApprovalRequest, len(snapshot.BillingApprovals))
-	for id, approval := range snapshot.BillingApprovals {
-		s.billingApprovals[id] = cloneBillingApprovalRequest(approval)
-	}
-	s.billingWebhooks = make(map[string]*BillingWebhookEvent, len(snapshot.BillingWebhooks))
-	s.billingWebhooksByProvider = make(map[string]string)
-	for id, event := range snapshot.BillingWebhooks {
-		cloned := cloneBillingWebhookEvent(event)
-		s.billingWebhooks[id] = cloned
-		s.billingWebhooksByProvider[billingWebhookProviderKey(cloned.GatewayID, cloned.EventID)] = id
-	}
-	s.emailProviders = make(map[string]*email.EmailProvider, len(snapshot.EmailProviders))
-	s.emailProvidersBySlug = make(map[string]string, len(snapshot.EmailProviders))
-	for id, provider := range snapshot.EmailProviders {
-		cloned := provider.Clone()
-		s.emailProviders[id] = cloned
-		s.emailProvidersBySlug[strings.ToLower(strings.TrimSpace(cloned.Slug))] = id
-	}
-	s.emailTemplates = make(map[string]*email.EmailTemplate, len(snapshot.EmailTemplates))
-	s.emailTemplatesBySlug = make(map[string]string, len(snapshot.EmailTemplates))
-	for id, tpl := range snapshot.EmailTemplates {
-		cloned := tpl.Clone()
-		s.emailTemplates[id] = cloned
-		s.emailTemplatesBySlug[strings.ToLower(strings.TrimSpace(cloned.Slug))] = id
-	}
-	s.emailRoutes = make(map[string]*email.EmailTemplateRoute, len(snapshot.EmailRoutes))
-	for id, route := range snapshot.EmailRoutes {
-		s.emailRoutes[id] = route.Clone()
-	}
-	s.emailMessages = make(map[string]*email.EmailMessage, len(snapshot.EmailMessages))
-	for id, msg := range snapshot.EmailMessages {
-		s.emailMessages[id] = msg.Clone()
-	}
-	s.emailEvents = make(map[string][]*email.EmailEvent, len(snapshot.EmailEvents))
-	for id, events := range snapshot.EmailEvents {
-		copies := make([]*email.EmailEvent, 0, len(events))
-		for _, evt := range events {
-			copies = append(copies, evt.Clone())
-		}
-		s.emailEvents[id] = copies
-	}
-	s.deviceReplacementTokens = make(map[string]*DeviceReplacementToken, len(snapshot.DeviceReplacementTokens))
-	s.deviceReplacementTokensByHash = make(map[string]string, len(snapshot.DeviceReplacementTokens))
-	for id, token := range snapshot.DeviceReplacementTokens {
-		cloned := cloneDeviceReplacementToken(token)
-		s.deviceReplacementTokens[id] = cloned
-		s.deviceReplacementTokensByHash[cloned.TokenHash] = id
-	}
-	s.coupons = make(map[string]*CouponCode, len(snapshot.Coupons))
-	s.couponsByCode = make(map[string]string, len(snapshot.Coupons))
-	for id, coupon := range snapshot.Coupons {
-		cloned := cloneCouponCode(coupon)
-		s.coupons[id] = cloned
-		s.couponsByCode[normalizeCouponCode(cloned.Code)] = id
-	}
-	s.couponRedemptions = make(map[string]*CouponRedemption, len(snapshot.CouponRedemptions))
-	s.couponRedemptionsByCoupon = make(map[string][]string)
-	s.couponRedemptionsByLicense = make(map[string][]string)
-	s.couponRedemptionsByClient = make(map[string][]string)
-	for id, redemption := range snapshot.CouponRedemptions {
-		cloned := cloneCouponRedemption(redemption)
-		s.couponRedemptions[id] = cloned
-		s.couponRedemptionsByCoupon[cloned.CouponID] = append(s.couponRedemptionsByCoupon[cloned.CouponID], id)
-		s.couponRedemptionsByLicense[cloned.LicenseID] = append(s.couponRedemptionsByLicense[cloned.LicenseID], id)
-		s.couponRedemptionsByClient[cloned.ClientID] = append(s.couponRedemptionsByClient[cloned.ClientID], id)
-	}
-
-	// Load signing keys (public parts only if persisted). Private keys won't be present in snapshot.
-	s.signingKeys = make(map[string]*SigningKey, len(snapshot.SigningKeys))
-	for id, key := range snapshot.SigningKeys {
-		copied := *key
-		s.signingKeys[id] = &copied
-	}
-	s.activeSigningKeyID = snapshot.ActiveSigningKeyID
-}
-
+// PersistentStorage is the JSON file backend. It is a development/small-
+// deployment backend: every write rewrites the complete snapshot
+// atomically (unique tmp + fsync + rename + dir fsync, SHA-256 envelope,
+// previous snapshot kept at path+".bak"). It is refused in production
+// (APP_ENV=prod/production); use SQLite there.
 type PersistentStorage struct {
 	backend *InMemoryStorage
 	path    string
+	mu      sync.Mutex
 }
 
 func NewPersistentStorage(path string) (*PersistentStorage, error) {
@@ -2414,17 +2255,11 @@ func NewPersistentStorage(path string) (*PersistentStorage, error) {
 }
 
 func (ps *PersistentStorage) SaveClient(ctx context.Context, client *Client) error {
-	if err := ps.backend.SaveClient(ctx, client); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveClient(ctx, client) })
 }
 
 func (ps *PersistentStorage) UpdateClient(ctx context.Context, client *Client) error {
-	if err := ps.backend.UpdateClient(ctx, client); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateClient(ctx, client) })
 }
 
 func (ps *PersistentStorage) GetClient(ctx context.Context, clientID string) (*Client, error) {
@@ -2444,17 +2279,11 @@ func (ps *PersistentStorage) ListClients(ctx context.Context) ([]*Client, error)
 }
 
 func (ps *PersistentStorage) SaveLicense(ctx context.Context, license *License) error {
-	if err := ps.backend.SaveLicense(ctx, license); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveLicense(ctx, license) })
 }
 
 func (ps *PersistentStorage) UpdateLicense(ctx context.Context, license *License) error {
-	if err := ps.backend.UpdateLicense(ctx, license); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateLicense(ctx, license) })
 }
 
 func (ps *PersistentStorage) GetLicense(ctx context.Context, licenseID string) (*License, error) {
@@ -2470,10 +2299,7 @@ func (ps *PersistentStorage) ListLicenses(ctx context.Context) ([]*License, erro
 }
 
 func (ps *PersistentStorage) RecordActivation(ctx context.Context, record *ActivationRecord) error {
-	if err := ps.backend.RecordActivation(ctx, record); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.RecordActivation(ctx, record) })
 }
 
 func (ps *PersistentStorage) ListActivations(ctx context.Context, licenseID string) ([]*ActivationRecord, error) {
@@ -2481,24 +2307,15 @@ func (ps *PersistentStorage) ListActivations(ctx context.Context, licenseID stri
 }
 
 func (ps *PersistentStorage) CreateAdminUser(ctx context.Context, user *AdminUser) error {
-	if err := ps.backend.CreateAdminUser(ctx, user); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.CreateAdminUser(ctx, user) })
 }
 
 func (ps *PersistentStorage) UpdateAdminUser(ctx context.Context, user *AdminUser) error {
-	if err := ps.backend.UpdateAdminUser(ctx, user); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateAdminUser(ctx, user) })
 }
 
 func (ps *PersistentStorage) DeleteAdminUser(ctx context.Context, userID string) error {
-	if err := ps.backend.DeleteAdminUser(ctx, userID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteAdminUser(ctx, userID) })
 }
 
 func (ps *PersistentStorage) GetAdminUser(ctx context.Context, userID string) (*AdminUser, error) {
@@ -2514,24 +2331,15 @@ func (ps *PersistentStorage) ListAdminUsers(ctx context.Context) ([]*AdminUser, 
 }
 
 func (ps *PersistentStorage) SaveAPIKey(ctx context.Context, key *APIKeyRecord) error {
-	if err := ps.backend.SaveAPIKey(ctx, key); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveAPIKey(ctx, key) })
 }
 
 func (ps *PersistentStorage) UpdateAPIKey(ctx context.Context, key *APIKeyRecord) error {
-	if err := ps.backend.UpdateAPIKey(ctx, key); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateAPIKey(ctx, key) })
 }
 
 func (ps *PersistentStorage) DeleteAPIKey(ctx context.Context, keyID string) error {
-	if err := ps.backend.DeleteAPIKey(ctx, keyID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteAPIKey(ctx, keyID) })
 }
 
 func (ps *PersistentStorage) GetAPIKeyByHash(ctx context.Context, hash string) (*APIKeyRecord, error) {
@@ -2549,10 +2357,7 @@ func (ps *PersistentStorage) ListAPIKeysByClient(ctx context.Context, clientID s
 // DeviceTrial methods for PersistentStorage
 
 func (ps *PersistentStorage) SaveDeviceTrial(ctx context.Context, trial *DeviceTrial) error {
-	if err := ps.backend.SaveDeviceTrial(ctx, trial); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveDeviceTrial(ctx, trial) })
 }
 
 func (ps *PersistentStorage) GetDeviceTrial(ctx context.Context, deviceFingerprint string) (*DeviceTrial, error) {
@@ -2570,10 +2375,7 @@ func (ps *PersistentStorage) ListDeviceTrials(ctx context.Context) ([]*DeviceTri
 // OfflineValidationToken methods for PersistentStorage
 
 func (ps *PersistentStorage) SaveOfflineValidationToken(ctx context.Context, token *OfflineValidationToken) error {
-	if err := ps.backend.SaveOfflineValidationToken(ctx, token); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveOfflineValidationToken(ctx, token) })
 }
 
 func (ps *PersistentStorage) GetOfflineValidationToken(ctx context.Context, token string) (*OfflineValidationToken, error) {
@@ -2581,17 +2383,11 @@ func (ps *PersistentStorage) GetOfflineValidationToken(ctx context.Context, toke
 }
 
 func (ps *PersistentStorage) UpdateOfflineValidationToken(ctx context.Context, token *OfflineValidationToken) error {
-	if err := ps.backend.UpdateOfflineValidationToken(ctx, token); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateOfflineValidationToken(ctx, token) })
 }
 
 func (ps *PersistentStorage) DeleteOfflineValidationToken(ctx context.Context, token string) error {
-	if err := ps.backend.DeleteOfflineValidationToken(ctx, token); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteOfflineValidationToken(ctx, token) })
 }
 
 func (ps *PersistentStorage) ListOfflineValidationTokens(ctx context.Context) ([]*OfflineValidationToken, error) {
@@ -2600,10 +2396,7 @@ func (ps *PersistentStorage) ListOfflineValidationTokens(ctx context.Context) ([
 
 // SigningKey methods for PersistentStorage
 func (ps *PersistentStorage) SaveSigningKey(ctx context.Context, key *SigningKey) error {
-	if err := ps.backend.SaveSigningKey(ctx, key); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveSigningKey(ctx, key) })
 }
 
 func (ps *PersistentStorage) GetSigningKey(ctx context.Context, keyID string) (*SigningKey, error) {
@@ -2619,10 +2412,7 @@ func (ps *PersistentStorage) ListSigningKeys(ctx context.Context) ([]*SigningKey
 }
 
 func (ps *PersistentStorage) SetActiveSigningKey(ctx context.Context, keyID string) error {
-	if err := ps.backend.SetActiveSigningKey(ctx, keyID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SetActiveSigningKey(ctx, keyID) })
 }
 
 func (ps *PersistentStorage) FindOfflineValidationTokensByLicense(ctx context.Context, licenseKey string) ([]*OfflineValidationToken, error) {
@@ -2636,10 +2426,7 @@ func (ps *PersistentStorage) FindOfflineValidationTokensByClient(ctx context.Con
 // OfflineValidationLog methods for PersistentStorage
 
 func (ps *PersistentStorage) SaveOfflineValidationLog(ctx context.Context, log *OfflineValidationLog) error {
-	if err := ps.backend.SaveOfflineValidationLog(ctx, log); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveOfflineValidationLog(ctx, log) })
 }
 
 func (ps *PersistentStorage) ListOfflineValidationLogs(ctx context.Context, token string) ([]*OfflineValidationLog, error) {
@@ -2656,17 +2443,11 @@ func (ps *PersistentStorage) FindOfflineValidationLogsByClient(ctx context.Conte
 
 // Subscription methods - forward to backend
 func (ps *PersistentStorage) SaveSubscription(ctx context.Context, sub *Subscription) error {
-	if err := ps.backend.SaveSubscription(ctx, sub); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveSubscription(ctx, sub) })
 }
 
 func (ps *PersistentStorage) UpdateSubscription(ctx context.Context, sub *Subscription) error {
-	if err := ps.backend.UpdateSubscription(ctx, sub); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateSubscription(ctx, sub) })
 }
 
 func (ps *PersistentStorage) GetSubscription(ctx context.Context, subID string) (*Subscription, error) {
@@ -2682,24 +2463,15 @@ func (ps *PersistentStorage) ListSubscriptionsByClient(ctx context.Context, clie
 }
 
 func (ps *PersistentStorage) DeleteSubscription(ctx context.Context, subID string) error {
-	if err := ps.backend.DeleteSubscription(ctx, subID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteSubscription(ctx, subID) })
 }
 
 func (ps *PersistentStorage) SavePaymentGateway(ctx context.Context, gateway *PaymentGatewayConfig) error {
-	if err := ps.backend.SavePaymentGateway(ctx, gateway); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SavePaymentGateway(ctx, gateway) })
 }
 
 func (ps *PersistentStorage) UpdatePaymentGateway(ctx context.Context, gateway *PaymentGatewayConfig) error {
-	if err := ps.backend.UpdatePaymentGateway(ctx, gateway); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdatePaymentGateway(ctx, gateway) })
 }
 
 func (ps *PersistentStorage) GetPaymentGateway(ctx context.Context, gatewayID string) (*PaymentGatewayConfig, error) {
@@ -2711,17 +2483,11 @@ func (ps *PersistentStorage) ListPaymentGateways(ctx context.Context) ([]*Paymen
 }
 
 func (ps *PersistentStorage) SavePaymentMethod(ctx context.Context, method *PaymentMethod) error {
-	if err := ps.backend.SavePaymentMethod(ctx, method); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SavePaymentMethod(ctx, method) })
 }
 
 func (ps *PersistentStorage) UpdatePaymentMethod(ctx context.Context, method *PaymentMethod) error {
-	if err := ps.backend.UpdatePaymentMethod(ctx, method); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdatePaymentMethod(ctx, method) })
 }
 
 func (ps *PersistentStorage) GetPaymentMethod(ctx context.Context, methodID string) (*PaymentMethod, error) {
@@ -2733,17 +2499,11 @@ func (ps *PersistentStorage) ListPaymentMethodsByClient(ctx context.Context, cli
 }
 
 func (ps *PersistentStorage) SaveBillingInvoice(ctx context.Context, invoice *BillingInvoice) error {
-	if err := ps.backend.SaveBillingInvoice(ctx, invoice); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveBillingInvoice(ctx, invoice) })
 }
 
 func (ps *PersistentStorage) UpdateBillingInvoice(ctx context.Context, invoice *BillingInvoice) error {
-	if err := ps.backend.UpdateBillingInvoice(ctx, invoice); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateBillingInvoice(ctx, invoice) })
 }
 
 func (ps *PersistentStorage) GetBillingInvoice(ctx context.Context, invoiceID string) (*BillingInvoice, error) {
@@ -2763,10 +2523,7 @@ func (ps *PersistentStorage) ListDueBillingInvoices(ctx context.Context, dueBefo
 }
 
 func (ps *PersistentStorage) SavePaymentAttempt(ctx context.Context, attempt *PaymentAttempt) error {
-	if err := ps.backend.SavePaymentAttempt(ctx, attempt); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SavePaymentAttempt(ctx, attempt) })
 }
 
 func (ps *PersistentStorage) ListPaymentAttemptsByInvoice(ctx context.Context, invoiceID string) ([]*PaymentAttempt, error) {
@@ -2774,17 +2531,11 @@ func (ps *PersistentStorage) ListPaymentAttemptsByInvoice(ctx context.Context, i
 }
 
 func (ps *PersistentStorage) SaveBillingApprovalRequest(ctx context.Context, approval *BillingApprovalRequest) error {
-	if err := ps.backend.SaveBillingApprovalRequest(ctx, approval); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveBillingApprovalRequest(ctx, approval) })
 }
 
 func (ps *PersistentStorage) UpdateBillingApprovalRequest(ctx context.Context, approval *BillingApprovalRequest) error {
-	if err := ps.backend.UpdateBillingApprovalRequest(ctx, approval); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateBillingApprovalRequest(ctx, approval) })
 }
 
 func (ps *PersistentStorage) GetBillingApprovalRequest(ctx context.Context, approvalID string) (*BillingApprovalRequest, error) {
@@ -2796,17 +2547,11 @@ func (ps *PersistentStorage) ListBillingApprovalRequests(ctx context.Context, st
 }
 
 func (ps *PersistentStorage) SaveBillingWebhookEvent(ctx context.Context, event *BillingWebhookEvent) error {
-	if err := ps.backend.SaveBillingWebhookEvent(ctx, event); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveBillingWebhookEvent(ctx, event) })
 }
 
 func (ps *PersistentStorage) UpdateBillingWebhookEvent(ctx context.Context, event *BillingWebhookEvent) error {
-	if err := ps.backend.UpdateBillingWebhookEvent(ctx, event); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateBillingWebhookEvent(ctx, event) })
 }
 
 func (ps *PersistentStorage) GetBillingWebhookEventByProviderEvent(ctx context.Context, gatewayID, eventID string) (*BillingWebhookEvent, error) {
@@ -2814,17 +2559,11 @@ func (ps *PersistentStorage) GetBillingWebhookEventByProviderEvent(ctx context.C
 }
 
 func (ps *PersistentStorage) SaveCouponCode(ctx context.Context, coupon *CouponCode) error {
-	if err := ps.backend.SaveCouponCode(ctx, coupon); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveCouponCode(ctx, coupon) })
 }
 
 func (ps *PersistentStorage) UpdateCouponCode(ctx context.Context, coupon *CouponCode) error {
-	if err := ps.backend.UpdateCouponCode(ctx, coupon); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateCouponCode(ctx, coupon) })
 }
 
 func (ps *PersistentStorage) GetCouponCode(ctx context.Context, couponID string) (*CouponCode, error) {
@@ -2840,10 +2579,7 @@ func (ps *PersistentStorage) ListCouponCodes(ctx context.Context) ([]*CouponCode
 }
 
 func (ps *PersistentStorage) SaveCouponRedemption(ctx context.Context, redemption *CouponRedemption) error {
-	if err := ps.backend.SaveCouponRedemption(ctx, redemption); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveCouponRedemption(ctx, redemption) })
 }
 
 func (ps *PersistentStorage) ListCouponRedemptionsByCoupon(ctx context.Context, couponID string) ([]*CouponRedemption, error) {
@@ -2861,17 +2597,11 @@ func (ps *PersistentStorage) ListCouponRedemptionsByClient(ctx context.Context, 
 // Email provider/template/message methods - proxy to backend and persist
 
 func (ps *PersistentStorage) SaveEmailProvider(ctx context.Context, provider *email.EmailProvider) error {
-	if err := ps.backend.SaveEmailProvider(ctx, provider); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveEmailProvider(ctx, provider) })
 }
 
 func (ps *PersistentStorage) UpdateEmailProvider(ctx context.Context, provider *email.EmailProvider) error {
-	if err := ps.backend.UpdateEmailProvider(ctx, provider); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateEmailProvider(ctx, provider) })
 }
 
 func (ps *PersistentStorage) ListEmailProviders(ctx context.Context, includeDisabled bool) ([]*email.EmailProvider, error) {
@@ -2883,24 +2613,15 @@ func (ps *PersistentStorage) GetEmailProvider(ctx context.Context, providerID st
 }
 
 func (ps *PersistentStorage) DeleteEmailProvider(ctx context.Context, providerID string) error {
-	if err := ps.backend.DeleteEmailProvider(ctx, providerID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteEmailProvider(ctx, providerID) })
 }
 
 func (ps *PersistentStorage) SaveEmailTemplate(ctx context.Context, tpl *email.EmailTemplate) error {
-	if err := ps.backend.SaveEmailTemplate(ctx, tpl); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveEmailTemplate(ctx, tpl) })
 }
 
 func (ps *PersistentStorage) UpdateEmailTemplate(ctx context.Context, tpl *email.EmailTemplate) error {
-	if err := ps.backend.UpdateEmailTemplate(ctx, tpl); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateEmailTemplate(ctx, tpl) })
 }
 
 func (ps *PersistentStorage) ListEmailTemplates(ctx context.Context) ([]*email.EmailTemplate, error) {
@@ -2916,17 +2637,11 @@ func (ps *PersistentStorage) GetEmailTemplateBySlug(ctx context.Context, slug st
 }
 
 func (ps *PersistentStorage) DeleteEmailTemplate(ctx context.Context, templateID string) error {
-	if err := ps.backend.DeleteEmailTemplate(ctx, templateID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteEmailTemplate(ctx, templateID) })
 }
 
 func (ps *PersistentStorage) SaveEmailTemplateRoute(ctx context.Context, route *email.EmailTemplateRoute) error {
-	if err := ps.backend.SaveEmailTemplateRoute(ctx, route); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveEmailTemplateRoute(ctx, route) })
 }
 
 func (ps *PersistentStorage) ListEmailTemplateRoutes(ctx context.Context, templateID, category string) ([]*email.EmailTemplateRoute, error) {
@@ -2934,24 +2649,15 @@ func (ps *PersistentStorage) ListEmailTemplateRoutes(ctx context.Context, templa
 }
 
 func (ps *PersistentStorage) DeleteEmailTemplateRoute(ctx context.Context, routeID string) error {
-	if err := ps.backend.DeleteEmailTemplateRoute(ctx, routeID); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.DeleteEmailTemplateRoute(ctx, routeID) })
 }
 
 func (ps *PersistentStorage) EnqueueEmail(ctx context.Context, msg *email.EmailMessage) error {
-	if err := ps.backend.EnqueueEmail(ctx, msg); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.EnqueueEmail(ctx, msg) })
 }
 
 func (ps *PersistentStorage) UpdateEmailMessage(ctx context.Context, msg *email.EmailMessage) error {
-	if err := ps.backend.UpdateEmailMessage(ctx, msg); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateEmailMessage(ctx, msg) })
 }
 
 func (ps *PersistentStorage) GetEmailMessage(ctx context.Context, messageID string) (*email.EmailMessage, error) {
@@ -2959,21 +2665,20 @@ func (ps *PersistentStorage) GetEmailMessage(ctx context.Context, messageID stri
 }
 
 func (ps *PersistentStorage) LeaseNextEmail(ctx context.Context, dueBefore time.Time) (*email.EmailMessage, error) {
-	msg, err := ps.backend.LeaseNextEmail(ctx, dueBefore)
-	if err != nil || msg == nil {
-		return msg, err
-	}
-	if err := ps.persist(); err != nil {
+	var msg *email.EmailMessage
+	err := ps.applyCtx(ctx, func() error {
+		var err error
+		msg, err = ps.backend.LeaseNextEmail(ctx, dueBefore)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 	return msg, nil
 }
 
 func (ps *PersistentStorage) AppendEmailEvent(ctx context.Context, event *email.EmailEvent) error {
-	if err := ps.backend.AppendEmailEvent(ctx, event); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.AppendEmailEvent(ctx, event) })
 }
 
 func (ps *PersistentStorage) ListEmailEvents(ctx context.Context, messageID string) ([]*email.EmailEvent, error) {
@@ -2981,17 +2686,11 @@ func (ps *PersistentStorage) ListEmailEvents(ctx context.Context, messageID stri
 }
 
 func (ps *PersistentStorage) SaveDeviceReplacementToken(ctx context.Context, token *DeviceReplacementToken) error {
-	if err := ps.backend.SaveDeviceReplacementToken(ctx, token); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.SaveDeviceReplacementToken(ctx, token) })
 }
 
 func (ps *PersistentStorage) UpdateDeviceReplacementToken(ctx context.Context, token *DeviceReplacementToken) error {
-	if err := ps.backend.UpdateDeviceReplacementToken(ctx, token); err != nil {
-		return err
-	}
-	return ps.persist()
+	return ps.applyCtx(ctx, func() error { return ps.backend.UpdateDeviceReplacementToken(ctx, token) })
 }
 
 func (ps *PersistentStorage) GetDeviceReplacementToken(ctx context.Context, tokenID string) (*DeviceReplacementToken, error) {
@@ -3006,37 +2705,94 @@ func (ps *PersistentStorage) ListDeviceReplacementTokensByLicense(ctx context.Co
 	return ps.backend.ListDeviceReplacementTokensByLicense(ctx, licenseID)
 }
 
+type persistentTxContextKey struct{}
+
+// applyCtx runs a backend mutation and persists it; on mutation or
+// persist failure the in-memory state is rolled back so a failed write
+// is not a phantom write that a later persist silently commits.
+// When ctx already carries this instance's transaction marker (the
+// caller is inside PersistentStorage.WithTx, which holds ps.mu and
+// persists once at the end), the mutation joins that transaction
+// instead of re-locking ps.mu — before 0.2.0 any storage write inside
+// WithTx on the file backend deadlocked.
+func (ps *PersistentStorage) applyCtx(ctx context.Context, fn func() error) error {
+	if ctx != nil {
+		if owner, ok := ctx.Value(persistentTxContextKey{}).(*PersistentStorage); ok && owner == ps {
+			return fn()
+		}
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	before := ps.backend.snapshot()
+	if err := fn(); err != nil {
+		ps.backend.loadSnapshot(before)
+		return err
+	}
+	if err := ps.persistLocked(); err != nil {
+		ps.backend.loadSnapshot(before)
+		return fmt.Errorf("persist failed, change rolled back: %w", err)
+	}
+	return nil
+}
+
+// apply is applyCtx without a transaction context (non-reentrant).
+func (ps *PersistentStorage) apply(fn func() error) error {
+	return ps.applyCtx(context.Background(), fn)
+}
+
 func (ps *PersistentStorage) persist() error {
-	snapshot := ps.backend.snapshot()
-	data, err := json.MarshalIndent(snapshot, "", "  ")
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.persistLocked()
+}
+
+func (ps *PersistentStorage) persistLocked() error {
+	data, err := marshalSnapshot(ps.backend.snapshot())
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(ps.path), 0o700); err != nil {
-		return err
-	}
-	tmpPath := ps.path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, ps.path)
+	return writeFileAtomic(ps.path, data)
 }
 
 func (ps *PersistentStorage) loadFromDisk() error {
 	data, err := os.ReadFile(ps.path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// Recover from backup if main vanished mid-rename.
+			if bak, berr := os.ReadFile(ps.path + ".bak"); berr == nil {
+				snap, uerr := unmarshalSnapshot(bak)
+				if uerr != nil {
+					return fmt.Errorf("snapshot missing and backup corrupt: %w", uerr)
+				}
+				ps.backend.loadSnapshot(snap)
+				return nil
+			}
+		}
 		return err
 	}
-	var snapshot storageSnapshot
-	if err := json.Unmarshal(data, &snapshot); err != nil {
-		return err
+	snap, err := unmarshalSnapshot(data)
+	if err != nil {
+		if bak, berr := os.ReadFile(ps.path + ".bak"); berr == nil {
+			if bsnap, uerr := unmarshalSnapshot(bak); uerr == nil {
+				ps.backend.loadSnapshot(bsnap)
+				return fmt.Errorf("snapshot corrupt (%v); recovered previous snapshot from %s.bak — investigate before continuing", err, ps.path)
+			}
+		}
+		return fmt.Errorf("snapshot corrupt and no valid backup: %w", err)
 	}
-	ps.backend.loadSnapshot(&snapshot)
+	ps.backend.loadSnapshot(snap)
 	return nil
 }
 
+// Close is a no-op (every write is already fsynced); present for shutdown symmetry.
+func (ps *PersistentStorage) Close() error { return nil }
+
 func BuildStorageFromEnv() (Storage, string, error) {
 	mode := strings.ToLower(strings.TrimSpace(os.Getenv("LICENSE_SERVER_STORAGE")))
+	if env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV"))); (env == "prod" || env == "production") &&
+		(mode == "memory" || mode == "file" || mode == "disk" || mode == "persistent") {
+		return nil, "", fmt.Errorf("storage mode %q is refused in production (APP_ENV=%s); use sqlite", mode, env)
+	}
 	switch mode {
 	case "", "sqlite", "sql", "sqlite3":
 		path := strings.TrimSpace(os.Getenv("LICENSE_SERVER_STORAGE_SQLITE_PATH"))

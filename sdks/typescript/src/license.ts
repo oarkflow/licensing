@@ -1,12 +1,21 @@
-import { promises as fs } from "node:fs";
-import { createPublicKey } from "node:crypto";
-import { deriveTransportKey, decryptAesGcm, verifySignature } from "./crypto.js";
-import { LicenseData, FeatureGrant, ScopeGrant, CredentialsFile, TrialStatus, TrialInfo, ActivationResponse } from "./types.js";
-import { ScopeRestriction, UsageContext } from "./types.js";
+import { promises as fs, readFileSync, writeFileSync, mkdirSync, renameSync, chmodSync } from "node:fs";
+import path from "node:path";
+import { createHash, createPublicKey } from "node:crypto";
+import { licenseEnvelopeSigningPreimage, openDeviceEnvelope, parseDeviceEnvelope, verifySignature } from "./crypto.js";
+import { TrialStatus } from "./types.js";
+import type { LicenseData, FeatureGrant, ScopeGrant, CredentialsFile, TrialInfo, ActivationResponse } from "./types.js";
+import type { ScopeRestriction, UsageContext } from "./types.js";
 
 export interface StoredLicenseFile {
-    encrypted_data: string;
-    nonce: string;
+    /** 2 = device-sealed envelope (0.2.0). Legacy v1 files are rejected. */
+    version?: number;
+    /** base64 of exact v2 envelope JSON bytes */
+    envelope?: string;
+    signing_key_id?: string;
+    serial?: number;
+    /** @deprecated legacy v1 fields; present only in pre-0.2.0 files, rejected on load */
+    encrypted_data?: string;
+    nonce?: string;
     signature: string;
     public_key: string;
     device_fingerprint: string;
@@ -18,14 +27,33 @@ export interface DecryptedLicense {
     license: LicenseData;
 }
 
-export function storedLicenseFromActivationResponse(resp: ActivationResponse, deviceFingerprint: string): StoredLicenseFile {
-    if (!resp.encrypted_license || !resp.nonce || !resp.signature || !resp.public_key || !resp.expires_at) {
+export function storedLicenseFromActivationResponse(resp: ActivationResponse, deviceFingerprint: string, trustedSigningPublicKeysPem: string[]): StoredLicenseFile {
+    if (!resp.encrypted_license || !resp.signature || !resp.public_key || !resp.expires_at) {
         throw new Error(resp.message || "activation response missing encrypted license payload");
     }
     const publicKeyDer = createPublicKey(resp.public_key).export({ type: "spki", format: "der" }) as Buffer;
+    // Verify BEFORE returning anything for persistence: response key must be
+    // in the caller-provisioned trusted set and the RSA-PSS signature over
+    // the v2 envelope digest must verify. Legacy v1 payloads are rejected.
+    assertTrustedKey(publicKeyDer, trustedSigningPublicKeysPem);
+    const envelopeRaw = Buffer.from(resp.encrypted_license, "hex");
+    const envelope = parseDeviceEnvelope(envelopeRaw);
+    if (envelope.fingerprint !== deviceFingerprint.trim()) {
+        throw new Error("license envelope fingerprint mismatch");
+    }
+    const keyID = createHash("sha256").update(publicKeyDer).digest("hex");
+    if (envelope.signing_key_id !== keyID) {
+        throw new Error("license envelope signing key mismatch");
+    }
+    const preimage = licenseEnvelopeSigningPreimage(envelopeRaw, deviceFingerprint);
+    if (!verifySignature(preimage, Buffer.from(resp.signature, "hex"), createPublicKey(resp.public_key))) {
+        throw new Error("activation response signature invalid");
+    }
     return {
-        encrypted_data: Buffer.from(resp.encrypted_license, "hex").toString("base64"),
-        nonce: Buffer.from(resp.nonce, "hex").toString("base64"),
+        version: 2,
+        envelope: envelopeRaw.toString("base64"),
+        signing_key_id: envelope.signing_key_id,
+        serial: envelope.serial,
         signature: Buffer.from(resp.signature, "hex").toString("base64"),
         public_key: publicKeyDer.toString("base64"),
         device_fingerprint: deviceFingerprint,
@@ -33,8 +61,38 @@ export function storedLicenseFromActivationResponse(resp: ActivationResponse, de
     };
 }
 
-export async function saveStoredLicense(path: string, stored: StoredLicenseFile): Promise<void> {
-    await fs.writeFile(path, JSON.stringify(stored, null, 2), { encoding: "utf8", mode: 0o600 });
+export function assertTrustedKey(publicKeyDer: Buffer, trustedSigningPublicKeysPem: string[]): void {
+    if (!trustedSigningPublicKeysPem?.length) throw new Error("trustedSigningPublicKeysPem is required");
+    const ok = trustedSigningPublicKeysPem.some(pem => {
+        try { return (createPublicKey(pem).export({ type: "spki", format: "der" }) as Buffer).equals(publicKeyDer); }
+        catch { return false; }
+    });
+    if (!ok) throw new Error("license signing key is not in the trusted key set");
+}
+
+export async function saveStoredLicense(filePath: string, stored: StoredLicenseFile): Promise<void> {
+    mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const tmp = filePath + ".tmp";
+    await fs.writeFile(tmp, JSON.stringify(stored, null, 2), { encoding: "utf8", mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, filePath); // atomic replace; existing file keeps 0600
+}
+
+// Clock-rollback watermark (tamper-evidence; see SECURITY.md limits).
+export function checkAndAdvanceClockWatermark(configDir: string, nowMs = Date.now()): void {
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    const file = path.join(configDir, ".clock-watermark.json");
+    let last = 0;
+    try { last = JSON.parse(readFileSync(file, "utf8")).last_seen_ms ?? 0; } catch { /* first run */ }
+    if (nowMs + 5 * 60 * 1000 < last) {
+        throw new Error("system clock is before last verified time; refusing (possible clock rollback)");
+    }
+    if (nowMs > last) {
+        const tmp = file + ".tmp";
+        writeFileSync(tmp, JSON.stringify({ last_seen_ms: nowMs }), { mode: 0o600 });
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, file);
+    }
 }
 
 /**
@@ -72,33 +130,35 @@ export async function loadLicenseFile(path: string): Promise<StoredLicenseFile> 
     return JSON.parse(raw) as StoredLicenseFile;
 }
 
-export function decryptStoredLicense(stored: StoredLicenseFile, currentFingerprint: string, trustedSigningPublicKeysPem: string[], allowExpired = false): DecryptedLicense {
+export function decryptStoredLicense(stored: StoredLicenseFile, currentFingerprint: string, trustedSigningPublicKeysPem: string[], allowExpired = false, expectedProductId?: string, devicePrivateKeyPem?: string): DecryptedLicense {
     if (!currentFingerprint || currentFingerprint !== stored.device_fingerprint) {
         throw new Error("device fingerprint mismatch - license is tied to different device");
     }
-    const encrypted = Buffer.from(stored.encrypted_data, "base64");
-    const nonce = Buffer.from(stored.nonce, "base64");
+    if (!stored.envelope) {
+        throw new Error("legacy license format rejected; re-activate against a 0.2.0 server");
+    }
+    const envelopeRaw = Buffer.from(stored.envelope, "base64");
+    const envelope = parseDeviceEnvelope(envelopeRaw);
+    if (envelope.fingerprint !== stored.device_fingerprint) {
+        throw new Error("stored license fingerprint mismatch - license may be tampered");
+    }
+    if (envelope.signing_key_id !== stored.signing_key_id || envelope.serial !== stored.serial) {
+        throw new Error("stored license metadata mismatch - license may be tampered");
+    }
     const signature = Buffer.from(stored.signature, "base64");
     const publicKeyDer = Buffer.from(stored.public_key, "base64");
-    if (!trustedSigningPublicKeysPem.some(pem => {
-        try {
-            return (createPublicKey(pem).export({ type: "spki", format: "der" }) as Buffer).equals(publicKeyDer);
-        } catch {
-            return false;
-        }
-    })) {
-        throw new Error("stored license signing key is not trusted");
+    assertTrustedKey(publicKeyDer, trustedSigningPublicKeysPem);
+    if (envelope.signing_key_id !== createHash("sha256").update(publicKeyDer).digest("hex")) {
+        throw new Error("stored license signing key mismatch");
     }
     const publicKey = createPublicKey({ key: publicKeyDer, format: "der", type: "spki" });
-
-    // The signed digest binds the encrypted payload to this device fingerprint.
-    const combined = Buffer.concat([encrypted, Buffer.from(stored.device_fingerprint || '', 'utf8')]);
-    if (!verifySignature(combined, signature, publicKey)) {
+    if (!verifySignature(licenseEnvelopeSigningPreimage(envelopeRaw, stored.device_fingerprint), signature, publicKey)) {
         throw new Error("stored license signature invalid");
     }
-
-    const transportKey = deriveTransportKey(currentFingerprint, nonce);
-    const decrypted = decryptAesGcm(encrypted, nonce, transportKey);
+    if (!devicePrivateKeyPem) {
+        throw new Error("unsupported envelope: v2 device-sealed license requires the enrolled device private key to decrypt (pass devicePrivateKeyPem / use LicensingClient)");
+    }
+    const decrypted = openDeviceEnvelope(envelope, devicePrivateKeyPem);
     if (decrypted.length <= 32) {
         throw new Error("decrypted payload missing session key");
     }
@@ -111,7 +171,8 @@ export function decryptStoredLicense(stored: StoredLicenseFile, currentFingerpri
     if (!allowExpired && (!Number.isFinite(Date.parse(license.expires_at)) || Date.parse(license.expires_at) <= Date.now())) {
         throw new Error("license expired");
     }
-    if (!allowExpired && license.is_revoked) throw new Error("license revoked");
+    if (license.is_revoked) throw new Error("license revoked"); // allowExpired never waives revocation
+    if (expectedProductId && license.product_id !== expectedProductId) throw new Error("license product does not match configured product");
     license.device_fingerprint = stored.device_fingerprint;
     return { sessionKey, license };
 }

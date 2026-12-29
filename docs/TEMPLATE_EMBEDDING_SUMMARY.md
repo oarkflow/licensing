@@ -78,7 +78,7 @@ export EMAIL_TEMPLATES_DIR=/opt/custom-templates/email
 
 ```bash
 # Templates automatically found in repo
-go run ./cmd/main.go
+go run ./cmd server
 ```
 
 ## Test Results

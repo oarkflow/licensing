@@ -16,6 +16,8 @@
         }
     },
     "scripts": {
-        "verify-fixtures": "php scripts/verify-fixtures.php"
-    }
+        "verify-fixtures": "php scripts/verify-fixtures.php",
+        "test": "php tests/run.php"
+    },
+    "version": "0.2.0"
 }

@@ -17,9 +17,12 @@ final class Client
     private string $appName;
     private string $appVersion;
     private int $timeoutSeconds;
+    /** @var string[] */
+    private array $trustedSigningPublicKeysPem;
+    private int $maxOfflineGraceSeconds;
 
     /**
-     * @param array{server_url:string, allow_insecure_http?:bool, config_dir?:string, license_file?:string, device_key_file?:string, product_id?:string, app_name?:string, app_version?:string, timeout_seconds?:int} $options
+     * @param array{server_url:string, trusted_signing_public_keys_pem:string[], allow_insecure_http?:bool, config_dir?:string, license_file?:string, device_key_file?:string, product_id?:string, app_name?:string, app_version?:string, timeout_seconds?:int, max_offline_grace_seconds?:int} $options trusted_signing_public_keys_pem is REQUIRED: server RSA signing public key(s) provisioned with the app, never fetched from the server/license.
      */
     public function __construct(array $options)
     {
@@ -39,6 +42,13 @@ final class Client
         $this->appName = (string)($options['app_name'] ?? 'php-sdk');
         $this->appVersion = (string)($options['app_version'] ?? '0.1.0');
         $this->timeoutSeconds = (int)($options['timeout_seconds'] ?? 15);
+        $trusted = $options['trusted_signing_public_keys_pem'] ?? [];
+        if (!is_array($trusted) || $trusted === []) {
+            throw new RuntimeException('trusted_signing_public_keys_pem is required: provision the server signing public key with the application');
+        }
+        $this->trustedSigningPublicKeysPem = array_values(array_map('strval', $trusted));
+        $this->maxOfflineGraceSeconds = (int)($options['max_offline_grace_seconds'] ?? 7 * 86400);
+        $this->appVersion = $this->appVersion === '0.1.0' && !isset($options['app_version']) ? '0.2.0' : $this->appVersion;
     }
 
     public function licenseFile(): string
@@ -87,7 +97,10 @@ final class Client
         if (empty($response['success'])) {
             throw new RuntimeException((string)($response['message'] ?? 'activation failed'));
         }
-        $stored = self::storedLicenseFromActivationResponse($response, $identity['fingerprint']);
+        $stored = self::storedLicenseFromActivationResponse($response, $identity['fingerprint'], $this->trustedSigningPublicKeysPem);
+        // Decrypt + expiry/revocation/product check BEFORE persisting.
+        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID);
+        License::checkAndAdvanceClockWatermark($this->configDir);
         $this->saveStoredLicense((string)($options['license_file'] ?? $this->licenseFile), $stored);
         return ['response' => $response, 'stored' => $stored];
     }
@@ -113,9 +126,32 @@ final class Client
         if (empty($response['success'])) {
             throw new RuntimeException((string)($response['message'] ?? 'verification failed'));
         }
-        $stored = self::storedLicenseFromActivationResponse($response, $identity['fingerprint']);
+        $stored = self::storedLicenseFromActivationResponse($response, $identity['fingerprint'], $this->trustedSigningPublicKeysPem);
+        // Decrypt + expiry/revocation/product check BEFORE persisting.
+        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID);
+        License::checkAndAdvanceClockWatermark($this->configDir);
         $this->saveStoredLicense((string)($options['license_file'] ?? $this->licenseFile), $stored);
         return ['response' => $response, 'stored' => $stored];
+    }
+
+    /** Verify the stored license locally (trusted signature, expiry,
+     * revocation, product, clock watermark, offline grace). */
+    public function verifyLocal(array $options = []): array
+    {
+        $identity = $this->deviceIdentity();
+        $path = (string)($options['license_file'] ?? $this->licenseFile);
+        $raw = @file_get_contents($path);
+        $stored = $raw === false ? null : json_decode($raw, true);
+        if (!is_array($stored)) {
+            throw new RuntimeException('stored license not found or invalid');
+        }
+        License::checkAndAdvanceClockWatermark($this->configDir);
+        $result = License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $options['product_id'] ?? $this->productID);
+        $lastCheck = isset($result['license']['last_check_at']) ? strtotime((string)$result['license']['last_check_at']) : false;
+        if ($lastCheck !== false && time() - $lastCheck > $this->maxOfflineGraceSeconds && ($result['license']['check_mode'] ?? '') !== 'none') {
+            throw new RuntimeException('offline grace exceeded; server verification required');
+        }
+        return $result['license'];
     }
 
     /**
@@ -135,7 +171,15 @@ final class Client
             'product_id' => (string)($request['product_id'] ?? ''),
         ];
         $request['device_proof'] = Device::buildProof($identity, $this->requestDeviceChallenge('trial'), 'trial', $proofRequest);
-        return $this->request('POST', '/api/trial', $request);
+        $response = $this->request('POST', '/api/trial', $request);
+        if (empty($response['success']) || empty($response['encrypted_license'])) {
+            throw new RuntimeException((string)($response['message'] ?? 'trial response missing signed license payload; refusing unverified trial'));
+        }
+        $stored = self::storedLicenseFromActivationResponse($response, $identity['fingerprint'], $this->trustedSigningPublicKeysPem);
+        License::decrypt($stored, $identity['fingerprint'], $this->trustedSigningPublicKeysPem, false, $this->productID);
+        License::checkAndAdvanceClockWatermark($this->configDir);
+        $this->saveStoredLicense($this->licenseFile, $stored);
+        return ['response' => $response, 'stored' => $stored];
     }
 
     /**
@@ -144,25 +188,59 @@ final class Client
     public function checkTrial(?string $deviceFingerprint = null): array
     {
         $fingerprint = $deviceFingerprint ?: $this->deviceIdentity()['fingerprint'];
-        return $this->request('GET', '/api/trial/check?device_fingerprint=' . rawurlencode($fingerprint));
+        return $this->request('POST', '/api/trial/check', ['device_fingerprint' => $fingerprint, 'product_id' => $this->productID]);
     }
 
     /**
      * @param array<string,mixed> $response
      * @return array<string,string>
      */
-    public static function storedLicenseFromActivationResponse(array $response, string $deviceFingerprint): array
+    public static function storedLicenseFromActivationResponse(array $response, string $deviceFingerprint, array $trustedSigningPublicKeysPem): array
     {
-        foreach (['encrypted_license', 'nonce', 'signature', 'public_key', 'expires_at'] as $field) {
+        foreach (['encrypted_license', 'signature', 'public_key', 'expires_at'] as $field) {
             if (empty($response[$field])) {
                 throw new RuntimeException("activation response missing {$field}");
             }
         }
+        $hex = static function (string $field) use ($response): string {
+            $value = (string)$response[$field];
+            if ($value === '' || strlen($value) % 2 !== 0 || !ctype_xdigit($value)) {
+                throw new RuntimeException("activation response field {$field} is not valid hex");
+            }
+            $bin = hex2bin($value);
+            if ($bin === false) {
+                throw new RuntimeException("activation response field {$field} is not valid hex");
+            }
+            return $bin;
+        };
+        $envelopeRaw = $hex('encrypted_license');
+        $signature = $hex('signature');
+        $publicKeyDer = self::pemToDer((string)$response['public_key']);
+        $envelope = json_decode($envelopeRaw, true);
+        if (!is_array($envelope) || ($envelope['v'] ?? null) !== 2 || ($envelope['alg'] ?? null) !== 'x25519-hkdf-sha256-aes256gcm') {
+            throw new RuntimeException('legacy license format rejected; re-activate against a 0.2.0 server');
+        }
+        if (($envelope['fingerprint'] ?? null) !== trim($deviceFingerprint)) {
+            throw new RuntimeException('license envelope fingerprint mismatch');
+        }
+        // Verify BEFORE returning anything for persistence: response key must
+        // be in the caller-provisioned trusted set and the RSA-PSS signature
+        // over the v2 envelope digest preimage must verify.
+        License::assertTrustedKey($publicKeyDer, $trustedSigningPublicKeysPem);
+        if (!hash_equals(hash('sha256', $publicKeyDer), (string)($envelope['signing_key_id'] ?? ''))) {
+            throw new RuntimeException('license envelope signing key mismatch');
+        }
+        $preimage = "licensing/license-envelope/v2\n" . $envelopeRaw . "\x00" . trim($deviceFingerprint);
+        if (!Crypto::verifySignature($preimage, $signature, (string)$response['public_key'])) {
+            throw new RuntimeException('activation response signature invalid');
+        }
         return [
-            'encrypted_data' => base64_encode(hex2bin((string)$response['encrypted_license']) ?: ''),
-            'nonce' => base64_encode(hex2bin((string)$response['nonce']) ?: ''),
-            'signature' => base64_encode(hex2bin((string)$response['signature']) ?: ''),
-            'public_key' => base64_encode(self::pemToDer((string)$response['public_key'])),
+            'version' => 2,
+            'envelope' => base64_encode($envelopeRaw),
+            'signing_key_id' => (string)$envelope['signing_key_id'],
+            'serial' => (int)$envelope['serial'],
+            'signature' => base64_encode($signature),
+            'public_key' => base64_encode($publicKeyDer),
             'device_fingerprint' => $deviceFingerprint,
             'expires_at' => (string)$response['expires_at'],
         ];
@@ -177,8 +255,15 @@ final class Client
         if (!is_dir($dir)) {
             mkdir($dir, 0700, true);
         }
-        file_put_contents($path, json_encode($stored, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
-        @chmod($path, 0600);
+        $tmp = $path . '.tmp';
+        $fh = fopen($tmp, 'wb');
+        if ($fh === false) {
+            throw new RuntimeException('failed to write stored license');
+        }
+        chmod($tmp, 0600);
+        fwrite($fh, json_encode($stored, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        fclose($fh);
+        rename($tmp, $path);
     }
 
     /**
@@ -213,6 +298,9 @@ final class Client
                 CURLOPT_HTTPHEADER => $headers,
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_TIMEOUT => $this->timeoutSeconds,
+                CURLOPT_FOLLOWLOCATION => false, // never resend license-key headers on redirect
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_SSL_VERIFYHOST => 2,
             ]);
             if ($method !== 'GET') {
                 curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
@@ -233,6 +321,7 @@ final class Client
                     'content' => $payload,
                     'timeout' => $this->timeoutSeconds,
                     'ignore_errors' => true,
+                    'follow_location' => 0,
                 ],
             ]);
             $raw = file_get_contents($this->serverUrl . $path, false, $context);
@@ -250,7 +339,7 @@ final class Client
         if (!is_array($json)) {
             throw new RuntimeException("invalid JSON response from {$path}");
         }
-        if ($status >= 400) {
+        if ($status >= 300) {
             throw new RuntimeException((string)($json['error'] ?? $json['message'] ?? "request failed with status {$status}"));
         }
         return $json;

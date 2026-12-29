@@ -362,7 +362,7 @@ func TestDeviceLifecycleRejectsRevokedDeviceVerification(t *testing.T) {
 		t.Fatalf("RevokeDevice failed: %v", err)
 	}
 	resp := verifyTestDevice(t, lm, client, license, fp, priv)
-	if resp.Success || resp.Message != "Device is revoked" {
+	if resp.Success || resp.Message != "Device is revoked and cannot verify" {
 		t.Fatalf("expected revoked device verification failure, got %+v", resp)
 	}
 }
@@ -403,7 +403,7 @@ func TestDeviceReplacementTokenReplacesDeviceWithoutIncreasingCount(t *testing.T
 		t.Fatalf("expected new device trusted, got %s", got)
 	}
 	resp := activateTestDevice(t, lm, client, license, "", newPriv, tokenValue)
-	if resp.Success || resp.Message != "replacement token has already been used" {
+	if resp.Success || resp.Message != "Replacement token can only be used by a new device" {
 		t.Fatalf("expected reused replacement token rejection, got %+v", resp)
 	}
 }
@@ -712,14 +712,14 @@ func TestDeviceProofRejectsSpoofedHardwareFingerprintInAttestation(t *testing.T)
 	if device == nil {
 		t.Fatalf("device not found")
 	}
-	if device.AttestationStatus != "rejected" {
-		t.Fatalf("expected attestation status to be 'rejected' for spoofed hw fingerprint, got %q", device.AttestationStatus)
+	if device.AttestationStatus != "unverified:rejected-hardware-fingerprint" {
+		t.Fatalf("expected unverified rejected attestation status, got %q", device.AttestationStatus)
 	}
 	if device.HardwareFingerprint != "" {
 		t.Fatalf("expected hardware fingerprint to be cleared for spoofed value, got %q", device.HardwareFingerprint)
 	}
-	if device.AttestationType != "" {
-		t.Fatalf("expected attestation type to be cleared for spoofed hw fingerprint, got %q", device.AttestationType)
+	if device.AttestationType != "unverified:software" {
+		t.Fatalf("expected attestation type marked unverified, got %q", device.AttestationType)
 	}
 }
 

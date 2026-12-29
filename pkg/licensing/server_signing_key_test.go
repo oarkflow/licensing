@@ -57,7 +57,10 @@ func TestPublicKeyEndpointFromEnvProvider(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to generate key: %v", err)
 	}
-	envProv := newEnvOfflineProvider(map[string][]byte{"envk": priv}, "envk")
+	envProv, err := newEnvOfflineProvider(map[string][]byte{"envk": priv}, "envk")
+	if err != nil {
+		t.Fatal(err)
+	}
 	lm.offlineSigner = envProv
 
 	s := &Server{lm: lm}

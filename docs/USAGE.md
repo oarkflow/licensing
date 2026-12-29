@@ -21,7 +21,7 @@ This document walks through everything you need to operate the licensing server,
    ```bash
    export LICENSE_SERVER_API_KEY="dev-admin-key"
    export LICENSE_SERVER_ALLOW_INSECURE_HTTP=1
-   go run ./cmd/server --http-addr :6601 --allow-insecure-http
+   go run ./cmd server --http-addr :6601 --allow-insecure-http
    ```
    On first boot the server prints a bootstrap admin user, API key, and where it stored the signing public key (`~/.licensing/server_public_key.pem`).
 3. **Create a client record:**
@@ -263,7 +263,7 @@ When a license uses `check_mode"custom"`, the helper client (`client/app.go`) au
    export LICENSE_SERVER_DEFAULT_CHECK_MODE=monthly
    export LICENSE_SERVER_API_KEYS="admin-prod-key"
    ```
-3. Deploy `go run ./cmd/server --http-addr :443`.
+3. Deploy `go run ./cmd server --http-addr :443`.
 4. Use CI to call `/api/licenses` with `plan_slug` per tier.
 5. Distribute the client binary with the licensing server URL supplied by code config or an explicit `--server-url` flag.
 

@@ -10,13 +10,13 @@ import (
 )
 
 type Options struct {
-	Separator      rune // usually '-' or '_'
-	Lowercase      bool
-	MaxLength      int  // 0 = unlimited
-	AsciiOnly      bool // true = transliterate to ASCII
-	AllowUnicode   bool // keep non-latin scripts
-	TrimSeparator  bool
-	Fallback       string // used if slug becomes empty
+	Separator     rune // usually '-' or '_'
+	Lowercase     bool
+	MaxLength     int  // 0 = unlimited
+	AsciiOnly     bool // true = transliterate to ASCII
+	AllowUnicode  bool // keep non-latin scripts
+	TrimSeparator bool
+	Fallback      string // used if slug becomes empty
 }
 
 // DefaultOptions returns safe production defaults

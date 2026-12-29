@@ -1,61 +1,58 @@
 <?php
-
 declare(strict_types=1);
 
-use Oarkflow\Licensing\Crypto;
+// Verifies Go-produced v2 fixtures (docs/fixtures/v2): the PHP SDK verifies
+// envelope/manifest/bundle signatures over exact raw bytes and fails closed
+// on envelope decryption (not yet implemented) and legacy v1 files.
+use Oarkflow\Licensing\Client;
 use Oarkflow\Licensing\License;
+use Oarkflow\Licensing\Offline;
 
 require __DIR__ . '/../vendor/autoload.php';
-
 $repoRoot = realpath(__DIR__ . '/../../..');
 if ($repoRoot === false) {
     throw new RuntimeException('Failed to resolve repository root');
 }
-$fixtureDir = $repoRoot . '/docs/fixtures/v1';
+$v2 = $repoRoot . '/docs/fixtures/v2';
+$meta = json_decode(file_get_contents($v2 . '/fixture_meta.json'), true, 512, JSON_THROW_ON_ERROR);
+$resp = json_decode(file_get_contents($v2 . '/activation_response_v2.json'), true, 512, JSON_THROW_ON_ERROR);
+$fp = $resp['_fixture_device_fingerprint'];
 
-$activationReq = json_decode(file_get_contents($fixtureDir . '/activation_request.json'), true, 512, JSON_THROW_ON_ERROR);
-$activationResp = json_decode(file_get_contents($fixtureDir . '/activation_response.json'), true, 512, JSON_THROW_ON_ERROR);
-$storedLicense = json_decode(file_get_contents($fixtureDir . '/stored_license.json'), true, 512, JSON_THROW_ON_ERROR);
-$licenseData = json_decode(file_get_contents($fixtureDir . '/license_data.json'), true, 512, JSON_THROW_ON_ERROR);
-
-$result = License::decrypt($storedLicense, $activationReq['device_fingerprint'], [$activationResp['public_key']], true);
-if ($result['license'] !== $licenseData) {
-    throw new RuntimeException('Stored license payload mismatch');
+$stored = Client::storedLicenseFromActivationResponse($resp, $fp, [$resp['public_key']]);
+try {
+    License::decrypt($stored, $fp, [$resp['public_key']]);
+    throw new RuntimeException('expected unsupported-envelope failure');
+} catch (RuntimeException $e) {
+    if (!str_contains($e->getMessage(), 'unsupported envelope')) {
+        throw $e;
+    }
+}
+$legacy = json_decode(file_get_contents($repoRoot . '/docs/fixtures/v1/stored_license.json'), true, 512, JSON_THROW_ON_ERROR);
+try {
+    License::decrypt($legacy, $legacy['device_fingerprint'], [$resp['public_key']], true);
+    throw new RuntimeException('expected legacy rejection');
+} catch (RuntimeException $e) {
+    if (!str_contains($e->getMessage(), 'legacy license format rejected')) {
+        throw $e;
+    }
 }
 
-$storedEncrypted = base64_decode($storedLicense['encrypted_data'], true);
-$storedNonce = base64_decode($storedLicense['nonce'], true);
-$storedSignature = base64_decode($storedLicense['signature'], true);
-$storedPublicKeyPem = (static function (string $der): string {
-    $base64 = chunk_split(base64_encode($der), 64, "\n");
-    return "-----BEGIN PUBLIC KEY-----\n{$base64}-----END PUBLIC KEY-----\n";
-})(base64_decode($storedLicense['public_key'], true));
-
-if (!Crypto::verifySignature($storedEncrypted . $storedLicense['device_fingerprint'], $storedSignature, $storedPublicKeyPem)
-    && !Crypto::verifySignature($storedEncrypted, $storedSignature, $storedPublicKeyPem)) {
-    throw new RuntimeException('Stored license signature invalid');
+// Offline: cache the fixture manifest verbatim, then verify the bundle.
+// Trusted keys are PEM in this SDK; build PEM from the raw fixture key.
+$cacheDir = sys_get_temp_dir() . '/lic-php-fixture-' . bin2hex(random_bytes(4));
+mkdir($cacheDir, 0700, true);
+file_put_contents($cacheDir . '/revocation_manifest.json', file_get_contents($v2 . '/revocation_manifest_response.json'));
+$trusted = [$meta['signing_key_id'] => Offline::rawEd25519ToPem(base64_decode($meta['public_key_base64'], true))];
+// Fixture timestamps are fixed; use a wide max age for verification.
+$payload = Offline::verifySignedBundle(
+    file_get_contents($v2 . '/offline_bundle.json'),
+    'https://fixture.invalid',
+    $cacheDir,
+    $meta['device_fingerprint'],
+    $trusted,
+    3650 * 86400
+);
+if (($payload['license_id'] ?? null) !== 'lic-fixture-1' || ($payload['uses_remaining'] ?? null) !== 2) {
+    throw new RuntimeException('offline bundle fixture mismatch');
 }
-
-$activationEncrypted = hex2bin($activationResp['encrypted_license']);
-$activationNonce = Crypto::hexToBinary($activationResp['nonce']);
-$activationSignature = hex2bin($activationResp['signature']);
-$activationKey = Crypto::deriveTransportKey($activationReq['device_fingerprint'], $activationResp['nonce']);
-$activationPublicKey = $activationResp['public_key'];
-
-if (!Crypto::verifySignature($activationEncrypted . $activationReq['device_fingerprint'], $activationSignature, $activationPublicKey)
-    && !Crypto::verifySignature($activationEncrypted, $activationSignature, $activationPublicKey)) {
-    throw new RuntimeException('Activation response signature invalid');
-}
-
-$decryptedActivation = Crypto::decryptAesGcm($activationEncrypted, $activationNonce, $activationKey);
-$activationSessionKey = substr($decryptedActivation, 0, 32);
-if ($activationSessionKey !== $result['sessionKey']) {
-    throw new RuntimeException('Activation session key mismatch');
-}
-$activationPayload = json_decode(substr($decryptedActivation, 32), true, 512, JSON_THROW_ON_ERROR);
-$activationPayload['device_fingerprint'] = $storedLicense['device_fingerprint'];
-if ($activationPayload !== $licenseData) {
-    throw new RuntimeException('Activation payload mismatch');
-}
-
-echo "PHP SDK fixture verification passed ✅" . PHP_EOL;
+echo "PHP SDK v2 fixture verification passed (envelope decrypt fails closed)" . PHP_EOL;

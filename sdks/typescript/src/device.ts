@@ -5,11 +5,12 @@ import {
     generateKeyPairSync,
     sign as signData,
 } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { ActivationRequest, DeviceChallenge, DeviceProof, DeviceProofPurpose } from "./types.js";
 
 export interface DeviceIdentity {
+    /** Secret: never log, serialize, or send this. Prefer buildDeviceProof(). */
     privateKeyPem: string;
     publicKeyRaw: Buffer;
     fingerprint: string;
@@ -22,13 +23,14 @@ export function loadOrCreateDeviceIdentity(deviceKeyFile: string): DeviceIdentit
     let privateKeyPem: string;
     try {
         privateKeyPem = readFileSync(deviceKeyFile, "utf8");
+        chmodSync(deviceKeyFile, 0o600); // tighten pre-existing loose perms
     } catch {
         const pair = generateKeyPairSync("ed25519", {
             privateKeyEncoding: { type: "pkcs8", format: "pem" },
             publicKeyEncoding: { type: "spki", format: "pem" },
         });
         privateKeyPem = pair.privateKey;
-        writeFileSync(deviceKeyFile, privateKeyPem, { encoding: "utf8", mode: 0o600 });
+        writeFileSync(deviceKeyFile, privateKeyPem, { encoding: "utf8", mode: 0o600, flag: "wx" });
     }
 
     const privateKey = createPrivateKey(privateKeyPem);

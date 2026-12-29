@@ -1,3 +1,5 @@
+> **0.2.0:** every SDK requires provisioned trusted signing keys and fails closed without them; unverified licenses are never persisted. No compliance certification is claimed.
+
 # Licensing SDKs
 
 This directory contains official SDK implementations for integrating the Licensing system into applications written in various programming languages.
@@ -6,7 +8,7 @@ This directory contains official SDK implementations for integrating the Licensi
 
 | SDK | Language | Status | Features |
 |-----|----------|--------|----------|
-| [golang](./golang/) | Go | ✅ Complete | Full client, activation, verification, background checks |
+| [golang](../../licensing-go/ (separate module)) | Go | ✅ Complete | Full client, activation, verification, background checks |
 | [typescript](./typescript/) | TypeScript/Node.js | ✅ Decrypt/Verify | License loading, signature verification, decryption |
 | [php](./php/) | PHP 8.2+ | ✅ Decrypt/Verify | License loading, signature verification, decryption |
 

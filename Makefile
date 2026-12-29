@@ -1,47 +1,63 @@
-docker: build deploy-docker
-deploy-docker:
-	bash build.sh
-
+# Licensing server 0.2.0
+VERSION ?= 0.2.0
 SQLITE_DB ?= $(CURDIR)/data/licensing.db
 BACKUP_DIR ?= $(CURDIR)/backups
-RESTORE_HEALTH_URL ?=
 LOCAL_SINGLE_NODE_ENV ?= $(CURDIR)/.env.single-node
 LOCAL_SINGLE_NODE_DIR ?= $(CURDIR)/runtime/single-node
 
-build-run: build run
+.PHONY: build build-web run check-config test vet docker backup restore-verify migrate audit-verify
 
-build:
-	cd web && pnpm install && pnpm build && rm -rf ../dist && mv dist ../dist
+## build: frontend (npm) + backend binary ./licensing-server
+build: build-web
+	go build -trimpath -ldflags "-s -w -X main.buildVersion=$(VERSION)" -o licensing-server ./cmd/
 
-run:
-	go run ./cmd/
+build-web:
+	npm ci --no-audit --no-fund && npm run build
+
+build-backend:
+	go build -trimpath -ldflags "-s -w -X main.buildVersion=$(VERSION)" -o licensing-server ./cmd/
+
+run: build-backend
+	./licensing-server server
 
 check-config:
 	go run ./cmd/ check-config
 
-run-distribution:
-	go run -tags distribution ./cmd/
+test:
+	go test ./...
 
-build-distribution:
-	go build -tags distribution -o licensing-server ./cmd/
+vet:
+	go vet ./...
+
+docker:
+	docker build --build-arg VERSION=$(VERSION) -t licensing-server:$(VERSION) .
 
 docker-distribution:
-	docker compose build --build-arg PLATFORM=linux/amd64 --build-arg GO_BUILD_TAGS=distribution
+	docker build --build-arg VERSION=$(VERSION) --build-arg GO_BUILD_TAGS=distribution -t licensing-server:distribution .
 
+run-distribution:
+	go run -tags distribution ./cmd/ server
+
+build-distribution:
+	go build -tags distribution -trimpath -ldflags "-s -w -X main.buildVersion=$(VERSION)" -o licensing-server ./cmd/
+
+## Migrations are runtime DDL versioned in code (schema_version table);
+## there is no external migrator. See migrations/README.md.
 migrate:
-	migrator cli migrate --verbose=true
+	go run ./cmd/ migrate --db "$(SQLITE_DB)"
 
-migrate-status:
-	migrator cli status
+backup:
+	go run ./cmd/ backup --db "$(SQLITE_DB)" --out "$(BACKUP_DIR)"
 
-seed-catalog:
-	migrator cli seed --include-raw=true --verbose=true
+# Usage: make restore-verify BACKUP_DIR_PATH=backups/licensing-backup-<ts>
+restore-verify:
+	go run ./cmd/ restore --from "$(BACKUP_DIR_PATH)" --db "$(SQLITE_DB)" --verify-only
 
-backup-sqlite:
-	scripts/backup_sqlite.sh "$(SQLITE_DB)" "$(BACKUP_DIR)"
+audit-verify:
+	go run ./cmd/ audit-verify
 
-restore-sqlite-verify:
-	scripts/restore_sqlite_verify.sh "$(BACKUP_FILE)" "$(SQLITE_DB)" "$(RESTORE_HEALTH_URL)"
+fingerprint-keygen:
+	go build -ldflags "-s -w" -o device-keygen ./cmd/device-keygen
 
 single-node-prepare:
 	LOCAL_SINGLE_NODE_ENV="$(LOCAL_SINGLE_NODE_ENV)" LOCAL_SINGLE_NODE_DIR="$(LOCAL_SINGLE_NODE_DIR)" scripts/local_single_node_setup.sh
@@ -50,21 +66,7 @@ single-node-check:
 	GOCACHE="$(LOCAL_SINGLE_NODE_DIR)/go-build-cache" LICENSE_SERVER_ENV_FILE="$(LOCAL_SINGLE_NODE_ENV)" go run ./cmd/ check-config
 
 single-node-run:
-	GOCACHE="$(LOCAL_SINGLE_NODE_DIR)/go-build-cache" LICENSE_SERVER_ENV_FILE="$(LOCAL_SINGLE_NODE_ENV)" go run ./cmd/
+	GOCACHE="$(LOCAL_SINGLE_NODE_DIR)/go-build-cache" LICENSE_SERVER_ENV_FILE="$(LOCAL_SINGLE_NODE_ENV)" go run ./cmd/ server
 
 single-node-backup:
-	LICENSE_SERVER_ENV_FILE="$(LOCAL_SINGLE_NODE_ENV)" LICENSE_SERVER_BACKUP_MARKER_FILE="$(LOCAL_SINGLE_NODE_DIR)/backups/latest.json" scripts/backup_sqlite.sh "$(LOCAL_SINGLE_NODE_DIR)/data/licensing.db" "$(LOCAL_SINGLE_NODE_DIR)/backups"
-
-# Device fingerprinting tool
-fingerprint-keygen:
-	go build -ldflags "-s -w" -o device-keygen ./cmd/device-keygen
-
-fingerprint-build:
-	bash scripts/build-fingerprint.sh
-
-fingerprint: fingerprint-build
-
-fingerprint-all: fingerprint-keygen fingerprint-build
-
-single-node-rehearse:
-	APP_ENV=production LICENSE_SERVER_ENV_FILE="$(LOCAL_SINGLE_NODE_ENV)" SQLITE_DB="$(LOCAL_SINGLE_NODE_DIR)/data/licensing.db" BACKUP_DIR="$(LOCAL_SINGLE_NODE_DIR)/backups" AUDIT_DB="$(LOCAL_SINGLE_NODE_DIR)/data/audit.db" MIGRATOR_DIR="$(LOCAL_SINGLE_NODE_DIR)" LICENSING_SERVER_BIN="$(LOCAL_SINGLE_NODE_DIR)/licensing-server" scripts/production_rehearsal.sh
+	LICENSE_SERVER_ENV_FILE="$(LOCAL_SINGLE_NODE_ENV)" LICENSE_SERVER_BACKUP_MARKER_FILE="$(LOCAL_SINGLE_NODE_DIR)/backups/latest.json" go run ./cmd/ backup --db "$(LOCAL_SINGLE_NODE_DIR)/data/licensing.db" --out "$(LOCAL_SINGLE_NODE_DIR)/backups"

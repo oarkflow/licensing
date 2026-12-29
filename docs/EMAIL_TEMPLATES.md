@@ -48,7 +48,7 @@ export EMAIL_TEMPLATES_DIR=/opt/myapp/custom-templates/email
 When running from source (`go run`), the loader automatically finds templates in the repository:
 
 ```bash
-go run ./cmd/main.go
+go run ./cmd server
 # Finds templates in ./templates/email
 ```
 

@@ -48,7 +48,7 @@ try {
 // Try to sync manifest
 try {
     $manifest = Offline::syncManifest($server, $cacheDir, null, $trustedKeys);
-    echo "Manifest synced: generated_at=" . ($manifest['generated_at'] ?? 'unknown') . PHP_EOL;
+    echo "Manifest synced: serial=" . ($manifest['serial'] ?? 'unknown') . PHP_EOL;
 } catch (Throwable $e) {
     echo "Failed to sync manifest: " . $e->getMessage() . PHP_EOL;
 }

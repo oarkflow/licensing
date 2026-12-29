@@ -3,11 +3,12 @@ package licensing
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base32"
 	"encoding/base64"
@@ -20,11 +21,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"crypto/ed25519"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/oarkflow/licensing/pkg/auth"
+	licensingcrypto "github.com/oarkflow/licensing/pkg/crypto"
 	zlog "github.com/oarkflow/zlog"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -40,12 +43,18 @@ var licenseKeyEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 const (
 	defaultCustomCheckInterval = 24 * time.Hour
 	minCustomCheckInterval     = 5 * time.Minute
+	// maxCustomCheckInterval caps how long a client may go between
+	// server checks under a custom policy (revocation latency bound).
+	maxCustomCheckInterval = 7 * 24 * time.Hour
 )
 
+// normalizeCheckMode maps an unset/unknown mode to the safe default:
+// a custom 24-hour check interval. Before 0.2.0 the default was yearly,
+// so a revoked license could keep verifying locally for up to a year
+// even while online. Explicitly configured modes (including yearly and
+// none) are operator choices and are preserved; the client additionally
+// caps effective check latency (see pkg/client MaxCheckInterval).
 func normalizeCheckMode(mode LicenseCheckMode) LicenseCheckMode {
-	if mode == "" {
-		return LicenseCheckModeYearly
-	}
 	switch mode {
 	case LicenseCheckModeNone,
 		LicenseCheckModeEachRun,
@@ -54,7 +63,7 @@ func normalizeCheckMode(mode LicenseCheckMode) LicenseCheckMode {
 		LicenseCheckModeCustom:
 		return mode
 	default:
-		return LicenseCheckModeYearly
+		return LicenseCheckModeCustom
 	}
 }
 
@@ -64,6 +73,9 @@ func normalizeCheckInterval(mode LicenseCheckMode, interval time.Duration) time.
 	}
 	if interval < minCustomCheckInterval {
 		return defaultCustomCheckInterval
+	}
+	if interval > maxCustomCheckInterval {
+		return maxCustomCheckInterval
 	}
 	return interval
 }
@@ -159,6 +171,31 @@ type LicenseManager struct {
 	mu                   sync.RWMutex
 	defaultCheckMode     LicenseCheckMode
 	defaultCheckInterval time.Duration
+	// locks serializes license-core mutations within this process;
+	// cross-process atomicity comes from AtomicStorage (core_atomic.go).
+	locks coreLocks
+	// envelopeSerial is the monotonic serial stamped into license
+	// envelopes for client anti-rollback. Seeded from wall-clock
+	// nanoseconds; see core_manifest.go for the honest limits.
+	envelopeSerial atomic.Uint64
+	// appVaultLimiter bounds bundle-key releases per license+device.
+	appVaultMu       sync.Mutex
+	appVaultAttempts map[string][]time.Time
+}
+
+// nextEnvelopeSerial returns a strictly increasing serial.
+func (lm *LicenseManager) nextEnvelopeSerial() uint64 {
+	for {
+		now := uint64(time.Now().UTC().UnixNano())
+		current := lm.envelopeSerial.Load()
+		next := now
+		if current >= next {
+			next = current + 1
+		}
+		if lm.envelopeSerial.CompareAndSwap(current, next) {
+			return next
+		}
+	}
 }
 
 func NewLicenseManager(storage Storage) (*LicenseManager, error) {
@@ -177,16 +214,20 @@ func NewLicenseManager(storage Storage) (*LicenseManager, error) {
 		signerID:             signer.ID(),
 		offlineSigner:        nil,
 		offlineSignerID:      "",
-		defaultCheckMode:     LicenseCheckModeYearly,
+		defaultCheckMode:     LicenseCheckModeCustom,
 		defaultCheckInterval: defaultCustomCheckInterval,
 	}
 
-	// Configure offline signing provider if available
-	if offSigner, err2 := BuildOfflineSigningProviderFromEnv(storage); err2 == nil {
-		lm.offlineSigner = offSigner
-		if id, err3 := offSigner.ActiveKeyID(); err3 == nil {
-			lm.offlineSignerID = id
-		}
+	// Configure offline signing provider. A misconfigured provider is a
+	// startup error, not a silent downgrade to unsigned offline bundles.
+	offSigner, err := BuildOfflineSigningProviderFromEnv(storage)
+	if err != nil {
+		_ = signer.Close()
+		return nil, fmt.Errorf("failed to configure offline signing provider: %w", err)
+	}
+	lm.offlineSigner = offSigner
+	if id, err := offSigner.ActiveKeyID(); err == nil {
+		lm.offlineSignerID = id
 	}
 
 	path, err := lm.savePublicKey()
@@ -328,10 +369,15 @@ func (lm *LicenseManager) ensureLicenseEntitlements(ctx context.Context, license
 	}
 
 	if plan == nil {
+		if productID == "" && planID == "" {
+			// Legacy slug-only license with no plan record: no
+			// entitlements to compute; the license itself still verifies.
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("failed to find plan: %w", err)
 		}
-		return nil // No plan found, can't compute entitlements
+		return fmt.Errorf("plan not found for license entitlements")
 	}
 
 	// Update license with plan info if missing
@@ -362,6 +408,22 @@ func (lm *LicenseManager) Close() error {
 	return nil
 }
 
+// MinAdminPasswordLength is the 0.2.0 admin password policy minimum.
+const MinAdminPasswordLength = 12
+
+func validateAdminPassword(password string) error {
+	if utf8.RuneCountInString(password) < MinAdminPasswordLength {
+		return fmt.Errorf("password must be at least %d characters", MinAdminPasswordLength)
+	}
+	if len(password) > 72 { // bcrypt input limit; reject, never truncate
+		return fmt.Errorf("password must be at most 72 bytes")
+	}
+	return nil
+}
+
+// EnsureDefaultAdmin seeds the bootstrap superadmin (persisted role
+// superadmin) with an explicitly scoped, expiring API key when no
+// admin exists yet.
 func (lm *LicenseManager) EnsureDefaultAdmin(ctx context.Context) (*AdminUser, string, string, error) {
 	users, err := lm.storage.ListAdminUsers(ctx)
 	if err != nil {
@@ -374,25 +436,37 @@ func (lm *LicenseManager) EnsureDefaultAdmin(ctx context.Context) (*AdminUser, s
 	if err != nil {
 		return nil, "", "", err
 	}
-	user, err := lm.CreateAdminUser(ctx, "admin", password)
+	user, err := lm.CreateAdminUserWithRole(ctx, "admin", password, AdminRoleSuperadmin)
 	if err != nil {
 		return nil, "", "", err
 	}
-	apiKey, _, err := lm.GenerateAPIKey(ctx, user.ID)
+	apiKey, _, err := lm.GenerateAPIKeyWithOptions(ctx, user.ID, APIKeyOptions{
+		Scopes:    []string{"admin:*"},
+		ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
+	})
 	if err != nil {
 		return user, password, "", err
 	}
 	return user, password, apiKey, nil
 }
 
+// CreateAdminUser creates an admin with the default persisted role
+// "admin". Use CreateAdminUserWithRole for any other role.
 func (lm *LicenseManager) CreateAdminUser(ctx context.Context, username, password string) (*AdminUser, error) {
+	return lm.CreateAdminUserWithRole(ctx, username, password, AdminRoleAdmin)
+}
+
+func (lm *LicenseManager) CreateAdminUserWithRole(ctx context.Context, username, password, role string) (*AdminUser, error) {
 	username = strings.TrimSpace(username)
-	password = strings.TrimSpace(password)
 	if username == "" {
 		return nil, fmt.Errorf("admin username is required")
 	}
-	if len(password) < 8 {
-		return nil, fmt.Errorf("password must be at least 8 characters")
+	if err := validateAdminPassword(password); err != nil {
+		return nil, err
+	}
+	normalizedRole := normalizeAdminRole(role)
+	if normalizedRole == "" {
+		return nil, fmt.Errorf("unknown admin role %q", role)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -403,10 +477,31 @@ func (lm *LicenseManager) CreateAdminUser(ctx context.Context, username, passwor
 		ID:           uuid.New().String(),
 		Username:     username,
 		PasswordHash: hash,
+		Role:         normalizedRole,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
 	if err := lm.storage.CreateAdminUser(ctx, user); err != nil {
+		return nil, err
+	}
+	return user, nil
+}
+
+// SetAdminUserRole persists a new role for an admin account. This is
+// the durable replacement for in-process role assignment: the server
+// must call this (not only auth.AssignRole) so roles survive restart.
+func (lm *LicenseManager) SetAdminUserRole(ctx context.Context, userID, role string) (*AdminUser, error) {
+	normalizedRole := normalizeAdminRole(role)
+	if normalizedRole == "" {
+		return nil, fmt.Errorf("unknown admin role %q", role)
+	}
+	user, err := lm.storage.GetAdminUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	user.Role = normalizedRole
+	user.UpdatedAt = time.Now()
+	if err := lm.storage.UpdateAdminUser(ctx, user); err != nil {
 		return nil, err
 	}
 	return user, nil
@@ -444,8 +539,8 @@ func (lm *LicenseManager) ChangeAdminPassword(ctx context.Context, userID, curre
 		return fmt.Errorf("current password is incorrect")
 	}
 
-	if len(newPassword) < 8 {
-		return fmt.Errorf("new password must be at least 8 characters")
+	if err := validateAdminPassword(newPassword); err != nil {
+		return err
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
@@ -516,29 +611,95 @@ func normalizeStringList(values []string) []string {
 	return normalized
 }
 
+// API key policy (0.2.0): no empty-scope keys and no non-expiring
+// keys are minted, and validation rejects both (legacy records must
+// be re-issued). Defaults: role-derived scopes for admin keys,
+// licenses:read for client keys, 90-day expiry, 365-day maximum.
+const (
+	defaultAPIKeyLifetime = 90 * 24 * time.Hour
+	maxAPIKeyLifetime     = 365 * 24 * time.Hour
+)
+
+// clientAPIKeyScopes is the allowlist a client (non-admin) key may carry.
+var clientAPIKeyScopes = map[string]bool{
+	"licenses:read": true, "catalog:read": true,
+	"subscriptions:read": true, "billing:read": true,
+}
+
+func normalizeAPIKeyExpiry(expiresAt, now time.Time) (time.Time, error) {
+	if expiresAt.IsZero() {
+		return now.Add(defaultAPIKeyLifetime), nil
+	}
+	if !expiresAt.After(now) {
+		return time.Time{}, fmt.Errorf("api key expiry must be in the future")
+	}
+	if expiresAt.After(now.Add(maxAPIKeyLifetime)) {
+		return time.Time{}, fmt.Errorf("api key expiry must be within %d days", int(maxAPIKeyLifetime.Hours()/24))
+	}
+	return expiresAt, nil
+}
+
+func validateAPIKeyScopes(scopes []string, clientKey bool) ([]string, error) {
+	normalized := normalizeStringList(scopes)
+	for i, scope := range normalized {
+		normalized[i] = strings.ToLower(scope)
+	}
+	normalized = normalizeStringList(normalized)
+	for _, scope := range normalized {
+		if clientKey {
+			if !clientAPIKeyScopes[scope] {
+				return nil, fmt.Errorf("scope %q is not allowed for client api keys", scope)
+			}
+		} else if !auth.KnownScopes[scope] {
+			return nil, fmt.Errorf("unknown api key scope %q", scope)
+		}
+	}
+	return normalized, nil
+}
+
+// GenerateAPIKey mints an admin key with explicit role-derived scopes
+// and a default expiry. It never creates an empty-scope key; an
+// account with no recognized persisted role gets an error instead.
 func (lm *LicenseManager) GenerateAPIKey(ctx context.Context, userID string) (string, *APIKeyRecord, error) {
 	return lm.GenerateAPIKeyWithOptions(ctx, userID, APIKeyOptions{})
 }
 
 func (lm *LicenseManager) GenerateAPIKeyWithOptions(ctx context.Context, userID string, opts APIKeyOptions) (string, *APIKeyRecord, error) {
-	if _, err := lm.storage.GetAdminUser(ctx, userID); err != nil {
+	user, err := lm.storage.GetAdminUser(ctx, userID)
+	if err != nil {
+		return "", nil, err
+	}
+	scopes, err := validateAPIKeyScopes(opts.Scopes, false)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(scopes) == 0 {
+		// Default to the account's persisted role scopes — explicit,
+		// never empty, never broader than the role.
+		scopes = auth.RoleScopes(auth.Role(normalizeAdminRole(user.Role)))
+		if len(scopes) == 0 {
+			return "", nil, fmt.Errorf("api key scopes are required (account has no recognized role)")
+		}
+	}
+	now := time.Now()
+	expiresAt, err := normalizeAPIKeyExpiry(opts.ExpiresAt, now)
+	if err != nil {
 		return "", nil, err
 	}
 	secret, err := lm.randomSecret(24)
 	if err != nil {
 		return "", nil, err
 	}
-	hash := hashAPIKey(secret)
 	record := &APIKeyRecord{
 		ID:             uuid.New().String(),
 		UserID:         userID,
-		Hash:           hash,
+		Hash:           hashAPIKey(secret),
 		Prefix:         strings.ToUpper(secret[:8]),
-		Scopes:         normalizeStringList(opts.Scopes),
+		Scopes:         scopes,
 		AllowedIPs:     normalizeStringList(opts.AllowedIPs),
 		AllowedOrigins: normalizeStringList(opts.AllowedOrigins),
-		ExpiresAt:      opts.ExpiresAt,
-		CreatedAt:      time.Now(),
+		ExpiresAt:      expiresAt,
+		CreatedAt:      now,
 	}
 	if err := lm.storage.SaveAPIKey(ctx, record); err != nil {
 		return "", nil, err
@@ -553,23 +714,46 @@ func (lm *LicenseManager) ListAPIKeysByUser(ctx context.Context, userID string) 
 	return lm.storage.ListAPIKeysByUser(ctx, userID)
 }
 
-// GenerateClientAPIKey generates a new API key associated with a client (non-admin).
+// GenerateClientAPIKey generates a least-scope, expiring API key
+// associated with a client (non-admin): licenses:read, 90 days.
 func (lm *LicenseManager) GenerateClientAPIKey(ctx context.Context, clientID string) (string, *APIKeyRecord, error) {
-	if _, err := lm.GetClient(ctx, clientID); err != nil {
+	return lm.GenerateClientAPIKeyWithOptions(ctx, clientID, APIKeyOptions{})
+}
+
+func (lm *LicenseManager) GenerateClientAPIKeyWithOptions(ctx context.Context, clientID string, opts APIKeyOptions) (string, *APIKeyRecord, error) {
+	client, err := lm.GetClient(ctx, clientID)
+	if err != nil {
+		return "", nil, err
+	}
+	if client.Status == ClientStatusBanned {
+		return "", nil, fmt.Errorf("client is banned")
+	}
+	scopes, err := validateAPIKeyScopes(opts.Scopes, true)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(scopes) == 0 {
+		scopes = []string{"licenses:read"}
+	}
+	now := time.Now()
+	expiresAt, err := normalizeAPIKeyExpiry(opts.ExpiresAt, now)
+	if err != nil {
 		return "", nil, err
 	}
 	secret, err := lm.randomSecret(24)
 	if err != nil {
 		return "", nil, err
 	}
-	hash := hashAPIKey(secret)
 	record := &APIKeyRecord{
-		ID:        uuid.New().String(),
-		UserID:    "", // no admin user
-		ClientID:  clientID,
-		Hash:      hash,
-		Prefix:    strings.ToUpper(secret[:8]),
-		CreatedAt: time.Now(),
+		ID:             uuid.New().String(),
+		ClientID:       clientID,
+		Hash:           hashAPIKey(secret),
+		Prefix:         strings.ToUpper(secret[:8]),
+		Scopes:         scopes,
+		AllowedIPs:     normalizeStringList(opts.AllowedIPs),
+		AllowedOrigins: normalizeStringList(opts.AllowedOrigins),
+		ExpiresAt:      expiresAt,
+		CreatedAt:      now,
 	}
 	if err := lm.storage.SaveAPIKey(ctx, record); err != nil {
 		return "", nil, err
@@ -585,27 +769,58 @@ func (lm *LicenseManager) ListAPIKeysByClient(ctx context.Context, clientID stri
 	return lm.storage.ListAPIKeysByClient(ctx, clientID)
 }
 
+// touchAPIKeyLastUsed records key use via the throttled atomic update
+// when available, instead of a full-row read-modify-write per request.
+func (lm *LicenseManager) touchAPIKeyLastUsed(ctx context.Context, record *APIKeyRecord) {
+	now := time.Now()
+	record.LastUsed = now
+	if atomic, ok := lm.atomicStorage(); ok {
+		if _, err := atomic.TouchAPIKeyLastUsed(ctx, record.ID, now); err != nil {
+			zlog.Error("failed to update api key usage", zlog.Err(err))
+		}
+		return
+	}
+	if err := lm.storage.UpdateAPIKey(ctx, record); err != nil {
+		zlog.Error("failed to update api key usage", zlog.Err(err))
+	}
+}
+
+func validateAPIKeyRecordUsable(record *APIKeyRecord) error {
+	if len(normalizeStringList(record.Scopes)) == 0 {
+		return fmt.Errorf("api key has no scopes; re-issue it with explicit scopes")
+	}
+	if record.ExpiresAt.IsZero() {
+		return fmt.Errorf("api key has no expiry; re-issue it with an expiry")
+	}
+	if time.Now().After(record.ExpiresAt) {
+		return fmt.Errorf("api key expired")
+	}
+	return nil
+}
+
 // ValidateClientAPIKey validates an API key and returns the associated client if it's a client key
 func (lm *LicenseManager) ValidateClientAPIKey(ctx context.Context, token string) (*Client, *APIKeyRecord, error) {
 	if token == "" {
 		return nil, nil, fmt.Errorf("api key required")
 	}
-	hash := hashAPIKey(token)
-	record, err := lm.storage.GetAPIKeyByHash(ctx, hash)
+	record, err := lm.storage.GetAPIKeyByHash(ctx, hashAPIKey(token))
 	if err != nil {
 		return nil, nil, err
 	}
 	if record.ClientID == "" {
 		return nil, nil, fmt.Errorf("not a client API key")
 	}
+	if err := validateAPIKeyRecordUsable(record); err != nil {
+		return nil, nil, err
+	}
 	client, err := lm.GetClient(ctx, record.ClientID)
 	if err != nil {
 		return nil, nil, err
 	}
-	record.LastUsed = time.Now()
-	if err := lm.storage.UpdateAPIKey(ctx, record); err != nil {
-		zlog.Error("failed to update api key usage", zlog.Err(err))
+	if !clientUsable(client) {
+		return nil, nil, fmt.Errorf("client is not active")
 	}
+	lm.touchAPIKeyLastUsed(ctx, record)
 	return client, record, nil
 }
 
@@ -629,25 +844,21 @@ func (lm *LicenseManager) ValidateAPIKeyRecord(ctx context.Context, token string
 	if token == "" {
 		return nil, nil, fmt.Errorf("api key required")
 	}
-	hash := hashAPIKey(token)
-	record, err := lm.storage.GetAPIKeyByHash(ctx, hash)
+	record, err := lm.storage.GetAPIKeyByHash(ctx, hashAPIKey(token))
 	if err != nil {
 		return nil, nil, err
 	}
 	if record.UserID == "" {
 		return nil, nil, fmt.Errorf("not an admin API key")
 	}
-	if !record.ExpiresAt.IsZero() && time.Now().After(record.ExpiresAt) {
-		return nil, nil, fmt.Errorf("api key expired")
+	if err := validateAPIKeyRecordUsable(record); err != nil {
+		return nil, nil, err
 	}
 	user, err := lm.storage.GetAdminUser(ctx, record.UserID)
 	if err != nil {
 		return nil, nil, err
 	}
-	record.LastUsed = time.Now()
-	if err := lm.storage.UpdateAPIKey(ctx, record); err != nil {
-		zlog.Error("failed to update api key usage", zlog.Err(err))
-	}
+	lm.touchAPIKeyLastUsed(ctx, record)
 	return user, record, nil
 }
 
@@ -846,9 +1057,9 @@ func (lm *LicenseManager) GenerateLicense(ctx context.Context, clientID string, 
 }
 
 func (lm *LicenseManager) GenerateLicenseWithOptions(ctx context.Context, clientID string, duration time.Duration, maxDevices int, planSlug string, mode LicenseCheckMode, interval time.Duration, opts *GenerateLicenseOptions) (*License, error) {
-	if maxDevices <= 0 {
-		maxDevices = 1
-	}
+	// maxDevices <= 0 means "plan default" (plan MaxDevices, itself
+	// defaulting to 1 when 0) — never unlimited. An explicit positive
+	// value is the operator's seat limit for this license.
 	planSlug = strings.TrimSpace(planSlug)
 	if planSlug == "" {
 		return nil, fmt.Errorf("plan slug is required")
@@ -891,6 +1102,9 @@ func (lm *LicenseManager) GenerateLicenseWithOptions(ctx context.Context, client
 				return nil, fmt.Errorf("plan is not active")
 			}
 			planSlug = plan.Slug
+			if maxDevices <= 0 {
+				maxDevices = plan.EffectiveMaxDevices()
+			}
 			if plan.IsTrial || opts.IsTrial {
 				isTrial = true
 				trialStartedAt = time.Now()
@@ -908,7 +1122,11 @@ func (lm *LicenseManager) GenerateLicenseWithOptions(ctx context.Context, client
 		applyFeatureScopeSelections(entitlements, featureSelections)
 	}
 
-	licenseKey := lm.generateLicenseKey(client.Email, client.ID)
+	maxDevices = effectiveMaxDevices(maxDevices)
+	licenseKey, err := lm.generateLicenseKey(client.Email, client.ID)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now()
 	license := &License{
 		ID:                 uuid.New().String(),
@@ -948,30 +1166,17 @@ func (lm *LicenseManager) UpdateLicenseEntitlements(ctx context.Context, license
 	if strings.TrimSpace(licenseID) == "" {
 		return nil, fmt.Errorf("license_id is required")
 	}
-	license, err := lm.storage.GetLicense(ctx, licenseID)
-	if err != nil {
-		return nil, err
-	}
-	productID := strings.TrimSpace(license.ProductID)
-	planID := strings.TrimSpace(license.PlanID)
-	if productID == "" || planID == "" {
-		return nil, fmt.Errorf("license is missing product or plan information")
-	}
-	entitlements, err := lm.storage.ComputeLicenseEntitlements(ctx, productID, planID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to compute entitlements: %w", err)
-	}
-	if err := lm.applyRedeemedCouponsToEntitlements(ctx, license, entitlements); err != nil {
-		return nil, fmt.Errorf("failed to apply coupon redemptions: %w", err)
-	}
-	if len(selections) > 0 {
-		applyFeatureScopeSelections(entitlements, selections)
-	}
-	license.Entitlements = entitlements
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, fmt.Errorf("failed to persist license entitlements: %w", err)
-	}
-	return license, nil
+	return lm.mutateLicenseByID(ctx, licenseID, func(ctx context.Context, license *License) error {
+		entitlements, err := lm.computeLicenseEntitlementsWithCoupons(ctx, license)
+		if err != nil {
+			return err
+		}
+		if len(selections) > 0 {
+			applyFeatureScopeSelections(entitlements, selections)
+		}
+		license.Entitlements = entitlements
+		return nil
+	})
 }
 
 func (lm *LicenseManager) computeLicenseEntitlementsWithCoupons(ctx context.Context, license *License) (*LicenseEntitlements, error) {
@@ -1019,13 +1224,31 @@ func (lm *LicenseManager) applyRedeemedCouponsToEntitlements(ctx context.Context
 	return nil
 }
 
+// minCouponCodeLength is the entropy floor for admin-chosen coupon
+// codes. Codes are bearer secrets stored only as hashes; short codes
+// are guessable even with rate limiting. Empty code generates a strong
+// random code, returned once via the returned record's Code field
+// before hashing (callers must capture it; storage holds only the hash).
+const minCouponCodeLength = 16
+
 func (lm *LicenseManager) CreateCouponCode(ctx context.Context, coupon *CouponCode) (*CouponCode, error) {
 	if coupon == nil {
 		return nil, fmt.Errorf("coupon is required")
 	}
 	coupon.Code = normalizeCouponCode(coupon.Code)
-	if coupon.Code == "" || strings.TrimSpace(coupon.Name) == "" {
-		return nil, fmt.Errorf("coupon code and name are required")
+	if strings.TrimSpace(coupon.Name) == "" {
+		return nil, fmt.Errorf("coupon name is required")
+	}
+	generatedCode := ""
+	if coupon.Code == "" {
+		secret, err := lm.randomSecret(16)
+		if err != nil {
+			return nil, err
+		}
+		generatedCode = secret
+		coupon.Code = secret
+	} else if len(coupon.Code) < minCouponCodeLength {
+		return nil, fmt.Errorf("coupon code must be at least %d characters (or empty to generate one)", minCouponCodeLength)
 	}
 	now := time.Now()
 	if coupon.ID == "" {
@@ -1038,10 +1261,20 @@ func (lm *LicenseManager) CreateCouponCode(ctx context.Context, coupon *CouponCo
 	if !coupon.StartsAt.IsZero() && !coupon.ExpiresAt.IsZero() && coupon.ExpiresAt.Before(coupon.StartsAt) {
 		return nil, fmt.Errorf("expires_at must be after starts_at")
 	}
+	// Store only the hash; the plaintext code exists only in this call.
+	plainCode := coupon.Code
+	coupon.Code = storedCouponCodeValue(plainCode)
 	if err := lm.storage.SaveCouponCode(ctx, coupon); err != nil {
 		return nil, err
 	}
-	return coupon, nil
+	result := cloneCouponCode(coupon)
+	if generatedCode != "" {
+		// Surface the generated code exactly once to the creator.
+		result.Code = generatedCode
+	} else {
+		result.Code = plainCode
+	}
+	return result, nil
 }
 
 func (lm *LicenseManager) UpdateCouponCode(ctx context.Context, coupon *CouponCode) (*CouponCode, error) {
@@ -1052,7 +1285,12 @@ func (lm *LicenseManager) UpdateCouponCode(ctx context.Context, coupon *CouponCo
 	if err != nil {
 		return nil, err
 	}
-	existing.Code = normalizeCouponCode(coupon.Code)
+	if code := normalizeCouponCode(coupon.Code); code != "" && !strings.HasPrefix(code, strings.ToUpper(storedHashPrefix)) {
+		if len(code) < minCouponCodeLength {
+			return nil, fmt.Errorf("coupon code must be at least %d characters", minCouponCodeLength)
+		}
+		existing.Code = storedCouponCodeValue(code)
+	}
 	existing.Name = strings.TrimSpace(coupon.Name)
 	existing.Description = strings.TrimSpace(coupon.Description)
 	existing.ProductID = strings.TrimSpace(coupon.ProductID)
@@ -1079,83 +1317,124 @@ func (lm *LicenseManager) RedeemCouponCode(ctx context.Context, licenseID, code,
 	if strings.TrimSpace(licenseID) == "" || strings.TrimSpace(code) == "" {
 		return nil, nil, fmt.Errorf("license_id and code are required")
 	}
-	license, err := lm.storage.GetLicense(ctx, licenseID)
+	codeHash := storedCouponCodeValue(code)
+	// Learn the license key first so locks are always taken in the same
+	// order (coupon -> license -> storage tx) as every other path.
+	preliminary, err := lm.storage.GetLicense(ctx, licenseID)
 	if err != nil {
 		return nil, nil, err
 	}
-	coupon, err := lm.storage.GetCouponCodeByCode(ctx, code)
-	if err != nil {
-		return nil, nil, err
-	}
-	now := time.Now()
-	if !coupon.IsActive {
-		return nil, nil, fmt.Errorf("coupon is inactive")
-	}
-	if !coupon.StartsAt.IsZero() && now.Before(coupon.StartsAt) {
-		return nil, nil, fmt.Errorf("coupon is not active yet")
-	}
-	if !coupon.ExpiresAt.IsZero() && now.After(coupon.ExpiresAt) {
-		return nil, nil, fmt.Errorf("coupon has expired")
-	}
-	if coupon.ProductID != "" && license.ProductID != "" && coupon.ProductID != license.ProductID {
-		return nil, nil, fmt.Errorf("coupon does not apply to this product")
-	}
-	if len(coupon.AllowedClientIDs) > 0 {
-		allowed := false
-		for _, clientID := range coupon.AllowedClientIDs {
-			if strings.TrimSpace(clientID) == license.ClientID {
-				allowed = true
-				break
+	// Serialize redemption of this coupon and mutation of this license
+	// within the process; the storage transaction + atomic redemption
+	// primitive make limit checks atomic across processes.
+	unlockCoupon := lm.lockCoupon(codeHash)
+	defer unlockCoupon()
+	unlockLicense := lm.lockLicenseKey(preliminary.LicenseKey)
+	defer unlockLicense()
+
+	var resultLicense *License
+	var resultRedemption *CouponRedemption
+	err = retryOnVersionConflict(5, func() error {
+		return lm.withTx(ctx, func(ctx context.Context) error {
+			// Re-read inside the transaction/under lock and re-verify.
+			license, err := lm.storage.GetLicense(ctx, licenseID)
+			if err != nil {
+				return err
 			}
-		}
-		if !allowed {
-			return nil, nil, fmt.Errorf("coupon is restricted to specific clients")
-		}
-	}
-	couponRedemptions, err := lm.storage.ListCouponRedemptionsByCoupon(ctx, coupon.ID)
+			now := time.Now()
+			if license.IsRevoked {
+				return fmt.Errorf("license has been revoked")
+			}
+			if !license.ExpiresAt.IsZero() && now.After(license.ExpiresAt) {
+				return fmt.Errorf("license has expired")
+			}
+			coupon, err := lm.storage.GetCouponCodeByCode(ctx, codeHash)
+			if err != nil {
+				return fmt.Errorf("invalid coupon code")
+			}
+			if !coupon.IsActive {
+				return fmt.Errorf("coupon is inactive")
+			}
+			if !coupon.StartsAt.IsZero() && now.Before(coupon.StartsAt) {
+				return fmt.Errorf("coupon is not active yet")
+			}
+			if !coupon.ExpiresAt.IsZero() && now.After(coupon.ExpiresAt) {
+				return fmt.Errorf("coupon has expired")
+			}
+			if coupon.ProductID != "" && coupon.ProductID != license.ProductID {
+				return fmt.Errorf("coupon does not apply to this product")
+			}
+			if len(coupon.AllowedClientIDs) > 0 {
+				allowed := false
+				for _, clientID := range coupon.AllowedClientIDs {
+					if strings.TrimSpace(clientID) == license.ClientID {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return fmt.Errorf("coupon is restricted to specific clients")
+				}
+			}
+			redemption := &CouponRedemption{
+				ID:         uuid.New().String(),
+				CouponID:   coupon.ID,
+				CouponCode: codeHash, // hashed at rest, never the plaintext code
+				LicenseID:  license.ID,
+				ClientID:   license.ClientID,
+				RedeemedBy: strings.TrimSpace(redeemedBy),
+				RedeemedAt: now,
+			}
+			if atomic, ok := lm.atomicStorage(); ok {
+				if err := atomic.RedeemCouponAtomic(ctx, redemption, coupon.MaxRedemptions, coupon.MaxRedemptionsPerClient); err != nil {
+					return err
+				}
+			} else {
+				// Fallback: count-then-save under the coupon lock.
+				couponRedemptions, err := lm.storage.ListCouponRedemptionsByCoupon(ctx, coupon.ID)
+				if err != nil {
+					return err
+				}
+				if coupon.MaxRedemptions > 0 && len(couponRedemptions) >= coupon.MaxRedemptions {
+					return fmt.Errorf("coupon redemption limit reached")
+				}
+				clientRedemptions, err := lm.storage.ListCouponRedemptionsByClient(ctx, license.ClientID)
+				if err != nil {
+					return err
+				}
+				perClientCount := 0
+				for _, existing := range clientRedemptions {
+					if existing.CouponID == coupon.ID {
+						perClientCount++
+						if existing.LicenseID == license.ID {
+							return fmt.Errorf("coupon already redeemed for this license")
+						}
+					}
+				}
+				if coupon.MaxRedemptionsPerClient > 0 && perClientCount >= coupon.MaxRedemptionsPerClient {
+					return fmt.Errorf("client redemption limit reached for coupon")
+				}
+				if err := lm.storage.SaveCouponRedemption(ctx, redemption); err != nil {
+					return err
+				}
+			}
+			entitlements, err := lm.computeLicenseEntitlementsWithCoupons(ctx, license)
+			if err != nil {
+				return err
+			}
+			license.Entitlements = entitlements
+			if err := lm.storage.UpdateLicense(ctx, license); err != nil {
+				return err
+			}
+			resultLicense = license
+			resultRedemption = redemption
+			return nil
+		})
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	if coupon.MaxRedemptions > 0 && len(couponRedemptions) >= coupon.MaxRedemptions {
-		return nil, nil, fmt.Errorf("coupon redemption limit reached")
-	}
-	clientRedemptions, err := lm.storage.ListCouponRedemptionsByClient(ctx, license.ClientID)
-	if err != nil {
-		return nil, nil, err
-	}
-	perClientCount := 0
-	for _, redemption := range clientRedemptions {
-		if redemption.CouponID == coupon.ID {
-			perClientCount++
-		}
-		if redemption.CouponID == coupon.ID && redemption.LicenseID == license.ID {
-			return nil, nil, fmt.Errorf("coupon already redeemed for this license")
-		}
-	}
-	if coupon.MaxRedemptionsPerClient > 0 && perClientCount >= coupon.MaxRedemptionsPerClient {
-		return nil, nil, fmt.Errorf("client redemption limit reached for coupon")
-	}
-	redemption := &CouponRedemption{
-		ID:         uuid.New().String(),
-		CouponID:   coupon.ID,
-		CouponCode: coupon.Code,
-		LicenseID:  license.ID,
-		ClientID:   license.ClientID,
-		RedeemedBy: strings.TrimSpace(redeemedBy),
-		RedeemedAt: now,
-	}
-	if err := lm.storage.SaveCouponRedemption(ctx, redemption); err != nil {
-		return nil, nil, err
-	}
-	entitlements, err := lm.computeLicenseEntitlementsWithCoupons(ctx, license)
-	if err != nil {
-		return nil, nil, err
-	}
-	license.Entitlements = entitlements
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, nil, err
-	}
-	return license, redemption, nil
+	return resultLicense, resultRedemption, nil
 }
 
 func applyFeatureScopeSelections(entitlements *LicenseEntitlements, selections []FeatureScopeSelection) {
@@ -1233,36 +1512,62 @@ func applyFeatureScopeSelections(entitlements *LicenseEntitlements, selections [
 }
 
 // TrialLicenseRequest contains the parameters for generating a trial license.
+//
+// TrialDurationDays is deprecated and IGNORED: trial duration, features
+// and device count come only from the server-side trial plan. Before
+// 0.2.0 the client could request an arbitrary duration (e.g. 36500
+// days) and received all product features with unlimited devices.
 type TrialLicenseRequest struct {
 	Email             string
 	DeviceFingerprint string
 	ProductID         string
-	TrialDurationDays int
+	TrialDurationDays int // deprecated: ignored, server trial plan controls duration
 	SubscriptionURL   string
 	DeviceProof       *DeviceProof
 }
 
 // TrialLicenseResponse contains the result of a trial license request.
+// It carries the same device-sealed ActivationResponse as a normal
+// activation; the plaintext license, license key and client ID are
+// never returned (they exist only inside the sealed envelope).
 type TrialLicenseResponse struct {
-	Success         bool      `json:"success"`
-	Message         string    `json:"message"`
-	License         *License  `json:"license,omitempty"`
-	AlreadyUsed     bool      `json:"already_used"`
-	SubscriptionURL string    `json:"subscription_url,omitempty"`
-	ExpiresAt       time.Time `json:"expires_at,omitempty"`
+	Success         bool                `json:"success"`
+	Message         string              `json:"message"`
+	Activation      *ActivationResponse `json:"activation,omitempty"`
+	ProductID       string              `json:"product_id,omitempty"`
+	PlanSlug        string              `json:"plan_slug,omitempty"`
+	AlreadyUsed     bool                `json:"already_used"`
+	SubscriptionURL string              `json:"subscription_url,omitempty"`
+	ExpiresAt       time.Time           `json:"expires_at,omitempty"`
 }
 
-// DefaultTrialDuration is the default trial period.
-const DefaultTrialDuration = 14 * 24 * time.Hour // 14 days
+// DefaultTrialDuration applies when the trial plan sets no duration.
+const DefaultTrialDuration = 14 * 24 * time.Hour
 
-// GenerateTrialLicense creates a trial license for a device.
-// It checks if the device has already used a trial and prevents duplicate trials.
-// Trial licenses allow unlimited device sharing but only one trial per device fingerprint.
+// MaxTrialDuration is the hard cap on trial length regardless of plan
+// configuration.
+const MaxTrialDuration = 30 * 24 * time.Hour
+
+// maxTrialDevices caps trial seats even if the trial plan allows more.
+const maxTrialDevices = 5
+
+// GenerateTrialLicense issues a trial from the product's server-side
+// trial plan: duration, entitlements and device count are plan-defined
+// (hard-capped), the requesting device is enrolled immediately, and
+// the response is a device-sealed activation envelope.
+//
+// Repeat-trial resistance is keyed by email+product, device
+// fingerprint+product, and the (unverified) hardware fingerprint claim
+// +product. Honest limits: email ownership is not verified here (the
+// integrator should gate trial issuance behind email verification for
+// stronger abuse resistance), and a determined attacker with fresh
+// emails/hardware can still obtain trials; velocity limiting at the
+// server edge is also required.
 func (lm *LicenseManager) GenerateTrialLicense(ctx context.Context, req *TrialLicenseRequest) (*TrialLicenseResponse, error) {
 	if req == nil {
 		return nil, fmt.Errorf("trial request is required")
 	}
-	email := strings.TrimSpace(req.Email)
+	email := normalizeEmail(req.Email)
 	if !emailRegex.MatchString(email) {
 		return nil, fmt.Errorf("invalid email address")
 	}
@@ -1270,165 +1575,225 @@ func (lm *LicenseManager) GenerateTrialLicense(ctx context.Context, req *TrialLi
 	if err := validateProofDeviceFingerprint(fingerprint); err != nil {
 		return nil, err
 	}
+	productID := strings.TrimSpace(req.ProductID)
+	if productID == "" {
+		return nil, fmt.Errorf("product_id is required for a trial")
+	}
+	product, err := lm.storage.GetProduct(ctx, productID)
+	if err != nil || product == nil {
+		if bySlug, slugErr := lm.storage.GetProductBySlug(ctx, productID); slugErr == nil && bySlug != nil {
+			product = bySlug
+		} else {
+			return nil, fmt.Errorf("product not found")
+		}
+	}
+	if !product.DeletedAt.IsZero() {
+		return nil, fmt.Errorf("product is not active")
+	}
+	plan, err := lm.storage.GetTrialPlanForProduct(ctx, product.ID)
+	if err != nil || plan == nil {
+		return nil, fmt.Errorf("trial is not offered for this product")
+	}
+	if !plan.IsActive {
+		return nil, fmt.Errorf("trial plan is not active")
+	}
 	proofReq := &ActivationRequest{
 		Email:             email,
 		DeviceFingerprint: fingerprint,
-		ProductID:         req.ProductID,
+		ProductID:         product.ID,
 		DeviceProof:       req.DeviceProof,
 	}
-	if _, err := verifyRequestDeviceProof(proofReq, DeviceProofPurposeTrial, nil); err != nil {
+	proofPublicKey, err := verifyRequestDeviceProof(proofReq, DeviceProofPurposeTrial, nil)
+	if err != nil {
 		return nil, err
 	}
-
-	// Check if device has already used a trial
-	hasUsed, err := lm.storage.HasDeviceUsedTrial(ctx, fingerprint)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check trial status: %w", err)
+	hardwareFingerprint := ""
+	if req.DeviceProof != nil && req.DeviceProof.Attestation != nil {
+		if claimed := strings.TrimSpace(req.DeviceProof.Attestation["hardware_fingerprint"]); claimed != "" && validateHardwareFingerprint(claimed) == nil {
+			hardwareFingerprint = claimed
+		}
 	}
-	if hasUsed {
-		existingTrial, _ := lm.storage.GetDeviceTrial(ctx, fingerprint)
-		zlog.Error("", zlog.String("operation", "generate_trial_license"), zlog.String("message", "This device has already used a trial license. Please purchase a subscription."), zlog.String("deviceFingerprint", fingerprint), zlog.Time("existingTrialExpiresAt", existingTrial.TrialExpiresAt))
+
+	// Serialize trial issuance for this email+product and device+product.
+	unlockEmail := lm.lockTrial(email + "|" + product.ID)
+	defer unlockEmail()
+	unlockDevice := lm.lockTrial(fingerprint + "|" + product.ID)
+	defer unlockDevice()
+
+	alreadyUsed := func(expiresAt time.Time) (*TrialLicenseResponse, error) {
 		return &TrialLicenseResponse{
 			Success:         false,
-			Message:         "This device has already used a trial license. Please purchase a subscription.",
+			Message:         "A trial has already been used for this product. Please purchase a subscription.",
+			ProductID:       product.ID,
 			AlreadyUsed:     true,
 			SubscriptionURL: req.SubscriptionURL,
-			ExpiresAt:       existingTrial.TrialExpiresAt,
+			ExpiresAt:       expiresAt,
 		}, nil
 	}
 
-	// Get or create client
-	client, err := lm.storage.GetClientByEmail(ctx, email)
-	if err != nil {
-		// Create new client if doesn't exist
-		client, err = lm.CreateClient(ctx, email)
+	var response *TrialLicenseResponse
+	err = lm.withTx(ctx, func(ctx context.Context) error {
+		trials, err := lm.storage.ListDeviceTrials(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create client: %w", err)
+			return fmt.Errorf("failed to check trial status: %w", err)
 		}
-	}
-	if client.Status == ClientStatusBanned {
-		zlog.Error("", zlog.String("operation", "generate_trial_license"), zlog.String("message", "Client is banned"), zlog.String("clientID", client.ID), zlog.String("email", email))
-		return &TrialLicenseResponse{
-			Success: false,
-			Message: "Client is banned",
-		}, nil
-	}
+		for _, existing := range trials {
+			if existing == nil || existing.ProductID != product.ID {
+				continue
+			}
+			if normalizeEmail(existing.Email) == email || existing.DeviceFingerprint == fingerprint {
+				resp, err := alreadyUsed(existing.TrialExpiresAt)
+				response = resp
+				return err
+			}
+		}
+		if hardwareFingerprint != "" {
+			licenses, err := lm.storage.ListLicenses(ctx)
+			if err != nil {
+				return err
+			}
+			for _, existing := range licenses {
+				if existing == nil || !existing.IsTrial || existing.ProductID != product.ID {
+					continue
+				}
+				for _, device := range existing.Devices {
+					if device != nil && device.HardwareFingerprint == hardwareFingerprint {
+						resp, err := alreadyUsed(existing.ExpiresAt)
+						response = resp
+						return err
+					}
+				}
+			}
+		}
 
-	// Determine trial duration
-	duration := DefaultTrialDuration
-	if req.TrialDurationDays > 0 {
-		duration = time.Duration(req.TrialDurationDays) * 24 * time.Hour
-	}
+		client, err := lm.storage.GetClientByEmail(ctx, email)
+		if err != nil || client == nil {
+			client, err = lm.CreateClient(ctx, email)
+			if err != nil {
+				return fmt.Errorf("failed to create client: %w", err)
+			}
+		}
+		if client.Status == ClientStatusBanned {
+			response = &TrialLicenseResponse{Success: false, Message: "Client is banned", ProductID: product.ID}
+			return nil
+		}
 
-	now := time.Now()
-	expiresAt := now.Add(duration)
-
-	// Generate trial license key
-	licenseKey := lm.generateLicenseKey(email, client.ID)
-
-	// Compute full entitlements if product is specified
-	var entitlements *LicenseEntitlements
-	productID := strings.TrimSpace(req.ProductID)
-	if productID != "" {
-		// For trial, enable all features of the product
-		entitlements, err = lm.computeTrialEntitlements(ctx, productID)
+		duration := DefaultTrialDuration
+		if plan.TrialDays > 0 {
+			duration = time.Duration(plan.TrialDays) * 24 * time.Hour
+		} else if plan.DurationDays > 0 {
+			duration = time.Duration(plan.DurationDays) * 24 * time.Hour
+		}
+		if duration > MaxTrialDuration {
+			duration = MaxTrialDuration
+		}
+		if duration <= 0 {
+			return fmt.Errorf("trial plan has no valid duration")
+		}
+		// Plan MaxDevices 0 means the default 1 seat, not unlimited.
+		maxDevices := plan.EffectiveMaxDevices()
+		if maxDevices > maxTrialDevices {
+			maxDevices = maxTrialDevices
+		}
+		entitlements, err := lm.storage.ComputeLicenseEntitlements(ctx, product.ID, plan.ID)
 		if err != nil {
-			zlog.Warn("failed to compute trial entitlements", zlog.Err(err), zlog.String("operation", "generate_trial_license"), zlog.String("productID", productID))
+			return fmt.Errorf("failed to compute trial entitlements: %w", err)
 		}
-	}
-
-	// Create trial license with unlimited sharing (MaxDevices = 0 means unlimited)
-	license := &License{
-		ID:                     uuid.New().String(),
-		ClientID:               client.ID,
-		Email:                  email,
-		ProductID:              productID,
-		PlanSlug:               "trial",
-		LicenseKey:             licenseKey,
-		IsRevoked:              false,
-		IsActivated:            false,
-		IssuedAt:               now,
-		ExpiresAt:              expiresAt,
-		MaxDevices:             0, // Unlimited device sharing during trial
-		Devices:                make(map[string]*LicenseDevice),
-		CurrentActivations:     0,
-		CheckMode:              LicenseCheckModeEachRun,
-		IsTrial:                true,
-		TrialStartedAt:         now,
-		TrialDeviceFingerprint: fingerprint,
-		Entitlements:           entitlements,
-	}
-	lm.applyLicenseCheckDefaults(license)
-
-	// Save the license
-	if err := lm.storage.SaveLicense(ctx, license); err != nil {
-		return nil, fmt.Errorf("failed to save trial license: %w", err)
-	}
-
-	// Register this device as having used a trial
-	deviceTrial := &DeviceTrial{
-		DeviceFingerprint: fingerprint,
-		LicenseID:         license.ID,
-		ClientID:          client.ID,
-		Email:             email,
-		ProductID:         productID,
-		TrialStartedAt:    now,
-		TrialExpiresAt:    expiresAt,
-		CreatedAt:         now,
-	}
-	if err := lm.storage.SaveDeviceTrial(ctx, deviceTrial); err != nil {
-		// If we fail to record the trial, we should revoke the license to maintain consistency
-		_ = lm.storage.UpdateLicense(ctx, &License{ID: license.ID, IsRevoked: true})
-		return nil, fmt.Errorf("failed to register trial: %w", err)
-	}
-
-	zlog.Info("", zlog.String("operation", "generate_trial_license"), zlog.String("licenseID", license.ID), zlog.String("clientID", client.ID), zlog.String("email", email), zlog.String("deviceFingerprint", fingerprint), zlog.Time("expiresAt", expiresAt))
-	return &TrialLicenseResponse{
-		Success:         true,
-		Message:         fmt.Sprintf("Trial license activated. Expires on %s", expiresAt.Format("2006-01-02")),
-		License:         license,
-		SubscriptionURL: req.SubscriptionURL,
-		ExpiresAt:       expiresAt,
-	}, nil
-}
-
-// computeTrialEntitlements computes full feature entitlements for a trial license.
-// Trial licenses get access to all features of the product.
-func (lm *LicenseManager) computeTrialEntitlements(ctx context.Context, productID string) (*LicenseEntitlements, error) {
-	product, err := lm.storage.GetProduct(ctx, productID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get product: %w", err)
-	}
-
-	features, err := lm.storage.ListFeaturesByProduct(ctx, productID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list features: %w", err)
-	}
-
-	entitlements := &LicenseEntitlements{
-		ProductID:   productID,
-		ProductSlug: product.Slug,
-		PlanSlug:    "trial",
-		Features:    make(map[string]FeatureGrant),
-	}
-
-	for _, feature := range features {
-		scopes, err := lm.storage.ListFeatureScopes(ctx, feature.ID)
+		now := time.Now()
+		expiresAt := now.Add(duration)
+		licenseKey, err := lm.generateLicenseKey(email, client.ID)
 		if err != nil {
-			continue
+			return err
 		}
-
-		featureGrant := buildFeatureGrant(feature)
-		for _, scope := range scopes {
-			scopeGrant := buildScopeGrant(scope, nil)
-			scopeGrant.Permission = ScopePermissionAllow
-			featureGrant.Scopes[scope.Slug] = scopeGrant
+		device := &LicenseDevice{
+			Fingerprint: fingerprint,
+			Status:      DeviceStatusTrusted,
+			ActivatedAt: now,
+			LastSeenAt:  now,
 		}
-		featureGrant.Enabled = true
-		entitlements.Features[feature.Slug] = featureGrant
+		applyDeviceProof(device, req.DeviceProof, proofPublicKey, now)
+		licenseID := uuid.New().String()
+		sessionKey, err := lm.rotateDeviceTransportKey(licenseID, device)
+		if err != nil {
+			return err
+		}
+		license := &License{
+			ID:                     licenseID,
+			ClientID:               client.ID,
+			Email:                  email,
+			ProductID:              product.ID,
+			PlanID:                 plan.ID,
+			PlanSlug:               plan.Slug,
+			LicenseKey:             licenseKey,
+			IsActivated:            true,
+			IssuedAt:               now,
+			ExpiresAt:              expiresAt,
+			LastActivatedAt:        now,
+			MaxDevices:             maxDevices,
+			Devices:                map[string]*LicenseDevice{fingerprint: device},
+			CheckMode:              LicenseCheckModeEachRun,
+			IsTrial:                true,
+			TrialStartedAt:         now,
+			TrialDeviceFingerprint: fingerprint,
+			Entitlements:           entitlements,
+		}
+		ensureLicenseCheckDefaults(license)
+		lm.markServerCheck(license, now)
+		refreshLicenseDeviceStats(license)
+		deviceTrial := &DeviceTrial{
+			DeviceFingerprint: fingerprint,
+			LicenseID:         license.ID,
+			ClientID:          client.ID,
+			Email:             email,
+			ProductID:         product.ID,
+			TrialStartedAt:    now,
+			TrialExpiresAt:    expiresAt,
+			CreatedAt:         now,
+		}
+		if atomic, ok := lm.atomicStorage(); ok {
+			if err := atomic.SaveTrialLicenseAtomic(ctx, license, deviceTrial); err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "exist") || strings.Contains(strings.ToLower(err.Error()), "unique") {
+					resp, respErr := alreadyUsed(expiresAt)
+					response = resp
+					return respErr
+				}
+				return fmt.Errorf("failed to save trial license: %w", err)
+			}
+		} else {
+			if err := lm.storage.SaveLicense(ctx, license); err != nil {
+				return fmt.Errorf("failed to save trial license: %w", err)
+			}
+			if err := lm.storage.SaveDeviceTrial(ctx, deviceTrial); err != nil {
+				// Compensate with the full record, never a partial struct.
+				license.IsRevoked = true
+				license.RevokedAt = time.Now()
+				license.RevokeReason = "trial registration failed"
+				_ = lm.storage.UpdateLicense(ctx, license)
+				resp, respErr := alreadyUsed(expiresAt)
+				response = resp
+				return respErr
+			}
+		}
+		activation, err := lm.issueEncryptedLicenseResponse(license, &LicenseIdentity{ClientID: client.ID, Email: email, ProviderClientID: client.ID}, device, sessionKey)
+		if err != nil {
+			return err
+		}
+		zlog.Info("trial license issued", zlog.String("operation", "generate_trial_license"), zlog.String("licenseID", license.ID), zlog.String("productID", product.ID), zlog.Time("expiresAt", expiresAt))
+		response = &TrialLicenseResponse{
+			Success:         true,
+			Message:         fmt.Sprintf("Trial license activated. Expires on %s", expiresAt.Format("2006-01-02")),
+			Activation:      activation,
+			ProductID:       product.ID,
+			PlanSlug:        plan.Slug,
+			SubscriptionURL: req.SubscriptionURL,
+			ExpiresAt:       expiresAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	return entitlements, nil
+	return response, nil
 }
 
 // HasDeviceUsedTrial checks if a device has already used a trial license.
@@ -1442,31 +1807,34 @@ func (lm *LicenseManager) GetDeviceTrial(ctx context.Context, deviceFingerprint 
 }
 
 func (lm *LicenseManager) RevokeLicense(ctx context.Context, licenseID, reason string) (*License, error) {
-	license, err := lm.storage.GetLicense(ctx, licenseID)
+	preliminary, err := lm.storage.GetLicense(ctx, licenseID)
 	if err != nil {
 		return nil, err
 	}
-	license.IsRevoked = true
-	license.RevokedAt = time.Now()
-	license.RevokeReason = strings.TrimSpace(reason)
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, fmt.Errorf("failed to revoke license: %w", err)
+	unlock := lm.lockLicenseKey(preliminary.LicenseKey)
+	defer unlock()
+	now := time.Now()
+	if atomic, ok := lm.atomicStorage(); ok {
+		if _, err := atomic.RevokeLicenseAtomic(ctx, licenseID, strings.TrimSpace(reason), now); err != nil {
+			return nil, fmt.Errorf("failed to revoke license: %w", err)
+		}
+		return lm.storage.GetLicense(ctx, licenseID)
 	}
-	return license, nil
+	return lm.mutateLicenseByIDLocked(ctx, licenseID, func(ctx context.Context, license *License) error {
+		license.IsRevoked = true
+		license.RevokedAt = now
+		license.RevokeReason = strings.TrimSpace(reason)
+		return nil
+	})
 }
 
 func (lm *LicenseManager) ReinstateLicense(ctx context.Context, licenseID string) (*License, error) {
-	license, err := lm.storage.GetLicense(ctx, licenseID)
-	if err != nil {
-		return nil, err
-	}
-	license.IsRevoked = false
-	license.RevokedAt = time.Time{}
-	license.RevokeReason = ""
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, fmt.Errorf("failed to reinstate license: %w", err)
-	}
-	return license, nil
+	return lm.mutateLicenseByID(ctx, licenseID, func(ctx context.Context, license *License) error {
+		license.IsRevoked = false
+		license.RevokedAt = time.Time{}
+		license.RevokeReason = ""
+		return nil
+	})
 }
 
 func (lm *LicenseManager) UpgradeLicense(ctx context.Context, licenseID string, opts UpgradeLicenseOptions) (*UpgradeLicenseResult, error) {
@@ -1474,95 +1842,108 @@ func (lm *LicenseManager) UpgradeLicense(ctx context.Context, licenseID string, 
 	if licenseID == "" {
 		return nil, fmt.Errorf("license_id is required")
 	}
-	oldLicense, err := lm.storage.GetLicense(ctx, licenseID)
+	preliminary, err := lm.storage.GetLicense(ctx, licenseID)
 	if err != nil {
 		return nil, err
 	}
-	if oldLicense.IsRevoked {
-		return nil, fmt.Errorf("license is revoked")
-	}
-
-	productID := strings.TrimSpace(opts.ProductID)
-	if productID == "" {
-		productID = strings.TrimSpace(oldLicense.ProductID)
-	}
-	planID := strings.TrimSpace(opts.PlanID)
-	if productID == "" || planID == "" {
-		return nil, fmt.Errorf("product_id and plan_id are required")
-	}
-
-	product, err := lm.storage.GetProduct(ctx, productID)
-	if err != nil {
-		return nil, fmt.Errorf("product not found: %w", err)
-	}
-	plan, err := lm.storage.GetPlan(ctx, planID)
-	if err != nil {
-		return nil, fmt.Errorf("plan not found: %w", err)
-	}
-	if plan.ProductID != product.ID {
-		return nil, fmt.Errorf("plan does not belong to the specified product")
-	}
-	if !plan.IsActive {
-		return nil, fmt.Errorf("plan is not active")
-	}
-	if strings.TrimSpace(oldLicense.ProductID) != "" && oldLicense.ProductID != product.ID {
-		return nil, fmt.Errorf("target product does not match existing license product")
-	}
-
-	carriedDevices := cloneTrustedUpgradeDevices(oldLicense.Devices)
-	carriedDeviceCount := len(carriedDevices)
-	maxDevices := resolveUpgradeMaxDevices(opts.MaxDevices, plan, oldLicense, carriedDeviceCount)
-	if maxDevices > 0 && carriedDeviceCount > maxDevices {
-		return nil, fmt.Errorf("max_devices %d is below carried device count %d", maxDevices, carriedDeviceCount)
-	}
-
-	duration := resolveUpgradeDuration(opts.DurationDays, opts.Trial, plan)
-	mode, interval := lm.DefaultCheckPolicy()
-	if oldLicense.CheckMode != "" {
-		mode = oldLicense.CheckMode
-		interval = time.Duration(oldLicense.CheckIntervalSecs) * time.Second
-	}
-	newLicense, err := lm.GenerateLicenseWithOptions(ctx, oldLicense.ClientID, duration, maxDevices, plan.Slug, mode, interval, &GenerateLicenseOptions{
-		ProductID: product.ID,
-		PlanID:    plan.ID,
-		IsTrial:   opts.Trial,
+	unlock := lm.lockLicenseKey(preliminary.LicenseKey)
+	defer unlock()
+	var result *UpgradeLicenseResult
+	err = lm.withTx(ctx, func(ctx context.Context) error {
+		oldLicense, err := lm.storage.GetLicense(ctx, licenseID)
+		if err != nil {
+			return err
+		}
+		if oldLicense.IsRevoked {
+			return fmt.Errorf("license is revoked")
+		}
+		productID := strings.TrimSpace(opts.ProductID)
+		if productID == "" {
+			productID = strings.TrimSpace(oldLicense.ProductID)
+		}
+		planID := strings.TrimSpace(opts.PlanID)
+		if productID == "" || planID == "" {
+			return fmt.Errorf("product_id and plan_id are required")
+		}
+		product, err := lm.storage.GetProduct(ctx, productID)
+		if err != nil {
+			return fmt.Errorf("product not found: %w", err)
+		}
+		plan, err := lm.storage.GetPlan(ctx, planID)
+		if err != nil {
+			return fmt.Errorf("plan not found: %w", err)
+		}
+		if plan.ProductID != product.ID {
+			return fmt.Errorf("plan does not belong to the specified product")
+		}
+		if !plan.IsActive {
+			return fmt.Errorf("plan is not active")
+		}
+		if strings.TrimSpace(oldLicense.ProductID) != "" && oldLicense.ProductID != product.ID {
+			return fmt.Errorf("target product does not match existing license product")
+		}
+		carriedDevices := cloneTrustedUpgradeDevices(oldLicense.Devices)
+		carriedDeviceCount := len(carriedDevices)
+		maxDevices := resolveUpgradeMaxDevices(opts.MaxDevices, plan, oldLicense, carriedDeviceCount)
+		if opts.Trial && maxDevices > maxTrialDevices {
+			maxDevices = maxTrialDevices
+		}
+		if maxDevices > 0 && carriedDeviceCount > maxDevices {
+			return fmt.Errorf("max_devices %d is below carried device count %d", maxDevices, carriedDeviceCount)
+		}
+		duration := resolveUpgradeDuration(opts.DurationDays, opts.Trial, plan)
+		if opts.Trial && duration > MaxTrialDuration {
+			duration = MaxTrialDuration
+		}
+		mode, interval := lm.DefaultCheckPolicy()
+		if oldLicense.CheckMode != "" {
+			mode = normalizeCheckMode(oldLicense.CheckMode)
+			interval = time.Duration(oldLicense.CheckIntervalSecs) * time.Second
+		}
+		newLicense, err := lm.GenerateLicenseWithOptions(ctx, oldLicense.ClientID, duration, maxDevices, plan.Slug, mode, interval, &GenerateLicenseOptions{
+			ProductID: product.ID,
+			PlanID:    plan.ID,
+			IsTrial:   opts.Trial,
+		})
+		if err != nil {
+			return err
+		}
+		newLicense.Devices = carriedDevices
+		newLicense.IsActivated = carriedDeviceCount > 0
+		if newLicense.IsActivated {
+			newLicense.LastActivatedAt = latestDeviceSeenAt(carriedDevices)
+		}
+		refreshLicenseDeviceStats(newLicense)
+		if err := lm.storage.UpdateLicense(ctx, newLicense); err != nil {
+			return fmt.Errorf("failed to persist upgraded license devices: %w", err)
+		}
+		// Revoke the old license in the same transaction (lock already held).
+		revokedOld, err := lm.mutateLicenseByIDLocked(ctx, oldLicense.ID, func(ctx context.Context, license *License) error {
+			license.IsRevoked = true
+			license.RevokedAt = time.Now()
+			license.RevokeReason = fmt.Sprintf("upgraded to %s", newLicense.ID)
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("failed to revoke previous license: %w", err)
+		}
+		subscription, err := lm.updateSubscriptionForUpgrade(ctx, revokedOld, newLicense, product, plan)
+		if err != nil {
+			return fmt.Errorf("failed to update subscription after creating upgraded license %s: %w", newLicense.ID, err)
+		}
+		result = &UpgradeLicenseResult{
+			OldLicense:   revokedOld,
+			License:      newLicense,
+			Subscription: subscription,
+			Product:      product,
+			Plan:         plan,
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	newLicense.Devices = carriedDevices
-	newLicense.IsActivated = carriedDeviceCount > 0
-	if newLicense.IsActivated {
-		newLicense.LastActivatedAt = latestDeviceSeenAt(carriedDevices)
-	}
-	refreshLicenseDeviceStats(newLicense)
-	if err := lm.storage.UpdateLicense(ctx, newLicense); err != nil {
-		return nil, fmt.Errorf("failed to persist upgraded license devices: %w", err)
-	}
-
-	revokedOld, err := lm.RevokeLicense(ctx, oldLicense.ID, fmt.Sprintf("upgraded to %s", newLicense.ID))
-	if err != nil {
-		return nil, fmt.Errorf("failed to revoke previous license after creating upgraded license %s: %w", newLicense.ID, err)
-	}
-
-	subscription, err := lm.updateSubscriptionForUpgrade(ctx, revokedOld, newLicense, product, plan)
-	if err != nil {
-		return &UpgradeLicenseResult{
-			OldLicense: revokedOld,
-			License:    newLicense,
-			Product:    product,
-			Plan:       plan,
-		}, fmt.Errorf("failed to update subscription after creating upgraded license %s: %w", newLicense.ID, err)
-	}
-
-	return &UpgradeLicenseResult{
-		OldLicense:   revokedOld,
-		License:      newLicense,
-		Subscription: subscription,
-		Product:      product,
-		Plan:         plan,
-	}, nil
+	return result, nil
 }
 
 func (lm *LicenseManager) UpgradeSubscription(ctx context.Context, subscriptionID string, opts UpgradeLicenseOptions) (*UpgradeLicenseResult, error) {
@@ -1622,7 +2003,7 @@ func cloneTrustedUpgradeDevices(devices map[string]*LicenseDevice) map[string]*L
 		if device == nil {
 			continue
 		}
-		status := normalizeDeviceStatus(device.Status)
+		status := deviceStatusExact(device)
 		if status != DeviceStatusTrusted && status != DeviceStatusReplacementPending {
 			continue
 		}
@@ -1673,10 +2054,9 @@ func resolveUpgradeMaxDevices(requested int, plan *Plan, oldLicense *License, ca
 	if maxDevices > 0 && maxDevices < carriedDevices {
 		return carriedDevices
 	}
-	if maxDevices <= 0 {
-		return carriedDevices
-	}
-	return maxDevices
+	// 0 means the default 1 seat, never unlimited; carried devices
+	// already handled above can raise it.
+	return effectiveMaxDevices(maxDevices)
 }
 
 func resolveUpgradeDuration(durationDays int, trial bool, plan *Plan) time.Duration {
@@ -1702,6 +2082,10 @@ func resolveUpgradeDuration(durationDays int, trial bool, plan *Plan) time.Durat
 	return 365 * 24 * time.Hour
 }
 
+// BackfillLicenseCheckPolicy migrates licenses with unset/unknown check
+// modes to the safe default (custom, 24h). Explicitly configured modes
+// are preserved. Each license is updated under its lock with CAS retry
+// so a concurrent revocation is never overwritten.
 func (lm *LicenseManager) BackfillLicenseCheckPolicy(ctx context.Context) error {
 	if lm.storage == nil {
 		return fmt.Errorf("storage not configured")
@@ -1712,51 +2096,78 @@ func (lm *LicenseManager) BackfillLicenseCheckPolicy(ctx context.Context) error 
 	}
 	modeDefault, intervalDefault := lm.DefaultCheckPolicy()
 	now := time.Now()
-	for _, license := range licenses {
-		if license == nil {
+	for _, listed := range licenses {
+		if listed == nil {
 			continue
 		}
-		originalMode := license.CheckMode
-		originalInterval := license.CheckIntervalSecs
-		originalNext := license.NextCheckAt
-		currentMode := normalizeCheckMode(license.CheckMode)
-		if (strings.TrimSpace(string(license.CheckMode)) == "" || (currentMode == LicenseCheckModeEachRun && modeDefault != LicenseCheckModeEachRun)) && license.NextCheckAt.IsZero() {
-			license.CheckMode = modeDefault
-			currentMode = modeDefault
+		rawMode := strings.TrimSpace(string(listed.CheckMode))
+		known := rawMode == string(LicenseCheckModeNone) || rawMode == string(LicenseCheckModeEachRun) ||
+			rawMode == string(LicenseCheckModeMonthly) || rawMode == string(LicenseCheckModeYearly) ||
+			rawMode == string(LicenseCheckModeCustom)
+		needsMode := !known
+		needsInterval := normalizeCheckMode(listed.CheckMode) == LicenseCheckModeCustom && listed.CheckIntervalSecs <= 0
+		needsNext := normalizeCheckMode(listed.CheckMode) != LicenseCheckModeNone && listed.NextCheckAt.IsZero()
+		if !needsMode && !needsInterval && !needsNext {
+			continue
 		}
-		if currentMode == LicenseCheckModeCustom && license.CheckIntervalSecs <= 0 {
-			license.CheckIntervalSecs = int64(intervalDefault.Seconds())
-		}
-		if currentMode == LicenseCheckModeNone {
-			if !license.NextCheckAt.IsZero() || !license.LastCheckAt.IsZero() {
-				license.NextCheckAt = time.Time{}
-				license.LastCheckAt = time.Time{}
+		if _, err := lm.mutateLicenseByID(ctx, listed.ID, func(ctx context.Context, license *License) error {
+			raw := strings.TrimSpace(string(license.CheckMode))
+			switch LicenseCheckMode(raw) {
+			case LicenseCheckModeNone, LicenseCheckModeEachRun, LicenseCheckModeMonthly, LicenseCheckModeYearly, LicenseCheckModeCustom:
+				// explicit operator choice: keep
+			default:
+				license.CheckMode = modeDefault
 			}
-		} else if license.NextCheckAt.IsZero() {
-			license.NextCheckAt = computeNextCheck(license, now)
-		}
-		if license.CheckMode != originalMode || license.CheckIntervalSecs != originalInterval || !license.NextCheckAt.Equal(originalNext) {
-			if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-				return err
+			if license.CheckMode == LicenseCheckModeCustom && license.CheckIntervalSecs <= 0 {
+				license.CheckIntervalSecs = int64(intervalDefault.Seconds())
 			}
+			if license.CheckMode != LicenseCheckModeNone && license.NextCheckAt.IsZero() {
+				license.NextCheckAt = computeNextCheck(license, now)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (lm *LicenseManager) generateLicenseKey(email, clientID string) string {
+// generateLicenseKey mints a license key with 168 bits of CSPRNG
+// entropy plus a 4-byte checksum. The checksum is keyed by client ID
+// and email (neither secret), so it is typo detection only, not
+// integrity protection; verifyLicenseKeyChecksum enforces it on
+// activation/verification so mistyped keys fail fast.
+func (lm *LicenseManager) generateLicenseKey(email, clientID string) (string, error) {
 	entropy, err := lm.randomBytes(licenseKeyEntropyBytes)
 	if err != nil {
-		entropy = make([]byte, licenseKeyEntropyBytes)
-		if _, fallbackErr := rand.Read(entropy); fallbackErr != nil {
-			panic(fmt.Sprintf("failed to obtain random bytes: %v", fallbackErr))
-		}
+		return "", fmt.Errorf("failed to obtain random bytes for license key: %w", err)
 	}
-
 	checksum := lm.licenseKeyChecksum(entropy, email, clientID)
 	raw := append(entropy, checksum...)
 	encoded := strings.ToUpper(licenseKeyEncoding.EncodeToString(raw))
-	return chunkLicenseKey(encoded, licenseKeyGroupSize)
+	return chunkLicenseKey(encoded, licenseKeyGroupSize), nil
+}
+
+// verifyLicenseKeyChecksum checks the embedded checksum against the
+// license record's email/client. Keys minted before checksums existed
+// in this exact form will fail; all keys this package mints carry it.
+func (lm *LicenseManager) verifyLicenseKeyChecksum(license *License) error {
+	if license == nil {
+		return fmt.Errorf("license is required")
+	}
+	cleaned := normalizeLicenseKey(license.LicenseKey)
+	raw, err := licenseKeyEncoding.DecodeString(cleaned)
+	if err != nil {
+		return fmt.Errorf("invalid license key encoding")
+	}
+	if len(raw) != licenseKeyEntropyBytes+licenseKeyChecksumBytes {
+		return fmt.Errorf("invalid license key length")
+	}
+	expected := lm.licenseKeyChecksum(raw[:licenseKeyEntropyBytes], license.Email, license.ClientID)
+	if subtle.ConstantTimeCompare(raw[licenseKeyEntropyBytes:], expected) != 1 {
+		return fmt.Errorf("license key checksum mismatch")
+	}
+	return nil
 }
 
 func (lm *LicenseManager) licenseKeyChecksum(entropy []byte, email, clientID string) []byte {
@@ -1819,15 +2230,15 @@ func verifyRequestDeviceProof(req *ActivationRequest, purpose string, existing *
 	if req == nil {
 		return nil, fmt.Errorf("activation request missing")
 	}
+	req.DeviceFingerprint = normalizeDeviceFingerprint(req.DeviceFingerprint)
+	if err := validateProofDeviceFingerprint(req.DeviceFingerprint); err != nil {
+		return nil, err
+	}
 	proof := req.DeviceProof
 	if proof == nil {
 		return nil, fmt.Errorf("device proof required")
 	}
-	req.DeviceFingerprint = normalizeDeviceFingerprint(req.DeviceFingerprint)
 	proof.Fingerprint = normalizeDeviceFingerprint(proof.Fingerprint)
-	if err := validateProofDeviceFingerprint(req.DeviceFingerprint); err != nil {
-		return nil, err
-	}
 	if normalizeDeviceProofPurpose(proof.Purpose) != normalizeDeviceProofPurpose(purpose) {
 		return nil, fmt.Errorf("device proof purpose mismatch")
 	}
@@ -1851,12 +2262,31 @@ func verifyRequestDeviceProof(req *ActivationRequest, purpose string, existing *
 	if err != nil {
 		return nil, err
 	}
+	if strings.EqualFold(strings.TrimSpace(proof.PublicKeyAlgorithm), DeviceProofAlgorithmRSAPSSSHA256) {
+		parsed, err := x509.ParsePKIXPublicKey(publicKey)
+		if err != nil {
+			return nil, fmt.Errorf("invalid rsa device proof public key: %w", err)
+		}
+		rsaPub, ok := parsed.(*rsa.PublicKey)
+		if !ok {
+			return nil, fmt.Errorf("device proof public key is not RSA")
+		}
+		if rsaPub.N.BitLen() < minSigningKeyBits {
+			return nil, fmt.Errorf("rsa device key too small: %d bits (minimum %d)", rsaPub.N.BitLen(), minSigningKeyBits)
+		}
+	}
 	if existing != nil && len(existing.DevicePublicKey) > 0 && !bytes.Equal(existing.DevicePublicKey, publicKey) {
 		return nil, fmt.Errorf("device proof public key mismatch")
 	}
 	return publicKey, nil
 }
 
+// applyDeviceProof records the verified proof key and the device's
+// self-reported attestation claims. Attestation is NOT part of the
+// signed proof payload and is not verified against any hardware root,
+// so it is stored explicitly as unverified: AttestationStatus is
+// always "unverified" and claimed values are prefixed accordingly.
+// Policy and UI must not treat these fields as observed facts.
 func applyDeviceProof(device *LicenseDevice, proof *DeviceProof, publicKey []byte, now time.Time) {
 	if device == nil || proof == nil || len(publicKey) == 0 {
 		return
@@ -1867,19 +2297,20 @@ func applyDeviceProof(device *LicenseDevice, proof *DeviceProof, publicKey []byt
 	device.PublicKeyAlgorithm = strings.ToLower(strings.TrimSpace(proof.PublicKeyAlgorithm))
 	device.KeyProvider = strings.TrimSpace(proof.KeyProvider)
 	if proof.Attestation != nil {
-		device.AttestationType = strings.TrimSpace(proof.Attestation["type"])
-		device.AttestationStatus = strings.TrimSpace(proof.Attestation["status"])
+		if claimedType := strings.TrimSpace(proof.Attestation["type"]); claimedType != "" {
+			device.AttestationType = "unverified:" + claimedType
+		}
+		device.AttestationStatus = "unverified"
 		if hardwareFingerprint := strings.TrimSpace(proof.Attestation["hardware_fingerprint"]); hardwareFingerprint != "" {
 			if err := validateHardwareFingerprint(hardwareFingerprint); err != nil {
 				device.HardwareFingerprint = ""
-				device.AttestationType = ""
-				device.AttestationStatus = "rejected"
+				device.AttestationStatus = "unverified:rejected-hardware-fingerprint"
 			} else {
 				device.HardwareFingerprint = hardwareFingerprint
 			}
 		}
 		if hardwareConfidence := strings.TrimSpace(proof.Attestation["hardware_confidence"]); hardwareConfidence != "" {
-			device.HardwareConfidence = hardwareConfidence
+			device.HardwareConfidence = "unverified:" + hardwareConfidence
 		}
 		if label := strings.TrimSpace(proof.Attestation["label"]); label != "" {
 			device.Label = label
@@ -1893,58 +2324,85 @@ func deviceReplacementTokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// deviceStatusExact returns the stored status without the fail-open
+// normalization in licensing.go (which maps unknown values to trusted).
+// Empty status is legacy data from before statuses existed and is
+// treated as trusted; any other unknown value fails closed.
+func deviceStatusExact(device *LicenseDevice) string {
+	if device == nil {
+		return ""
+	}
+	status := strings.TrimSpace(device.Status)
+	if status == "" {
+		return DeviceStatusTrusted
+	}
+	return status
+}
+
 func deviceCanVerify(device *LicenseDevice) bool {
-	return device != nil && normalizeDeviceStatus(device.Status) == DeviceStatusTrusted
+	return device != nil && deviceStatusExact(device) == DeviceStatusTrusted
 }
 
 func deviceCanActivate(device *LicenseDevice) bool {
 	if device == nil {
 		return true
 	}
-	status := normalizeDeviceStatus(device.Status)
-	return status == DeviceStatusTrusted || status == DeviceStatusReplacementPending
+	// A replacement_pending device may not re-activate itself; only the
+	// replacement device presenting the one-time token may take the seat.
+	return deviceStatusExact(device) == DeviceStatusTrusted
 }
 
 func (lm *LicenseManager) IssueDeviceReplacementToken(ctx context.Context, licenseID, oldFingerprint, createdBy string, ttl time.Duration) (*DeviceReplacementToken, string, error) {
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	license, err := lm.storage.GetLicense(ctx, strings.TrimSpace(licenseID))
-	if err != nil {
-		return nil, "", err
+	if ttl > 7*24*time.Hour {
+		ttl = 7 * 24 * time.Hour
 	}
 	oldFingerprint = strings.TrimSpace(oldFingerprint)
 	if oldFingerprint == "" {
 		return nil, "", fmt.Errorf("old fingerprint is required")
 	}
-	device, ok := license.Devices[oldFingerprint]
-	if !ok || device == nil {
-		return nil, "", fmt.Errorf("device not found")
-	}
-	now := time.Now().UTC()
-	raw, err := lm.randomBytes(32)
+	var issued *DeviceReplacementToken
+	var tokenValue string
+	_, err := lm.mutateLicenseByID(ctx, strings.TrimSpace(licenseID), func(ctx context.Context, license *License) error {
+		if license.IsRevoked {
+			return fmt.Errorf("license has been revoked")
+		}
+		device, ok := license.Devices[oldFingerprint]
+		if !ok || device == nil {
+			return fmt.Errorf("device not found")
+		}
+		if status := deviceStatusExact(device); status != DeviceStatusTrusted && status != DeviceStatusReplacementPending {
+			return fmt.Errorf("device is %s and cannot be replaced", status)
+		}
+		now := time.Now().UTC()
+		raw, err := lm.randomBytes(32)
+		if err != nil {
+			return err
+		}
+		tokenValue = base64.RawURLEncoding.EncodeToString(raw)
+		token := &DeviceReplacementToken{
+			ID:             uuid.New().String(),
+			TokenHash:      deviceReplacementTokenHash(tokenValue),
+			LicenseID:      license.ID,
+			OldFingerprint: oldFingerprint,
+			CreatedAt:      now,
+			ExpiresAt:      now.Add(ttl),
+			CreatedBy:      strings.TrimSpace(createdBy),
+		}
+		if err := lm.storage.SaveDeviceReplacementToken(ctx, token); err != nil {
+			return err
+		}
+		device.Status = DeviceStatusReplacementPending
+		device.ReplacementTokenID = token.ID
+		issued = token
+		return nil
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	tokenValue := base64.RawURLEncoding.EncodeToString(raw)
-	token := &DeviceReplacementToken{
-		ID:             uuid.New().String(),
-		TokenHash:      deviceReplacementTokenHash(tokenValue),
-		LicenseID:      license.ID,
-		OldFingerprint: oldFingerprint,
-		CreatedAt:      now,
-		ExpiresAt:      now.Add(ttl),
-		CreatedBy:      strings.TrimSpace(createdBy),
-	}
-	if err := lm.storage.SaveDeviceReplacementToken(ctx, token); err != nil {
-		return nil, "", err
-	}
-	device.Status = DeviceStatusReplacementPending
-	device.ReplacementTokenID = token.ID
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, "", err
-	}
-	return token, tokenValue, nil
+	return issued, tokenValue, nil
 }
 
 func (lm *LicenseManager) ListDeviceReplacementTokens(ctx context.Context, licenseID string) ([]*DeviceReplacementToken, error) {
@@ -1952,55 +2410,51 @@ func (lm *LicenseManager) ListDeviceReplacementTokens(ctx context.Context, licen
 }
 
 func (lm *LicenseManager) RevokeDevice(ctx context.Context, licenseID, fingerprint, reason string) (*License, error) {
-	license, err := lm.storage.GetLicense(ctx, strings.TrimSpace(licenseID))
-	if err != nil {
-		return nil, err
-	}
 	fingerprint = strings.TrimSpace(fingerprint)
-	device, ok := license.Devices[fingerprint]
-	if !ok || device == nil {
-		return nil, fmt.Errorf("device not found")
-	}
-	device.Status = DeviceStatusRevoked
-	device.RevokedAt = time.Now().UTC()
-	device.RevokedReason = strings.TrimSpace(reason)
-	refreshLicenseDeviceStats(license)
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, err
-	}
-	return license, nil
+	return lm.mutateLicenseByID(ctx, strings.TrimSpace(licenseID), func(ctx context.Context, license *License) error {
+		device, ok := license.Devices[fingerprint]
+		if !ok || device == nil {
+			return fmt.Errorf("device not found")
+		}
+		device.Status = DeviceStatusRevoked
+		device.RevokedAt = time.Now().UTC()
+		device.RevokedReason = strings.TrimSpace(reason)
+		return nil
+	})
 }
 
 func (lm *LicenseManager) ReinstateDevice(ctx context.Context, licenseID, fingerprint string) (*License, error) {
-	license, err := lm.storage.GetLicense(ctx, strings.TrimSpace(licenseID))
-	if err != nil {
-		return nil, err
-	}
 	fingerprint = strings.TrimSpace(fingerprint)
-	device, ok := license.Devices[fingerprint]
-	if !ok || device == nil {
-		return nil, fmt.Errorf("device not found")
-	}
-	device.Status = DeviceStatusTrusted
-	device.RevokedAt = time.Time{}
-	device.RevokedReason = ""
-	device.ReplacementTokenID = ""
-	refreshLicenseDeviceStats(license)
-	if license.MaxDevices > 0 && license.DeviceCount > license.MaxDevices {
-		return nil, fmt.Errorf("maximum devices (%d) would be exceeded", license.MaxDevices)
-	}
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, err
-	}
-	return license, nil
+	return lm.mutateLicenseByID(ctx, strings.TrimSpace(licenseID), func(ctx context.Context, license *License) error {
+		device, ok := license.Devices[fingerprint]
+		if !ok || device == nil {
+			return fmt.Errorf("device not found")
+		}
+		device.Status = DeviceStatusTrusted
+		device.RevokedAt = time.Time{}
+		device.RevokedReason = ""
+		device.ReplacementTokenID = ""
+		refreshLicenseDeviceStats(license)
+		if license.DeviceCount > license.MaxDevices {
+			return fmt.Errorf("maximum devices (%d) would be exceeded", license.MaxDevices)
+		}
+		return nil
+	})
 }
 
+// consumeReplacementToken validates and spends a one-time replacement
+// token. Spending is a single conditional update when storage supports
+// it, so concurrent presentations cannot both succeed. The caller must
+// hold the license lock / be inside the license transaction; the old
+// device is marked replaced on the in-memory license record, which the
+// caller persists in the same transaction.
 func (lm *LicenseManager) consumeReplacementToken(ctx context.Context, license *License, newFingerprint, tokenValue string, now time.Time) (*DeviceReplacementToken, error) {
 	tokenValue = strings.TrimSpace(tokenValue)
 	if tokenValue == "" {
 		return nil, nil
 	}
-	token, err := lm.storage.GetDeviceReplacementTokenByHash(ctx, deviceReplacementTokenHash(tokenValue))
+	tokenHash := deviceReplacementTokenHash(tokenValue)
+	token, err := lm.storage.GetDeviceReplacementTokenByHash(ctx, tokenHash)
 	if err != nil {
 		return nil, fmt.Errorf("invalid replacement token")
 	}
@@ -2024,547 +2478,342 @@ func (lm *LicenseManager) consumeReplacementToken(ctx context.Context, license *
 	if token.OldFingerprint == newFingerprint {
 		return nil, fmt.Errorf("replacement device must be different")
 	}
-	token.UsedAt = now
-	token.ReplacementFingerprint = newFingerprint
+	if atomic, ok := lm.atomicStorage(); ok {
+		spent, err := atomic.SpendReplacementToken(ctx, tokenHash, newFingerprint, now)
+		if err != nil {
+			return nil, fmt.Errorf("replacement token has already been used")
+		}
+		token = spent
+	} else {
+		token.UsedAt = now
+		token.ReplacementFingerprint = newFingerprint
+		if err := lm.storage.UpdateDeviceReplacementToken(ctx, token); err != nil {
+			return nil, err
+		}
+	}
 	oldDevice.Status = DeviceStatusReplaced
 	oldDevice.ReplacedByFingerprint = newFingerprint
 	oldDevice.ReplacementTokenID = token.ID
 	return token, nil
 }
 
-func (lm *LicenseManager) ActivateLicense(ctx context.Context, req *ActivationRequest) (*ActivationResponse, error) {
-	if err := validateActivationRequest(req); err != nil {
-		return &ActivationResponse{Success: false, Message: err.Error()}, nil
+// persistDeviceActivation writes an activation/verify through the
+// storage atomics when available: ActivateDeviceSeat for a new device
+// (seat check + insert in one transaction), TouchDevice for an
+// existing trusted device (one-row update incl. rotated transport
+// key), MarkDeviceReplaced first in the replacement flow so the old
+// seat frees, then the targeted license activation-state update. The
+// caller has already verified identity and device proof and holds the
+// license lock/transaction, so all of it commits or rolls back
+// together. Storage without atomics falls back to the full-row
+// UpdateLicense under the same lock/CAS discipline.
+func (lm *LicenseManager) persistDeviceActivation(ctx context.Context, license *License, device *LicenseDevice, isNewDevice bool, replaced *DeviceReplacementToken) error {
+	atomic, ok := lm.atomicStorage()
+	if !ok {
+		return lm.storage.UpdateLicense(ctx, license)
 	}
+	state, hasState := lm.storage.(LicenseActivationStateStorage)
+	if replaced != nil {
+		if !hasState {
+			return lm.storage.UpdateLicense(ctx, license)
+		}
+		if err := state.MarkDeviceReplaced(ctx, license.ID, replaced.OldFingerprint,
+			device.Fingerprint, replaced.ID); err != nil {
+			return err
+		}
+	}
+	if isNewDevice {
+		if _, err := atomic.ActivateDeviceSeat(ctx, license.ID, device); err != nil {
+			return err
+		}
+	} else {
+		if err := atomic.TouchDevice(ctx, license.ID, device); err != nil {
+			return err
+		}
+	}
+	if hasState {
+		return state.UpdateLicenseActivationState(ctx, license)
+	}
+	// Atomic seats without the targeted state update: reload for the
+	// current CAS version, reapply activation fields, full-row update.
+	reloaded, err := lm.storage.GetLicense(ctx, license.ID)
+	if err != nil {
+		return err
+	}
+	reloaded.IsActivated = true
+	reloaded.LastActivatedAt = license.LastActivatedAt
+	reloaded.ProductID = license.ProductID
+	reloaded.PlanID = license.PlanID
+	reloaded.MaxDevices = license.MaxDevices
+	reloaded.CheckMode = license.CheckMode
+	reloaded.CheckIntervalSecs = license.CheckIntervalSecs
+	reloaded.NextCheckAt = license.NextCheckAt
+	reloaded.LastCheckAt = license.LastCheckAt
+	reloaded.Entitlements = license.Entitlements
+	refreshLicenseDeviceStats(reloaded)
+	return lm.storage.UpdateLicense(ctx, reloaded)
+}
+
+// ActivateLicense activates (or re-activates) a device. The whole
+// read-check-write-sign sequence runs under the per-license lock and,
+// when storage supports it, a storage transaction with CAS update, so
+// concurrent activations cannot exceed the seat limit and a concurrent
+// revocation cannot be overwritten by a stale activation. The signed
+// envelope is issued only after the updated license is persisted.
+func (lm *LicenseManager) ActivateLicense(ctx context.Context, reqPtr *ActivationRequest) (*ActivationResponse, error) {
+	if reqPtr == nil {
+		return &ActivationResponse{Success: false, Message: "Activation request required"}, nil
+	}
+	req := *reqPtr
+	if req.LicenseKey == "" || req.DeviceFingerprint == "" {
+		return &ActivationResponse{Success: false, Message: "License key and device fingerprint required"}, nil
+	}
+	if strings.TrimSpace(req.ClientID) == "" {
+		return &ActivationResponse{Success: false, Message: "client_id is required"}, nil
+	}
+	req.ClientID = strings.TrimSpace(req.ClientID)
+	req.DeviceFingerprint = normalizeDeviceFingerprint(req.DeviceFingerprint)
 	req.LicenseKey = normalizeLicenseKey(req.LicenseKey)
+	unlock := lm.lockLicenseKey(req.LicenseKey)
+	defer unlock()
+	var response *ActivationResponse
+	err := retryOnVersionConflict(5, func() error {
+		return lm.withTx(ctx, func(ctx context.Context) error {
+			resp, err := lm.activateLicenseTx(ctx, req)
+			if err != nil {
+				return err
+			}
+			response = resp
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
+func (lm *LicenseManager) activateLicenseTx(ctx context.Context, req ActivationRequest) (*ActivationResponse, error) {
 	license, err := lm.storage.GetLicenseByKey(ctx, req.LicenseKey)
 	if err != nil {
+		lm.recordActivationAttempt(ctx, nil, &req, false, "Invalid license key")
 		return &ActivationResponse{Success: false, Message: "Invalid license key"}, nil
 	}
-
-	// Validate product ID if provided in request
-	reqProductID := strings.TrimSpace(req.ProductID)
-	if reqProductID != "" {
-		licenseProductID := strings.TrimSpace(license.ProductID)
-		if licenseProductID == "" {
-			message := "License is not associated with any product"
-			zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("reqProductID", reqProductID))
-			lm.recordActivationAttempt(ctx, license, req, false, message)
-			return &ActivationResponse{Success: false, Message: message}, nil
-		}
-		// Check if reqProductID matches license's product ID or product slug
-		productMatch := false
-		if licenseProductID == reqProductID {
-			productMatch = true
-		} else {
-			// Try to match by slug
-			product, err := lm.storage.GetProduct(ctx, licenseProductID)
-			if err == nil && product != nil && strings.EqualFold(product.Slug, reqProductID) {
-				productMatch = true
-			}
-		}
-		if !productMatch {
-			message := "License is not valid for this product"
-			zlog.Error("Invalid license", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseProductID", licenseProductID), zlog.String("reqProductID", reqProductID))
-			lm.recordActivationAttempt(ctx, license, req, false, message)
-			return &ActivationResponse{Success: false, Message: message}, nil
-		}
-	}
-
-	client, err := lm.storage.GetClient(ctx, license.ClientID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load client: %w", err)
-	}
-
-	if client.Status == ClientStatusBanned {
-		message := "Client is banned"
-		zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("clientID", client.ID), zlog.String("licenseID", license.ID))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
+	fail := func(message string) (*ActivationResponse, error) {
+		lm.recordActivationAttempt(ctx, license, &req, false, message)
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
-
+	if err := lm.verifyLicenseKeyChecksum(license); err != nil {
+		return fail("Invalid license key")
+	}
+	if err := lm.validateLicenseProduct(ctx, license, req.ProductID); err != nil {
+		return fail(err.Error())
+	}
+	if err := lm.checkClientBanned(ctx, license.ClientID); err != nil {
+		return fail(err.Error())
+	}
 	now := time.Now()
 	if license.IsRevoked {
-		message := "License has been revoked"
-		zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("revokeReason", license.RevokeReason))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+		return fail("License has been revoked")
 	}
-
 	if now.After(license.ExpiresAt) {
-		message := fmt.Sprintf("License expired on %s", license.ExpiresAt.Format("2006-01-02"))
-		zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.Time("expiresAt", license.ExpiresAt))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+		return fail("License has expired")
 	}
-
+	// Activation never creates or attaches identities: the email/client
+	// must already be the license owner or a pre-authorized identity.
+	identity, _, err := lm.resolveLicenseIdentity(license, &req, false)
+	if err != nil {
+		return fail(err.Error())
+	}
 	if license.Devices == nil {
 		license.Devices = make(map[string]*LicenseDevice)
 	}
-
-	identity, needsAttach, err := lm.resolveLicenseIdentity(license, req, true)
+	existingDevice := license.Devices[req.DeviceFingerprint]
+	isNewDevice := existingDevice == nil
+	if !isNewDevice && !deviceCanActivate(existingDevice) {
+		return fail(fmt.Sprintf("Device is %s and cannot activate", deviceStatusExact(existingDevice)))
+	}
+	proofPublicKey, err := verifyRequestDeviceProof(&req, DeviceProofPurposeActivate, existingDevice)
 	if err != nil {
-		message := err.Error()
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+		return fail(err.Error())
 	}
-
-	replacementToken, err := lm.consumeReplacementToken(ctx, license, req.DeviceFingerprint, req.ReplacementToken, now)
-	if err != nil {
-		message := err.Error()
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
-	}
-
-	device, exists := license.Devices[req.DeviceFingerprint]
-	if exists && !deviceCanActivate(device) {
-		message := fmt.Sprintf("Device is %s", normalizeDeviceStatus(device.Status))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
-	}
-	proofPublicKey, err := verifyRequestDeviceProof(req, DeviceProofPurposeActivate, device)
-	if err != nil {
-		message := err.Error()
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
-	}
-	if !exists {
-		refreshLicenseDeviceStats(license)
-		if replacementToken == nil && license.MaxDevices > 0 && license.DeviceCount >= license.MaxDevices {
-			message := fmt.Sprintf("Maximum devices (%d) reached", license.MaxDevices)
-			zlog.Error("", zlog.String("operation", "activate_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.Int("maxDevices", license.MaxDevices), zlog.Int("currentDevices", license.DeviceCount))
-			lm.recordActivationAttempt(ctx, license, req, false, message)
-			return &ActivationResponse{Success: false, Message: message}, nil
+	var replaced *DeviceReplacementToken
+	if strings.TrimSpace(req.ReplacementToken) != "" {
+		if !isNewDevice {
+			return fail("Replacement token can only be used by a new device")
 		}
-		transportKey, err := lm.randomBytes(32)
+		var err error
+		replaced, err = lm.consumeReplacementToken(ctx, license, req.DeviceFingerprint, req.ReplacementToken, now)
 		if err != nil {
-			return nil, fmt.Errorf("failed to generate transport key: %w", err)
+			return fail(err.Error())
 		}
-		device = &LicenseDevice{
-			Fingerprint:  req.DeviceFingerprint,
-			ActivatedAt:  now,
-			LastSeenAt:   now,
-			TransportKey: transportKey,
-			Status:       DeviceStatusTrusted,
-		}
-		license.Devices[req.DeviceFingerprint] = device
-	} else {
-		device.Status = normalizeDeviceStatus(device.Status)
-		device.LastSeenAt = now
-		if len(device.TransportKey) == 0 {
-			transportKey, err := lm.randomBytes(32)
-			if err != nil {
-				return nil, fmt.Errorf("failed to refresh transport key: %w", err)
-			}
-			device.TransportKey = transportKey
+	} else if isNewDevice {
+		refreshLicenseDeviceStats(license)
+		if license.DeviceCount >= license.MaxDevices {
+			return fail("Maximum number of devices reached")
 		}
 	}
-	if replacementToken != nil {
-		device.ReplacementTokenID = replacementToken.ID
-		if err := lm.storage.UpdateDeviceReplacementToken(ctx, replacementToken); err != nil {
-			return nil, err
-		}
+	device := existingDevice
+	if device == nil {
+		device = &LicenseDevice{Fingerprint: req.DeviceFingerprint, ActivatedAt: now}
+		license.Devices[req.DeviceFingerprint] = device
 	}
 	device.Status = DeviceStatusTrusted
-	device.LastIP = strings.TrimSpace(req.IPAddress)
-	device.LastUserAgent = strings.TrimSpace(req.UserAgent)
-	device.AppVersion = strings.TrimSpace(req.AppVersion)
+	device.LastSeenAt = now
+	device.LastIP = req.IPAddress
+	device.LastUserAgent = req.UserAgent
+	device.AppVersion = req.AppVersion
 	applyDeviceProof(device, req.DeviceProof, proofPublicKey, now)
-
-	license.IsActivated = true
-	license.LastActivatedAt = now
-	if needsAttach {
-		attachAuthorizedIdentity(license, identity)
-	}
-	refreshLicenseDeviceStats(license)
-	lm.markServerCheck(license, now)
-
-	// Ensure entitlements are computed if missing
-	if err := lm.ensureLicenseEntitlements(ctx, license); err != nil {
-		zlog.Warn("failed to compute entitlements", zlog.Err(err), zlog.String("operation", "activate_license"), zlog.String("licenseID", license.ID))
-		// Don't fail activation if entitlements can't be computed
-	}
-
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, fmt.Errorf("failed to persist license state: %w", err)
-	}
-
-	resp, err := lm.issueEncryptedLicenseResponse(license, identity, req.DeviceFingerprint, device.TransportKey)
+	// Rotate the session/transport key on every activation; the new key
+	// travels only inside the device-sealed envelope.
+	sessionKey, err := lm.rotateDeviceTransportKey(license.ID, device)
 	if err != nil {
 		return nil, err
 	}
-	resp.Message = "License activated successfully"
-	zlog.Info("license activated successfully", zlog.String("operation", "activate_license"), zlog.String("licenseID", license.ID), zlog.String("email", identity.Email), zlog.String("deviceFingerprint", truncateFingerprint(req.DeviceFingerprint)))
-	lm.recordActivationAttempt(ctx, license, req, true, resp.Message)
-	return resp, nil
+	license.IsActivated = true
+	license.LastActivatedAt = now
+	ensureLicenseCheckDefaults(license)
+	lm.markServerCheck(license, now)
+	refreshLicenseDeviceStats(license)
+	if err := lm.ensureLicenseEntitlements(ctx, license); err != nil {
+		return nil, err
+	}
+	if err := lm.persistDeviceActivation(ctx, license, device, isNewDevice, replaced); err != nil {
+		if errors.Is(err, ErrSeatLimitReached) && replaced == nil {
+			return fail("Maximum number of devices reached")
+		}
+		// Any other failure (incl. seat failure after a replacement
+		// token was spent) rolls the transaction back, un-spending
+		// the token instead of stranding the old device as replaced.
+		return nil, fmt.Errorf("failed to update license: %w", err)
+	}
+	response, err := lm.issueEncryptedLicenseResponse(license, identity, device, sessionKey)
+	if err != nil {
+		return nil, err
+	}
+	lm.recordActivationAttempt(ctx, license, &req, true, "Activation successful")
+	return response, nil
 }
 
-func (lm *LicenseManager) issueEncryptedLicenseResponse(license *License, identity *LicenseIdentity, fingerprint string, sessionKey []byte) (*ActivationResponse, error) {
-	if license == nil {
-		return nil, fmt.Errorf("license missing")
+// VerifyLicense re-verifies an activated device and issues a fresh
+// device-sealed envelope with a rotated session key. Same locking /
+// transaction / CAS discipline as ActivateLicense.
+func (lm *LicenseManager) VerifyLicense(ctx context.Context, reqPtr *ActivationRequest) (*ActivationResponse, error) {
+	if reqPtr == nil {
+		return &ActivationResponse{Success: false, Message: "Verification request required"}, nil
 	}
-	if len(sessionKey) != 32 {
-		return nil, fmt.Errorf("invalid session key length")
+	req := *reqPtr
+	if req.LicenseKey == "" || req.DeviceFingerprint == "" {
+		return &ActivationResponse{Success: false, Message: "License key and device fingerprint required"}, nil
 	}
-	licenseData := lm.buildLicensePayload(license, identity)
-	licenseJSON, err := json.Marshal(licenseData)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal license: %w", err)
+	if strings.TrimSpace(req.ClientID) == "" {
+		return &ActivationResponse{Success: false, Message: "client_id is required"}, nil
 	}
-	nonce, err := lm.randomBytes(12)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate nonce: %w", err)
-	}
-	transportKeyMaterial := fingerprint + hex.EncodeToString(nonce)
-	transportHash := sha256.Sum256([]byte(transportKeyMaterial))
-	transportKey := transportHash[:]
-	plaintext := append([]byte{}, sessionKey...)
-	plaintext = append(plaintext, licenseJSON...)
-	block, err := aes.NewCipher(transportKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cipher: %w", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create GCM: %w", err)
-	}
-	encryptedData := gcm.Seal(nil, nonce, plaintext, nil)
-	// Bind the device fingerprint inside the signed digest so the client can
-	// verify the license file hasn't had its `device_fingerprint` field
-	// tampered with. New servers sign SHA256(encryptedData || fingerprint).
-	// Clients will attempt this verification first and fall back to the
-	// historical behavior (signing SHA256(encryptedData)) for compatibility.
-	combined := append(encryptedData, []byte(fingerprint)...)
-	dataHash := sha256.Sum256(combined)
-	signature, err := lm.signer.Sign(dataHash[:])
-	if err != nil {
-		return nil, fmt.Errorf("failed to sign: %w", err)
-	}
-	pubKey := lm.signer.PublicKey()
-	if pubKey == nil {
-		return nil, fmt.Errorf("signing provider returned nil public key")
-	}
-	pubKeyBytes, err := x509.MarshalPKIXPublicKey(pubKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal public key: %w", err)
-	}
-	pubKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubKeyBytes})
-	return &ActivationResponse{
-		Success:          true,
-		EncryptedLicense: hex.EncodeToString(encryptedData),
-		Nonce:            hex.EncodeToString(nonce),
-		Signature:        hex.EncodeToString(signature),
-		PublicKey:        string(pubKeyPEM),
-		ExpiresAt:        license.ExpiresAt,
-	}, nil
-}
-
-func (lm *LicenseManager) VerifyLicense(ctx context.Context, req *ActivationRequest) (*ActivationResponse, error) {
-	if err := validateActivationRequest(req); err != nil {
-		return &ActivationResponse{Success: false, Message: err.Error()}, nil
-	}
+	req.ClientID = strings.TrimSpace(req.ClientID)
+	req.DeviceFingerprint = normalizeDeviceFingerprint(req.DeviceFingerprint)
 	req.LicenseKey = normalizeLicenseKey(req.LicenseKey)
+	unlock := lm.lockLicenseKey(req.LicenseKey)
+	defer unlock()
+	var response *ActivationResponse
+	err := retryOnVersionConflict(5, func() error {
+		return lm.withTx(ctx, func(ctx context.Context) error {
+			resp, err := lm.verifyLicenseTx(ctx, req)
+			if err != nil {
+				return err
+			}
+			response = resp
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
+func (lm *LicenseManager) verifyLicenseTx(ctx context.Context, req ActivationRequest) (*ActivationResponse, error) {
 	license, err := lm.storage.GetLicenseByKey(ctx, req.LicenseKey)
 	if err != nil {
 		return &ActivationResponse{Success: false, Message: "Invalid license key"}, nil
 	}
-
-	// Validate product ID if provided in request
-	reqProductID := strings.TrimSpace(req.ProductID)
-	if reqProductID != "" {
-		licenseProductID := strings.TrimSpace(license.ProductID)
-		if licenseProductID == "" {
-			message := "License is not associated with any product"
-			zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("reqProductID", reqProductID))
-			lm.recordActivationAttempt(ctx, license, req, false, message)
-			return &ActivationResponse{Success: false, Message: message}, nil
-		}
-		// Check if reqProductID matches license's product ID or product slug
-		productMatch := false
-		if licenseProductID == reqProductID {
-			productMatch = true
-		} else {
-			// Try to match by slug
-			product, err := lm.storage.GetProduct(ctx, licenseProductID)
-			if err == nil && product != nil && strings.EqualFold(product.Slug, reqProductID) {
-				productMatch = true
-			}
-		}
-		if !productMatch {
-			message := "License is not valid for this product"
-			zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseProductID", licenseProductID), zlog.String("reqProductID", reqProductID))
-			lm.recordActivationAttempt(ctx, license, req, false, message)
-			return &ActivationResponse{Success: false, Message: message}, nil
-		}
-	}
-
-	identity, _, err := lm.resolveLicenseIdentity(license, req, false)
-	if err != nil {
-		message := err.Error()
-		lm.recordActivationAttempt(ctx, license, req, false, message)
+	fail := func(message string) (*ActivationResponse, error) {
 		return &ActivationResponse{Success: false, Message: message}, nil
 	}
-	client, err := lm.storage.GetClient(ctx, license.ClientID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load client: %w", err)
+	if err := lm.verifyLicenseKeyChecksum(license); err != nil {
+		return fail("Invalid license key")
 	}
-	if client.Status == ClientStatusBanned {
-		message := "Client is banned"
-		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("clientID", client.ID), zlog.String("licenseID", license.ID))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+	if err := lm.validateLicenseProduct(ctx, license, req.ProductID); err != nil {
+		return fail(err.Error())
+	}
+	if err := lm.checkClientBanned(ctx, license.ClientID); err != nil {
+		return fail(err.Error())
 	}
 	now := time.Now()
 	if license.IsRevoked {
-		message := "License has been revoked"
-		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("revokeReason", license.RevokeReason))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+		return fail("License has been revoked")
 	}
 	if now.After(license.ExpiresAt) {
-		message := fmt.Sprintf("License expired on %s", license.ExpiresAt.Format("2006-01-02"))
-		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.Time("expiresAt", license.ExpiresAt))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+		return fail("License has expired")
 	}
-	if license.Devices == nil {
-		message := "Device not previously activated"
-		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", req.DeviceFingerprint))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+	identity, _, err := lm.resolveLicenseIdentity(license, &req, false)
+	if err != nil {
+		return fail(err.Error())
 	}
 	device, exists := license.Devices[req.DeviceFingerprint]
-	if !exists {
-		message := "Device not previously activated"
-		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", req.DeviceFingerprint))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+	if !exists || device == nil {
+		return fail("Device not activated")
 	}
 	if !deviceCanVerify(device) {
-		message := fmt.Sprintf("Device is %s", normalizeDeviceStatus(device.Status))
-		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", req.DeviceFingerprint))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
+		return fail(fmt.Sprintf("Device is %s and cannot verify", deviceStatusExact(device)))
 	}
-	proofPublicKey, err := verifyRequestDeviceProof(req, DeviceProofPurposeVerify, device)
+	proofPublicKey, err := verifyRequestDeviceProof(&req, DeviceProofPurposeVerify, device)
 	if err != nil {
-		message := err.Error()
-		zlog.Error("", zlog.String("operation", "verify_license"), zlog.String("message", message), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", req.DeviceFingerprint))
-		lm.recordActivationAttempt(ctx, license, req, false, message)
-		return &ActivationResponse{Success: false, Message: message}, nil
-	}
-	if len(device.TransportKey) != 32 {
-		transportKey, err := lm.randomBytes(32)
-		if err != nil {
-			return nil, fmt.Errorf("failed to refresh transport key: %w", err)
-		}
-		device.TransportKey = transportKey
+		return fail(err.Error())
 	}
 	device.LastSeenAt = now
-	device.Status = DeviceStatusTrusted
-	device.LastIP = strings.TrimSpace(req.IPAddress)
-	device.LastUserAgent = strings.TrimSpace(req.UserAgent)
-	device.AppVersion = strings.TrimSpace(req.AppVersion)
+	device.LastIP = req.IPAddress
+	device.LastUserAgent = req.UserAgent
+	device.AppVersion = req.AppVersion
 	applyDeviceProof(device, req.DeviceProof, proofPublicKey, now)
-	license.LastActivatedAt = now
-	refreshLicenseDeviceStats(license)
-	lm.markServerCheck(license, now)
-
-	// Ensure entitlements are computed if missing
-	if err := lm.ensureLicenseEntitlements(ctx, license); err != nil {
-		zlog.Warn("failed to compute entitlements", zlog.Err(err), zlog.String("operation", "verify_license"), zlog.String("licenseID", license.ID))
-		// Don't fail verification if entitlements can't be computed
-	}
-
-	if err := lm.storage.UpdateLicense(ctx, license); err != nil {
-		return nil, fmt.Errorf("failed to persist license state: %w", err)
-	}
-	resp, err := lm.issueEncryptedLicenseResponse(license, identity, req.DeviceFingerprint, device.TransportKey)
+	sessionKey, err := lm.rotateDeviceTransportKey(license.ID, device)
 	if err != nil {
 		return nil, err
 	}
-	resp.Message = "License verified successfully"
-	zlog.Info("", zlog.String("operation", "verify_license"), zlog.String("message", resp.Message), zlog.String("licenseID", license.ID), zlog.String("email", identity.Email), zlog.String("deviceFingerprint", truncateFingerprint(req.DeviceFingerprint)))
-	lm.recordActivationAttempt(ctx, license, req, true, resp.Message)
-	return resp, nil
+	license.LastActivatedAt = now
+	ensureLicenseCheckDefaults(license)
+	lm.markServerCheck(license, now)
+	refreshLicenseDeviceStats(license)
+	if err := lm.ensureLicenseEntitlements(ctx, license); err != nil {
+		return nil, err
+	}
+	if err := lm.persistDeviceActivation(ctx, license, device, false, nil); err != nil {
+		return nil, fmt.Errorf("failed to update license: %w", err)
+	}
+	return lm.issueEncryptedLicenseResponse(license, identity, device, sessionKey)
 }
 
-func (lm *LicenseManager) getDeviceTransportKey(ctx context.Context, licenseKey, fingerprint string) ([]byte, error) {
-	licenseKey = normalizeLicenseKey(licenseKey)
-	if licenseKey == "" {
-		return nil, fmt.Errorf("license key required")
-	}
-	if strings.TrimSpace(fingerprint) == "" {
-		return nil, fmt.Errorf("device fingerprint required")
-	}
-	license, err := lm.storage.GetLicenseByKey(ctx, licenseKey)
-	if err != nil {
-		return nil, fmt.Errorf("license not found")
-	}
-	if license.Devices == nil {
-		return nil, fmt.Errorf("device not registered")
-	}
-	device, ok := license.Devices[fingerprint]
-	if !ok || device == nil {
-		return nil, fmt.Errorf("device not registered")
-	}
-	if len(device.TransportKey) != 32 {
-		return nil, fmt.Errorf("device transport key missing")
-	}
-	return append([]byte(nil), device.TransportKey...), nil
-}
-
-func (lm *LicenseManager) buildLicensePayload(license *License, identity *LicenseIdentity) map[string]interface{} {
-	devices := make([]*LicenseDevice, 0, len(license.Devices))
-	for _, device := range license.Devices {
-		if device == nil {
-			continue
+// validateLicenseProduct enforces the product binding fail-closed: a
+// product-bound license requires the request to name the same product
+// (by ID or slug); a product-less legacy license rejects a product
+// claim it cannot satisfy.
+func (lm *LicenseManager) validateLicenseProduct(ctx context.Context, license *License, requestedProductID string) error {
+	requested := strings.TrimSpace(requestedProductID)
+	if strings.TrimSpace(license.ProductID) == "" {
+		if requested != "" {
+			return fmt.Errorf("license is not bound to product %q", requested)
 		}
-		copyDev := *device
-		devices = append(devices, &copyDev)
-	}
-	email := license.Email
-	relationship := "direct"
-	grantedBy := ""
-	subjectClientID := ""
-	if identity != nil {
-		if strings.TrimSpace(identity.Email) != "" {
-			email = identity.Email
-		}
-		if strings.TrimSpace(identity.ClientID) != "" {
-			subjectClientID = identity.ClientID
-		}
-		if provider := strings.TrimSpace(identity.ProviderClientID); provider != "" {
-			grantedBy = provider
-			relationship = "provider"
-		}
-	} else {
-		subjectClientID = license.ClientID
-	}
-	payload := map[string]interface{}{
-		"id":                  license.ID,
-		"client_id":           license.ClientID,
-		"plan_slug":           license.PlanSlug,
-		"subject_client_id":   subjectClientID,
-		"email":               email,
-		"relationship":        relationship,
-		"license_key":         license.LicenseKey,
-		"issued_at":           license.IssuedAt,
-		"expires_at":          license.ExpiresAt,
-		"last_activated_at":   license.LastActivatedAt,
-		"current_activations": license.CurrentActivations,
-		"max_devices":         license.MaxDevices,
-		"device_count":        license.DeviceCount,
-		"devices":             devices,
-		"is_revoked":          license.IsRevoked,
-		"revoked_at":          license.RevokedAt,
-		"revoke_reason":       license.RevokeReason,
-	}
-	// Add product and plan info if available
-	if license.ProductID != "" {
-		payload["product_id"] = license.ProductID
-	}
-	if license.PlanID != "" {
-		payload["plan_id"] = license.PlanID
-	}
-	// Add entitlements if available
-	if license.Entitlements != nil {
-		payload["entitlements"] = license.Entitlements
-	}
-	if grantedBy != "" {
-		payload["granted_by"] = grantedBy
-	}
-	payload["check_mode"] = license.CheckMode.String()
-	if license.CheckIntervalSecs > 0 {
-		payload["check_interval_seconds"] = license.CheckIntervalSecs
-	}
-	if !license.NextCheckAt.IsZero() {
-		payload["next_check_at"] = license.NextCheckAt
-	}
-	if !license.LastCheckAt.IsZero() {
-		payload["last_check_at"] = license.LastCheckAt
-	}
-	// Add trial information
-	payload["is_trial"] = license.IsTrial
-	if license.IsTrial {
-		if !license.TrialStartedAt.IsZero() {
-			payload["trial_started_at"] = license.TrialStartedAt
-		}
-		// For trial licenses, trial_expires_at equals the license expires_at
-		payload["trial_expires_at"] = license.ExpiresAt
-		if license.TrialDeviceFingerprint != "" {
-			payload["trial_device_fingerprint"] = license.TrialDeviceFingerprint
-		}
-	}
-	return payload
-}
-
-func (lm *LicenseManager) resolveLicenseIdentity(license *License, req *ActivationRequest, allowCreate bool) (*LicenseIdentity, bool, error) {
-	if license == nil || req == nil {
-		return nil, false, fmt.Errorf("license and request are required")
-	}
-	email := strings.TrimSpace(req.Email)
-	clientID := strings.TrimSpace(req.ClientID)
-	if clientID == "" {
-		return nil, false, fmt.Errorf("client_id is required")
-	}
-	ownerID := strings.TrimSpace(license.ClientID)
-	if clientID != ownerID {
-		return nil, false, fmt.Errorf("client_id does not match license owner")
-	}
-	if normalizeEmail(email) == normalizeEmail(license.Email) {
-		return &LicenseIdentity{Email: license.Email, ClientID: ownerID}, false, nil
-	}
-	identity := existingLicenseIdentity(license, email)
-	if identity != nil {
-		return identity, false, nil
-	}
-	if !allowCreate {
-		return nil, false, fmt.Errorf("email is not authorized for this license")
-	}
-	delegated := &LicenseIdentity{
-		Email:            email,
-		ClientID:         uuid.New().String(),
-		ProviderClientID: ownerID,
-		GrantedAt:        time.Now(),
-	}
-	return delegated, true, nil
-}
-
-func existingLicenseIdentity(license *License, email string) *LicenseIdentity {
-	if license == nil {
 		return nil
 	}
-	if normalizeEmail(license.Email) == normalizeEmail(email) {
-		return &LicenseIdentity{Email: license.Email, ClientID: license.ClientID}
+	if requested == "" {
+		return fmt.Errorf("product_id is required for this license")
 	}
-	if license.AuthorizedUsers == nil {
+	if requested == license.ProductID {
 		return nil
 	}
-	if ident, ok := license.AuthorizedUsers[licenseIdentityKey(email)]; ok && ident != nil {
-		copyIdent := *ident
-		return &copyIdent
+	if product, err := lm.storage.GetProduct(ctx, license.ProductID); err == nil && product != nil && requested == product.Slug {
+		return nil
 	}
-	return nil
-}
-
-func attachAuthorizedIdentity(license *License, identity *LicenseIdentity) {
-	if license == nil || identity == nil {
-		return
-	}
-	if license.AuthorizedUsers == nil {
-		license.AuthorizedUsers = make(map[string]*LicenseIdentity)
-	}
-	key := licenseIdentityKey(identity.Email)
-	copyIdent := *identity
-	license.AuthorizedUsers[key] = &copyIdent
-}
-
-func truncateFingerprint(fingerprint string) string {
-	if len(fingerprint) <= 16 {
-		return fingerprint
-	}
-	return fingerprint[:16]
+	return fmt.Errorf("license is not valid for this product")
 }
 
 func (lm *LicenseManager) recordActivationAttempt(ctx context.Context, license *License, req *ActivationRequest, success bool, message string) {
@@ -2616,354 +2865,321 @@ func (lm *LicenseManager) ListActivations(ctx context.Context, licenseID string)
 
 // DeleteDevice removes a device from a license by fingerprint
 func (lm *LicenseManager) DeleteDevice(ctx context.Context, licenseID, fingerprint string) error {
-	license, err := lm.storage.GetLicense(ctx, licenseID)
-	if err != nil {
-		return fmt.Errorf("license not found: %w", err)
-	}
-
-	if license.Devices == nil {
-		return fmt.Errorf("no devices found on this license")
-	}
-
-	if _, exists := license.Devices[fingerprint]; !exists {
-		return fmt.Errorf("device not found")
-	}
-
-	delete(license.Devices, fingerprint)
-	license.DeviceCount = len(license.Devices)
-	license.CurrentActivations = license.DeviceCount
-
-	return lm.storage.UpdateLicense(ctx, license)
+	_, err := lm.mutateLicenseByID(ctx, licenseID, func(ctx context.Context, license *License) error {
+		if license.Devices == nil {
+			return fmt.Errorf("no devices found on this license")
+		}
+		if _, exists := license.Devices[fingerprint]; !exists {
+			return fmt.Errorf("device not found")
+		}
+		delete(license.Devices, fingerprint)
+		return nil
+	})
+	return err
 }
 
 // Offline Validation Token Management
 
-// GenerateOfflineValidationToken creates a new offline validation token for a license
+// GenerateOfflineValidationToken issues a signed offline bundle for an
+// activated device. The raw token is generated, hashed, and only the
+// hash is stored and embedded in the bundle; the bundle (not a bare
+// token) is the credential. Issuance fails closed when no offline
+// signing key is available — it never silently returns an unsigned or
+// empty bundle. The returned token record's Token field is the stored
+// hash form, not a usable secret.
 func (lm *LicenseManager) GenerateOfflineValidationToken(ctx context.Context, licenseKey, deviceFingerprint string, maxUses int, validityDays int) (*OfflineValidationToken, string, error) {
-	if validityDays <= 0 {
-		return nil, "", fmt.Errorf("validity days must be positive")
+	if validityDays <= 0 || validityDays > 90 {
+		return nil, "", fmt.Errorf("validity days must be between 1 and 90")
 	}
-	// Get the license
-	license, err := lm.storage.GetLicenseByKey(ctx, licenseKey)
-	if err != nil {
-		zlog.Error("", zlog.Err(err), zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "license not found"), zlog.String("licenseKey", licenseKey))
-		return nil, "", fmt.Errorf("license not found: %w", err)
+	if maxUses <= 0 || maxUses > 10000 {
+		return nil, "", fmt.Errorf("max uses must be between 1 and 10000")
 	}
-
-	// Validate the license
-	if license.IsRevoked {
-		zlog.Error("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "license has been revoked"), zlog.String("licenseID", license.ID), zlog.String("revokeReason", license.RevokeReason))
-		return nil, "", fmt.Errorf("license has been revoked")
+	licenseKey = normalizeLicenseKey(licenseKey)
+	deviceFingerprint = strings.TrimSpace(deviceFingerprint)
+	if deviceFingerprint == "" {
+		return nil, "", fmt.Errorf("device fingerprint is required")
 	}
-
-	if time.Now().After(license.ExpiresAt) {
-		zlog.Error("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "license has expired"), zlog.String("licenseID", license.ID), zlog.Time("expiresAt", license.ExpiresAt))
-		return nil, "", fmt.Errorf("license has expired")
-	}
-
-	// Check if the device is authorized for this license
-	if len(license.Devices) == 0 {
-		zlog.Error("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "license has no activated devices"), zlog.String("licenseID", license.ID))
-		return nil, "", fmt.Errorf("license has no activated devices")
-	}
-
-	_, exists := license.Devices[deviceFingerprint]
-	if !exists {
-		zlog.Error("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "device not found in license"), zlog.String("licenseID", license.ID), zlog.String("deviceFingerprint", deviceFingerprint))
-		return nil, "", fmt.Errorf("device not found in license")
-	}
-
-	// Generate a unique token
-	tokenBytes, err := lm.randomBytes(32)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate token: %w", err)
-	}
-	token := hex.EncodeToString(tokenBytes)
-
-	// Calculate validity period
-	now := time.Now()
-	validUntil := now.AddDate(0, 0, validityDays)
-	if validUntil.After(license.ExpiresAt) {
-		validUntil = license.ExpiresAt
-	}
-
-	// Create the offline validation token
-	offlineToken := &OfflineValidationToken{
-		Token:             token,
-		LicenseKey:        licenseKey,
-		ClientID:          license.ClientID,
-		DeviceFingerprint: deviceFingerprint,
-		ValidUntil:        validUntil,
-		UsageCount:        0,
-		MaxUses:           maxUses,
-		IsRevoked:         false,
-		CreatedAt:         now,
-	}
-
-	// Attempt to find an active signing key
+	unlock := lm.lockLicenseKey(licenseKey)
+	defer unlock()
+	var issued *OfflineValidationToken
 	var signedBundle string
-	var activeKeyID string
-	// Prefer configured offline signer/provider
-	if lm.offlineSigner != nil {
-		if id, err := lm.offlineSigner.ActiveKeyID(); err == nil {
-			activeKeyID = id
-			offlineToken.SigningKeyID = id
+	err := lm.withTx(ctx, func(ctx context.Context) error {
+		license, err := lm.storage.GetLicenseByKey(ctx, licenseKey)
+		if err != nil {
+			return fmt.Errorf("license not found")
 		}
-	} else {
-		// fallback to storage for backward compatibility
-		if activeKey, keyErr := lm.storage.GetActiveSigningKey(ctx); keyErr == nil && activeKey != nil {
-			activeKeyID = activeKey.ID
-			offlineToken.SigningKeyID = activeKey.ID
+		now := time.Now().UTC()
+		if license.IsRevoked {
+			return fmt.Errorf("license has been revoked")
 		}
-	}
-
-	if err := lm.storage.SaveOfflineValidationToken(ctx, offlineToken); err != nil {
-		zlog.Error("", zlog.Err(err), zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "failed to save offline validation token"), zlog.String("licenseKey", licenseKey), zlog.String("deviceFingerprint", deviceFingerprint))
-		return nil, "", fmt.Errorf("failed to save offline validation token: %w", err)
-	}
-
-	// If we have an active signing key id, attempt to create a signed bundle
-	if activeKeyID != "" {
-		// Build payload
-		payload := map[string]interface{}{
-			"token":              offlineToken.Token,
-			"license_key":        offlineToken.LicenseKey,
-			"client_id":          offlineToken.ClientID,
-			"device_fingerprint": offlineToken.DeviceFingerprint,
-			"valid_until":        offlineToken.ValidUntil.Format(time.RFC3339),
-			"max_uses":           offlineToken.MaxUses,
-			"issued_at":          time.Now().UTC().Format(time.RFC3339),
-			"signing_key_id":     activeKeyID,
+		if now.After(license.ExpiresAt) {
+			return fmt.Errorf("license has expired")
 		}
-		payloadBytes, _ := json.Marshal(payload)
-		// Sign using configured offline signer or fallback to storage private key
-		var sig []byte
-		var signErr error
-		if lm.offlineSigner != nil {
-			sig, signErr = lm.offlineSigner.Sign(activeKeyID, payloadBytes)
-		} else {
-			if ak, err := lm.storage.GetSigningKey(ctx, activeKeyID); err == nil && len(ak.PrivateKey) > 0 {
-				sig = ed25519.Sign(ed25519.PrivateKey(ak.PrivateKey), payloadBytes)
-			} else {
-				signErr = fmt.Errorf("private key not available for active key %s", activeKeyID)
-			}
+		device := license.Devices[deviceFingerprint]
+		if device == nil {
+			return fmt.Errorf("device not found in license")
 		}
-		if signErr == nil && len(sig) > 0 {
-			bundle := map[string]interface{}{
-				"payload":   payload,
-				"signature": base64.StdEncoding.EncodeToString(sig),
-			}
-			b, _ := json.Marshal(bundle)
-			signedBundle = string(b)
-			// Update offline token record to include signing key id (already set earlier) — persist the change
-			if err := lm.storage.UpdateOfflineValidationToken(ctx, offlineToken); err != nil {
-				// Not fatal — token issued; just log
-				zlog.Warn("failed to persist signing_key_id for offline token", zlog.Err(err), zlog.String("operation", "generate_offline_validation_token"), zlog.String("token", offlineToken.Token))
-			}
+		if !deviceCanVerify(device) {
+			return fmt.Errorf("device is %s and cannot receive offline bundles", deviceStatusExact(device))
 		}
-	}
-
-	zlog.Info("", zlog.String("operation", "generate_offline_validation_token"), zlog.String("message", "offline validation token generated successfully"), zlog.String("token", offlineToken.Token), zlog.String("licenseKey", licenseKey), zlog.String("deviceFingerprint", deviceFingerprint), zlog.Int("maxUses", maxUses), zlog.Int("validityDays", validityDays))
-	return offlineToken, signedBundle, nil
-}
-
-// GetOfflineValidationToken retrieves an offline validation token
-func (lm *LicenseManager) GetOfflineValidationToken(ctx context.Context, token string) (*OfflineValidationToken, error) {
-	return lm.storage.GetOfflineValidationToken(ctx, token)
-}
-
-// ValidateOfflineToken validates an offline validation token and returns the license if valid
-func (lm *LicenseManager) ValidateOfflineToken(ctx context.Context, token string, deviceFingerprint string) (*License, *OfflineValidationToken, error) {
-	// Accept either a raw token id, or a signed JSON bundle containing payload+signature.
-	token = strings.TrimSpace(token)
-	if strings.HasPrefix(token, "{") {
-		var bundle struct {
-			Payload   map[string]interface{} `json:"payload"`
-			Signature string                 `json:"signature"`
+		if err := lm.ensureLicenseEntitlements(ctx, license); err != nil {
+			return err
 		}
-		if err := json.Unmarshal([]byte(token), &bundle); err != nil {
-			zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid offline token bundle"))
-			return nil, nil, fmt.Errorf("invalid offline token bundle: %w", err)
+		keyID, err := lm.activeOfflineSigningKeyID(ctx)
+		if err != nil {
+			return fmt.Errorf("offline signing key unavailable: %w", err)
 		}
-		// Extract signing key id from payload
-		skidVal, ok := bundle.Payload["signing_key_id"]
-		if !ok {
-			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "bundle missing signing_key_id"))
-			return nil, nil, fmt.Errorf("bundle missing signing_key_id")
+		if isOfflineSigningKeyRevoked(keyID) {
+			return fmt.Errorf("offline signing key %q is revoked", keyID)
 		}
-		skid, ok := skidVal.(string)
-		if !ok || skid == "" {
-			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid signing_key_id in bundle"), zlog.String("signingKeyID", skid))
-			return nil, nil, fmt.Errorf("invalid signing_key_id in bundle")
+		rawTokenBytes, err := lm.randomBytes(32)
+		if err != nil {
+			return fmt.Errorf("failed to generate token: %w", err)
 		}
-		// Get signing key public part, prefer configured offline signer
-		var pub []byte
-		var perr error
-		if lm.offlineSigner != nil {
-			pub, perr = lm.offlineSigner.PublicKey(skid)
-			if perr != nil {
-				zlog.Error("", zlog.Err(perr), zlog.String("operation", "validate_offline_token"), zlog.String("message", "signing key not available from provider"), zlog.String("signingKeyID", skid))
-				return nil, nil, fmt.Errorf("signing key not available from provider: %w", perr)
-			}
-		} else {
-			key, err := lm.storage.GetSigningKey(ctx, skid)
+		rawToken := base64.RawURLEncoding.EncodeToString(rawTokenBytes)
+		validUntil := now.AddDate(0, 0, validityDays)
+		if validUntil.After(license.ExpiresAt) {
+			validUntil = license.ExpiresAt
+		}
+		var entitlementsJSON json.RawMessage
+		if license.Entitlements != nil {
+			entitlementsJSON, err = json.Marshal(license.Entitlements)
 			if err != nil {
-				zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "signing key not found"), zlog.String("signingKeyID", skid))
-				return nil, nil, fmt.Errorf("signing key not found: %w", err)
+				return err
 			}
-			if len(key.PublicKey) == 0 {
-				zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "signing key missing public key"), zlog.String("signingKeyID", skid))
-				return nil, nil, fmt.Errorf("signing key missing public key")
+		} else if license.ProductID != "" {
+			return fmt.Errorf("license entitlements unavailable for offline bundle")
+		}
+		payload := &licensingcrypto.OfflineBundlePayload{
+			TokenHash:         licensingcrypto.HashOfflineToken(rawToken),
+			LicenseID:         license.ID,
+			LicenseKeyHash:    licensingcrypto.HashLicenseKey(license.LicenseKey),
+			ClientID:          license.ClientID,
+			DeviceFingerprint: deviceFingerprint,
+			ProductID:         license.ProductID,
+			PlanSlug:          license.PlanSlug,
+			Entitlements:      entitlementsJSON,
+			IssuedAt:          now.Format(time.RFC3339),
+			NotBefore:         now.Format(time.RFC3339),
+			ValidUntil:        validUntil.Format(time.RFC3339),
+			MaxUses:           maxUses,
+			SigningKeyID:      keyID,
+		}
+		bundle, err := licensingcrypto.MarshalAndSignOfflineBundle(payload, func(signingBytes []byte) ([]byte, error) {
+			sig, signedWith, err := lm.signOfflinePayload(ctx, signingBytes)
+			if err != nil {
+				return nil, err
 			}
-			pub = key.PublicKey
-		}
-		// Re-marshal the payload deterministically and verify signature
-		payloadBytes, err := json.Marshal(bundle.Payload)
+			if signedWith != keyID {
+				return nil, fmt.Errorf("offline signing key changed during issuance")
+			}
+			return sig, nil
+		})
 		if err != nil {
-			zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "failed to re-marshal bundle payload"))
-			return nil, nil, fmt.Errorf("failed to re-marshal bundle payload: %w", err)
+			return fmt.Errorf("failed to sign offline bundle: %w", err)
 		}
-		sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(bundle.Signature))
-		if err != nil {
-			zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid signature encoding"))
-			return nil, nil, fmt.Errorf("invalid signature encoding: %w", err)
+		offlineToken := &OfflineValidationToken{
+			Token:             storedOfflineTokenValue(rawToken),
+			LicenseKey:        license.LicenseKey,
+			ClientID:          license.ClientID,
+			DeviceFingerprint: deviceFingerprint,
+			ValidUntil:        validUntil,
+			UsageCount:        0,
+			MaxUses:           maxUses,
+			IsRevoked:         false,
+			CreatedAt:         now,
+			SigningKeyID:      keyID,
 		}
-		if !ed25519.Verify(ed25519.PublicKey(pub), payloadBytes, sig) {
-			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid bundle signature"), zlog.String("signingKeyID", skid))
-			return nil, nil, fmt.Errorf("invalid bundle signature")
+		if err := lm.storage.SaveOfflineValidationToken(ctx, offlineToken); err != nil {
+			return fmt.Errorf("failed to save offline validation token: %w", err)
 		}
-		// Extract token id from payload
-		tVal, ok := bundle.Payload["token"]
-		if !ok {
-			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "bundle payload missing token"))
-			return nil, nil, fmt.Errorf("bundle payload missing token")
-		}
-		t, ok := tVal.(string)
-		if !ok || t == "" {
-			zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid token in bundle payload"), zlog.String("token", t))
-			return nil, nil, fmt.Errorf("invalid token in bundle payload")
-		}
-		token = t
-	}
-	// Get the offline token
-	offlineToken, err := lm.storage.GetOfflineValidationToken(ctx, token)
+		issued = offlineToken
+		signedBundle = bundle
+		zlog.Info("offline bundle issued", zlog.String("operation", "generate_offline_validation_token"), zlog.String("licenseID", license.ID), zlog.String("signingKeyID", keyID), zlog.Int("maxUses", maxUses))
+		return nil
+	})
 	if err != nil {
-		zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "invalid offline validation token"), zlog.String("token", token))
-		return nil, nil, fmt.Errorf("invalid offline validation token: %w", err)
+		return nil, "", err
 	}
-
-	// Check if token is revoked
-	if offlineToken.IsRevoked {
-		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "offline validation token has been revoked"), zlog.String("token", token), zlog.String("revokedBy", offlineToken.RevokedBy), zlog.String("revokedReason", offlineToken.RevokedReason))
-		return nil, nil, fmt.Errorf("offline validation token has been revoked")
-	}
-
-	// Check if token has expired
-	if time.Now().After(offlineToken.ValidUntil) {
-		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "offline validation token has expired"), zlog.String("token", token), zlog.Time("validUntil", offlineToken.ValidUntil))
-		return nil, nil, fmt.Errorf("offline validation token has expired")
-	}
-
-	// Check if token has exceeded maximum uses
-	if offlineToken.UsageCount >= offlineToken.MaxUses {
-		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "offline validation token has exceeded maximum uses"), zlog.String("token", token), zlog.Int("usageCount", offlineToken.UsageCount), zlog.Int("maxUses", offlineToken.MaxUses))
-		return nil, nil, fmt.Errorf("offline validation token has exceeded maximum uses")
-	}
-
-	// Check if device fingerprint matches
-	if strings.TrimSpace(deviceFingerprint) != "" && deviceFingerprint != offlineToken.DeviceFingerprint {
-		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "device fingerprint does not match token"), zlog.String("token", token), zlog.String("reqDeviceFingerprint", deviceFingerprint), zlog.String("tokenDeviceFingerprint", offlineToken.DeviceFingerprint))
-		return nil, nil, fmt.Errorf("device fingerprint does not match token")
-	}
-
-	// Get the license
-	license, err := lm.storage.GetLicenseByKey(ctx, offlineToken.LicenseKey)
-	if err != nil {
-		zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "license not found"), zlog.String("licenseKey", offlineToken.LicenseKey))
-		return nil, nil, fmt.Errorf("license not found: %w", err)
-	}
-
-	// Validate the license
-	if license.IsRevoked {
-		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "license has been revoked"), zlog.String("licenseID", license.ID), zlog.String("revokeReason", license.RevokeReason))
-		return nil, nil, fmt.Errorf("license has been revoked")
-	}
-
-	if time.Now().After(license.ExpiresAt) {
-		zlog.Error("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "license has expired"), zlog.String("licenseID", license.ID), zlog.Time("expiresAt", license.ExpiresAt))
-		return nil, nil, fmt.Errorf("license has expired")
-	}
-
-	// Increment usage count
-	offlineToken.UsageCount++
-	if err := lm.storage.UpdateOfflineValidationToken(ctx, offlineToken); err != nil {
-		zlog.Error("", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("message", "failed to update token usage"), zlog.String("token", token))
-		return nil, nil, fmt.Errorf("failed to update token usage: %w", err)
-	}
-
-	// Log the validation
-	validationLog := &OfflineValidationLog{
-		ID:                uuid.New().String(),
-		Token:             token,
-		LicenseKey:        license.LicenseKey,
-		ClientID:          license.ClientID,
-		DeviceFingerprint: deviceFingerprint,
-		ValidationTime:    time.Now(),
-		Success:           true,
-	}
-
-	if err := lm.storage.SaveOfflineValidationLog(ctx, validationLog); err != nil {
-		// Don't fail the validation if logging fails
-		zlog.Warn("failed to log offline validation", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("token", token))
-	}
-
-	zlog.Info("", zlog.String("operation", "validate_offline_token"), zlog.String("message", "offline token validated successfully"), zlog.String("licenseID", license.ID), zlog.String("token", token), zlog.String("deviceFingerprint", deviceFingerprint))
-	return license, offlineToken, nil
+	return issued, signedBundle, nil
 }
 
-// RevokeOfflineValidationToken revokes an offline validation token
+// GetOfflineValidationToken retrieves a token record by raw token or
+// stored hash form.
+func (lm *LicenseManager) GetOfflineValidationToken(ctx context.Context, token string) (*OfflineValidationToken, error) {
+	return lm.storage.GetOfflineValidationToken(ctx, normalizeStoredTokenArg(token))
+}
+
+// ValidateOfflineToken validates a signed offline bundle server-side
+// and consumes one use atomically. Bare (unsigned) tokens are rejected:
+// the bundle signature, device binding, validity window and max-uses
+// are all enforced. The returned license is a sanitized copy (no
+// devices, authorized users, email or license key).
+func (lm *LicenseManager) ValidateOfflineToken(ctx context.Context, token string, deviceFingerprint string) (*License, *OfflineValidationToken, error) {
+	token = strings.TrimSpace(token)
+	deviceFingerprint = strings.TrimSpace(deviceFingerprint)
+	if deviceFingerprint == "" {
+		return nil, nil, fmt.Errorf("device fingerprint is required")
+	}
+	if !strings.HasPrefix(token, "{") {
+		return nil, nil, fmt.Errorf("signed offline bundle required; bare tokens are not accepted")
+	}
+	raw, signature, payload, err := licensingcrypto.ParseSignedOfflineBundle(token)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid offline bundle: %w", err)
+	}
+	if payload.SigningKeyID == "" || isOfflineSigningKeyRevoked(payload.SigningKeyID) {
+		return nil, nil, fmt.Errorf("offline bundle signing key is revoked or missing")
+	}
+	publicKey, err := lm.offlineSigningPublicKey(ctx, payload.SigningKeyID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("offline bundle signing key unavailable")
+	}
+	if len(publicKey) != ed25519.PublicKeySize || !ed25519.Verify(ed25519.PublicKey(publicKey), licensingcrypto.BundleSigningBytes(raw), signature) {
+		return nil, nil, fmt.Errorf("invalid offline bundle signature")
+	}
+	now := time.Now().UTC()
+	notBefore, err := time.Parse(time.RFC3339, payload.NotBefore)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid offline bundle not_before")
+	}
+	validUntil, err := time.Parse(time.RFC3339, payload.ValidUntil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid offline bundle valid_until")
+	}
+	if now.Add(5 * time.Minute).Before(notBefore) {
+		return nil, nil, fmt.Errorf("offline bundle is not valid yet")
+	}
+	if now.After(validUntil) {
+		return nil, nil, fmt.Errorf("offline bundle has expired")
+	}
+	if payload.DeviceFingerprint != deviceFingerprint {
+		return nil, nil, fmt.Errorf("device fingerprint does not match offline bundle")
+	}
+	if payload.MaxUses <= 0 {
+		return nil, nil, fmt.Errorf("offline bundle has invalid max_uses")
+	}
+	storedToken := storedTokenValueFromHash(payload.TokenHash)
+	unlock := lm.lockOfflineToken(storedToken)
+	defer unlock()
+	var resultLicense *License
+	var resultToken *OfflineValidationToken
+	err = lm.withTx(ctx, func(ctx context.Context) error {
+		record, err := lm.storage.GetOfflineValidationToken(ctx, storedToken)
+		if err != nil {
+			return fmt.Errorf("offline bundle token not recognized")
+		}
+		if record.IsRevoked {
+			return fmt.Errorf("offline validation token has been revoked")
+		}
+		if record.DeviceFingerprint != deviceFingerprint || record.MaxUses != payload.MaxUses ||
+			record.SigningKeyID != payload.SigningKeyID || record.ValidUntil.Unix() != validUntil.Unix() {
+			return fmt.Errorf("offline bundle does not match token record")
+		}
+		license, err := lm.storage.GetLicenseByKey(ctx, record.LicenseKey)
+		if err != nil {
+			return fmt.Errorf("license not found")
+		}
+		if license.ID != payload.LicenseID || licensingcrypto.HashLicenseKey(license.LicenseKey) != payload.LicenseKeyHash {
+			return fmt.Errorf("offline bundle does not match license")
+		}
+		if license.IsRevoked {
+			return fmt.Errorf("license has been revoked")
+		}
+		if now.After(license.ExpiresAt) {
+			return fmt.Errorf("license has expired")
+		}
+		device := license.Devices[deviceFingerprint]
+		if device == nil || !deviceCanVerify(device) {
+			return fmt.Errorf("device is not trusted for this license")
+		}
+		if atomic, ok := lm.atomicStorage(); ok {
+			if _, err := atomic.ConsumeOfflineTokenUse(ctx, storedToken, now); err != nil {
+				return fmt.Errorf("offline validation token has exceeded maximum uses")
+			}
+			record, err = lm.storage.GetOfflineValidationToken(ctx, storedToken)
+			if err != nil {
+				return err
+			}
+		} else {
+			if record.UsageCount >= record.MaxUses {
+				return fmt.Errorf("offline validation token has exceeded maximum uses")
+			}
+			record.UsageCount++
+			if err := lm.storage.UpdateOfflineValidationToken(ctx, record); err != nil {
+				return err
+			}
+		}
+		validationLog := &OfflineValidationLog{
+			ID:                uuid.New().String(),
+			Token:             storedToken,
+			LicenseKey:        license.LicenseKey,
+			ClientID:          license.ClientID,
+			DeviceFingerprint: deviceFingerprint,
+			ValidationTime:    now,
+			Success:           true,
+		}
+		if err := lm.storage.SaveOfflineValidationLog(ctx, validationLog); err != nil {
+			zlog.Warn("failed to log offline validation", zlog.Err(err), zlog.String("operation", "validate_offline_token"), zlog.String("licenseID", license.ID))
+		}
+		sanitized := *license
+		sanitized.Devices = nil
+		sanitized.AuthorizedUsers = nil
+		sanitized.Email = ""
+		sanitized.LicenseKey = ""
+		resultLicense = &sanitized
+		resultToken = record
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return resultLicense, resultToken, nil
+}
+
+// RevokeOfflineValidationToken revokes a token given the raw token or
+// its stored hash form.
 func (lm *LicenseManager) RevokeOfflineValidationToken(ctx context.Context, token string, revokedBy string, reason string) error {
-	// Get the token
-	offlineToken, err := lm.storage.GetOfflineValidationToken(ctx, token)
-	if err != nil {
-		return fmt.Errorf("offline validation token not found: %w", err)
-	}
-
-	// Mark as revoked
-	offlineToken.IsRevoked = true
-	offlineToken.RevokedAt = time.Now()
-	offlineToken.RevokedBy = revokedBy
-	offlineToken.RevokedReason = reason
-
-	// Update the token
-	if err := lm.storage.UpdateOfflineValidationToken(ctx, offlineToken); err != nil {
-		return fmt.Errorf("failed to revoke offline validation token: %w", err)
-	}
-
-	return nil
+	storedToken := normalizeStoredTokenArg(token)
+	unlock := lm.lockOfflineToken(storedToken)
+	defer unlock()
+	return lm.withTx(ctx, func(ctx context.Context) error {
+		record, err := lm.storage.GetOfflineValidationToken(ctx, storedToken)
+		if err != nil {
+			return fmt.Errorf("offline validation token not found")
+		}
+		if record.IsRevoked {
+			return nil
+		}
+		record.IsRevoked = true
+		record.RevokedAt = time.Now()
+		record.RevokedBy = revokedBy
+		record.RevokedReason = reason
+		if err := lm.storage.UpdateOfflineValidationToken(ctx, record); err != nil {
+			return fmt.Errorf("failed to revoke offline validation token: %w", err)
+		}
+		return nil
+	})
 }
 
-// ListOfflineValidationTokens lists all offline validation tokens for a license
+// ListOfflineValidationTokens lists token records for a license. Token
+// fields are stored hashes, not usable secrets.
 func (lm *LicenseManager) ListOfflineValidationTokens(ctx context.Context, licenseKey string) ([]*OfflineValidationToken, error) {
-	return lm.storage.FindOfflineValidationTokensByLicense(ctx, licenseKey)
+	return lm.storage.FindOfflineValidationTokensByLicense(ctx, normalizeLicenseKey(licenseKey))
 }
 
-// ListOfflineValidationTokensByClient lists all offline validation tokens for a client
 func (lm *LicenseManager) ListOfflineValidationTokensByClient(ctx context.Context, clientID string) ([]*OfflineValidationToken, error) {
 	return lm.storage.FindOfflineValidationTokensByClient(ctx, clientID)
 }
 
-// GetOfflineValidationLogs gets validation logs for a token
 func (lm *LicenseManager) GetOfflineValidationLogs(ctx context.Context, token string) ([]*OfflineValidationLog, error) {
-	return lm.storage.ListOfflineValidationLogs(ctx, token)
+	return lm.storage.ListOfflineValidationLogs(ctx, normalizeStoredTokenArg(token))
 }
 
-// GetOfflineValidationLogsByLicense gets validation logs for a license
 func (lm *LicenseManager) GetOfflineValidationLogsByLicense(ctx context.Context, licenseKey string) ([]*OfflineValidationLog, error) {
-	return lm.storage.FindOfflineValidationLogsByLicense(ctx, licenseKey)
+	return lm.storage.FindOfflineValidationLogsByLicense(ctx, normalizeLicenseKey(licenseKey))
 }
 
-// GetOfflineValidationLogsByClient gets validation logs for a client
 func (lm *LicenseManager) GetOfflineValidationLogsByClient(ctx context.Context, clientID string) ([]*OfflineValidationLog, error) {
 	return lm.storage.FindOfflineValidationLogsByClient(ctx, clientID)
 }

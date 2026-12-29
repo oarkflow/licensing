@@ -1,3 +1,5 @@
+> Operator checklist only. Items such as MFA, OCSP stapling, SOC 2/GDPR/HIPAA are **not implemented or certified by this software**; checking a box requires your own evidence. SDK TLS minimum is 1.2.
+
 # Production Deployment Security Checklist
 
 ## Pre-Deployment Security Audit
@@ -58,7 +60,7 @@ ls -la /var/log/licensing/
 ### 3. Authentication & Authorization ✓
 
 - [ ] Strong password policy enforced (min 12 characters)
-- [ ] Multi-factor authentication (MFA) enabled for admin accounts
+- [ ] Multi-factor authentication (MFA) for admin accounts — NOT provided by this software; enforce at your IdP/reverse proxy if required
 - [ ] API keys use secure random generation
 - [ ] API key rotation policy implemented
 - [ ] Role-based access control (RBAC) configured
@@ -86,7 +88,7 @@ done
 
 ### 4. Network Security ✓
 
-- [ ] TLS 1.3 enforced (TLS 1.2 minimum)
+- [ ] TLS 1.2 minimum enforced (1.3 where your terminator supports it)
 - [ ] Strong cipher suites configured
 - [ ] Certificate pinning implemented in clients
 - [ ] HSTS header configured
@@ -288,7 +290,7 @@ cat /etc/alerting/rules.yaml
 **Verification:**
 ```bash
 # Generate compliance report
-./generate-compliance-report.sh SOC2 2024-01-01 2024-12-31
+# (no compliance-report generator exists in this repo)
 
 # Test data deletion
 curl -X DELETE https://api.example.com/api/v1/users/123/data

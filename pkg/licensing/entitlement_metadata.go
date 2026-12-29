@@ -19,16 +19,17 @@ func normalizeFeatureType(value FeatureType) FeatureType {
 	}
 }
 
+// normalizeScopePermission fails closed: only explicit allow/limit
+// grant access. Empty or unknown values deny (before 0.2.0 they
+// silently allowed). Operators must set scope permissions explicitly.
 func normalizeScopePermission(value ScopePermission) ScopePermission {
 	switch strings.ToLower(strings.TrimSpace(string(value))) {
-	case "", string(ScopePermissionAllow):
+	case string(ScopePermissionAllow):
 		return ScopePermissionAllow
-	case string(ScopePermissionDeny):
-		return ScopePermissionDeny
 	case string(ScopePermissionLimit):
 		return ScopePermissionLimit
 	default:
-		return ScopePermissionAllow
+		return ScopePermissionDeny
 	}
 }
 

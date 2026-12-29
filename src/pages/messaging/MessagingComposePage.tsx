@@ -480,7 +480,8 @@ export function MessagingComposePage() {
                                     {preview.html && (
                                         <div>
                                             <Label>HTML</Label>
-                                            <div className="rounded-md border border-border bg-muted p-4" dangerouslySetInnerHTML={{ __html: preview.html }} />
+                                            {/* Sandboxed: template HTML can never script in the admin origin. */}
+                                            <iframe title="Email HTML preview" sandbox="" srcDoc={preview.html} className="h-64 w-full rounded-md border border-border bg-white" />
                                         </div>
                                     )}
                                     {preview.text && (

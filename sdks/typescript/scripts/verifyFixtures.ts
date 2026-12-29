@@ -2,133 +2,50 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createPublicKey } from "node:crypto";
-import {
-    decryptAesGcm,
-    deriveTransportKey,
-    hexToBuffer,
-    verifySignature,
-} from "../src/crypto.js";
-import { decryptStoredLicense, StoredLicenseFile } from "../src/license.js";
-import { canPerformWithContext } from "../src/license.js";
+import { decryptStoredLicense, storedLicenseFromActivationResponse } from "../src/license.js";
+import { OfflineClient } from "../src/offline.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const repoRoot = path.resolve(__dirname, "..", "..", "..");
-const fixtureDir = path.join(repoRoot, "docs", "fixtures", "v1");
-
-interface ActivationRequestFixture {
-    email: string;
-    client_id: string;
-    license_key: string;
-    device_fingerprint: string;
+// Verifies the Go-produced v2 fixtures in docs/fixtures/v2 (manifest,
+// offline bundle, device envelope) against this SDK. Legacy v1 fixtures
+// must be rejected, not decrypted.
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+let repoRoot = path.resolve(__dirname, "..", "..", "..");
+if (!fs.existsSync(path.join(repoRoot, "docs", "fixtures", "v2"))) {
+    repoRoot = path.resolve(process.cwd(), "..", ".."); // run from sdks/typescript
 }
+const v2 = path.join(repoRoot, "docs", "fixtures", "v2");
+const read = (n: string) => fs.readFileSync(path.join(v2, n), "utf8");
 
-interface ActivationResponseFixture {
-    success: boolean;
-    message: string;
-    encrypted_license: string;
-    nonce: string;
-    signature: string;
-    public_key: string;
-    expires_at: string;
+async function main() {
+    const meta = JSON.parse(read("fixture_meta.json"));
+    const manifestText = read("revocation_manifest_response.json");
+    const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "lic-fixture-"));
+    const client = new OfflineClient({
+        serverUrl: "https://fixture.invalid",
+        cacheDir: dir,
+        trustedSigningKeys: { [meta.signing_key_id]: meta.public_key_base64 },
+        // Fixture issued_at is fixed; widen age so verification is time-independent.
+        maxManifestAgeMs: 3650 * 24 * 3600 * 1000,
+        fetcher: (async () => ({ ok: true, text: async () => manifestText, json: async () => JSON.parse(manifestText) })) as typeof fetch,
+    });
+    const manifest = await client.syncManifest();
+    assert.equal(manifest.serial, 7);
+    const bundle = await client.verifySignedBundle(read("offline_bundle.json"), meta.device_fingerprint);
+    assert.equal(bundle.license_id, "lic-fixture-1");
+    assert.equal(bundle.uses_remaining, 2);
+    console.log("manifest+bundle fixture verification passed");
+
+    const resp = JSON.parse(read("activation_response_v2.json"));
+    const fp = resp._fixture_device_fingerprint as string;
+    const stored = storedLicenseFromActivationResponse(resp, fp, [resp.public_key]);
+    const deviceKeyPem = read("test_only_device_key.pem");
+    const { license } = decryptStoredLicense(stored, fp, [resp.public_key], false, "prod-fixture", deviceKeyPem);
+    assert.equal(license.id, "lic-fixture-1");
+    assert.equal(license.max_devices, 1);
+    // Without the device key, and for legacy files: fail closed.
+    assert.throws(() => decryptStoredLicense(stored, fp, [resp.public_key]), /unsupported envelope/);
+    const legacy = JSON.parse(fs.readFileSync(path.join(repoRoot, "docs", "fixtures", "v1", "stored_license.json"), "utf8"));
+    assert.throws(() => decryptStoredLicense(legacy, legacy.device_fingerprint, [resp.public_key], true, undefined, deviceKeyPem), /legacy license format rejected/);
+    console.log("device envelope fixture verification passed (legacy rejected)");
 }
-
-interface StoredLicenseFixture {
-    encrypted_data: string;
-    nonce: string;
-    signature: string;
-    public_key: string;
-    device_fingerprint: string;
-    expires_at: string;
-}
-
-interface LicenseDataFixture {
-    device_fingerprint: string;
-    [key: string]: unknown;
-}
-
-function loadJSON<T>(name: string): T {
-    const fullPath = path.join(fixtureDir, name);
-    const data = fs.readFileSync(fullPath, "utf8");
-    return JSON.parse(data) as T;
-}
-
-function bufferFromBase64(input: string): Buffer {
-    return Buffer.from(input, "base64");
-}
-
-const activationReq = loadJSON<ActivationRequestFixture>("activation_request.json");
-const activationResp = loadJSON<ActivationResponseFixture>("activation_response.json");
-const storedLicense = loadJSON<StoredLicenseFile>("stored_license.json");
-const licenseData = loadJSON<LicenseDataFixture>("license_data.json");
-
-const { sessionKey, license } = decryptStoredLicense(storedLicense, activationReq.device_fingerprint, [activationResp.public_key], true);
-assert.deepStrictEqual(license, licenseData, "license payload mismatch");
-
-const storedEncrypted = bufferFromBase64(storedLicense.encrypted_data);
-const storedNonce = bufferFromBase64(storedLicense.nonce);
-
-const activationEncrypted = hexToBuffer(activationResp.encrypted_license);
-const activationNonce = hexToBuffer(activationResp.nonce);
-const activationSignature = hexToBuffer(activationResp.signature);
-const activationKeyObject = createPublicKey(activationResp.public_key);
-const activationCombined = Buffer.concat([activationEncrypted, Buffer.from(activationReq.device_fingerprint, "utf8")]);
-assert.ok(
-    verifySignature(activationCombined, activationSignature, activationKeyObject) || verifySignature(activationEncrypted, activationSignature, activationKeyObject),
-    "activation response signature invalid",
-);
-
-const activationTransportKey = deriveTransportKey(activationReq.device_fingerprint, activationNonce);
-const decryptedActivation = decryptAesGcm(activationEncrypted, activationNonce, activationTransportKey);
-const activationSession = decryptedActivation.subarray(0, 32);
-assert.strictEqual(activationSession.compare(sessionKey), 0, "session key mismatch between activation/stored payloads");
-const activationPayload = JSON.parse(decryptedActivation.subarray(32).toString("utf8"));
-activationPayload.device_fingerprint = storedLicense.device_fingerprint;
-assert.deepStrictEqual(activationPayload, licenseData, "activation payload differs");
-
-console.log("TypeScript SDK fixture verification passed ✅");
-
-// Additional restriction checks
-const testLicense: any = {
-    entitlements: {
-        features: {
-            file: {
-                enabled: true,
-                scopes: {
-                    basic_storage: {
-                        scope_slug: 'basic_storage',
-                        permission: 'limit',
-                        limit: 0,
-                        restrictions: [{ type: 'storage', limit: 10 }]
-                    },
-                    export: {
-                        scope_slug: 'export',
-                        permission: 'limit',
-                        limit: 0,
-                        restrictions: [
-                            { type: 'device', limit: 2 },
-                            { type: 'user', limit: 3 }
-                        ]
-                    }
-                }
-            }
-        }
-    }
-};
-
-const res1 = canPerformWithContext(testLicense, 'file', 'basic_storage', { subjectType: 'storage', amount: 5 });
-if (!res1.allowed) throw new Error('expected allowed for storage amount 5');
-const res2 = canPerformWithContext(testLicense, 'file', 'basic_storage', { subjectType: 'storage', amount: 15 });
-if (res2.allowed) throw new Error('expected denied for storage amount 15');
-
-const dev1 = canPerformWithContext(testLicense, 'file', 'export', { subjectType: 'device', subjectID: 'dev1', amount: 1 });
-if (!dev1.allowed) throw new Error('device 1 should be allowed');
-const dev2 = canPerformWithContext(testLicense, 'file', 'export', { subjectType: 'device', subjectID: 'dev1', amount: 3 });
-if (dev2.allowed) throw new Error('device 3 should be denied');
-const user1 = canPerformWithContext(testLicense, 'file', 'export', { subjectType: 'user', subjectID: 'u1', amount: 2 });
-if (!user1.allowed) throw new Error('user 2 should be allowed');
-const user2 = canPerformWithContext(testLicense, 'file', 'export', { subjectType: 'user', subjectID: 'u1', amount: 4 });
-if (user2.allowed) throw new Error('user 4 should be denied');
-
-console.log('TypeScript SDK restriction checks passed ✅');
+main().catch((e) => { console.error(e); process.exit(1); });

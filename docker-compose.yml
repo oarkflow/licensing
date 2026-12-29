@@ -1,32 +1,44 @@
+# Default single-node deployment.
+#
+# Data lives in the named volume `licensing_data` (survives container
+# recreate). The port is published on host loopback ONLY. To expose beyond
+# loopback, terminate TLS at a reverse proxy and set
+# LICENSE_SERVER_TLS_TERMINATED_BY_PROXY=true, or configure
+# LICENSE_SERVER_TLS_CERT/KEY and remove the unsafe-HTTP opt-ins below.
+# Do not publish plain HTTP on a public interface.
 services:
-  crm:
+  licensing:
     build:
       context: .
-      args:
-        PLATFORM: linux/amd64
-    image: crm:latest
-    container_name: crm
+    image: licensing-server:0.2.0
+    container_name: licensing-server
     restart: unless-stopped
-
-    # Expose port properly
     ports:
-      - "6601:6601"
-
+      - "127.0.0.1:6601:6601"
     environment:
       LICENSE_SERVER_HTTP_ADDR: ":6601"
       LICENSE_SERVER_STORAGE: "sqlite"
       LICENSE_SERVER_STORAGE_SQLITE_PATH: "/data/licensing.db"
-
-    networks:
-      - crm
-
+      LICENSE_SERVER_AUDIT_DB_PATH: "/data/audit.db"
+      LICENSE_SERVER_BACKUP_MARKER_FILE: "/backups/latest.json"
+      # Container-internal HTTP; host exposure is loopback-only above.
+      LICENSE_SERVER_ALLOW_INSECURE_HTTP: "true"
+      LICENSE_SERVER_ALLOW_UNSAFE_HTTP: "true"
+    volumes:
+      - licensing_data:/data
+      - licensing_backups:/backups
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: [ "CMD", "wget", "-qO-", "http://127.0.0.1:6601/health" ]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:6601/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
 
-networks:
-  crm:
-    driver: bridge
+volumes:
+  licensing_data:
+  licensing_backups:

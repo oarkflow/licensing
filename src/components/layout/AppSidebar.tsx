@@ -34,6 +34,7 @@ import {
     CollapsibleTrigger,
 } from '@/components/ui/collapsible';
 import { Button } from '@/components/ui/button';
+import { useAuth } from '@/contexts/AuthContext';
 
 const overviewItems = [
     { title: 'Dashboard', url: '/', icon: LayoutDashboard },
@@ -97,6 +98,7 @@ function NavGroup({
 }
 
 export function AppSidebar() {
+    const { hasRole } = useAuth();
     const location = useLocation();
 
     const isActive = (url: string) => {
@@ -198,6 +200,7 @@ export function AppSidebar() {
                     </SidebarMenu>
                 </NavGroup>
 
+                {hasRole('superadmin', 'admin') && (
                 <NavGroup label="Administration" icon={Shield}>
                     <SidebarMenu className="gap-0.5">
                         <SidebarMenuItem>
@@ -213,6 +216,7 @@ export function AppSidebar() {
                         </SidebarMenuItem>
                     </SidebarMenu>
                 </NavGroup>
+                )}
 
                 <NavGroup label="Account" icon={Settings}>
                     <SidebarMenu className="gap-0.5">

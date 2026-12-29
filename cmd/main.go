@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/oarkflow/licensing/pkg/audit"
@@ -20,74 +25,80 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var buildVersion = "dev"
+// buildVersion is stamped by release builds (-ldflags -X main.buildVersion=...);
+// the default matches the 0.2.0 release line.
+var buildVersion = "0.2.0"
 
 // ==================== Main ====================
 
 func main() {
+	args := os.Args[1:]
+	command := ""
+	if len(args) > 0 {
+		command = args[0]
+		args = args[1:]
+	}
+	// --help/--version/unknown commands exit cleanly with NO side effects:
+	// no dotenv load, no DB migration, no port bind.
+	switch command {
+	case "--help", "-h", "help":
+		printUsage()
+		return
+	case "--version", "-version", "version":
+		fmt.Printf("licensing-server %s (schema %d)\n", buildVersion, licensing.SchemaVersion)
+		return
+	case "", "server", "check-config", "audit-verify", "device-fingerprint", "fingerprint", "device", "backup", "restore", "migrate":
+		// known commands fall through
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", command)
+		printUsage()
+		os.Exit(2)
+	}
 	if err := loadDotEnvConfig(); err != nil {
 		log.Fatalf("Failed to load dotenv configuration: %v", err)
 	}
-
-	// Check for help flag in any position
-	for _, arg := range os.Args[1:] {
-		if arg == "--help" || arg == "-h" || arg == "help" {
-			printUsage()
-			return
-		}
-	}
-
-	// Find the first non-flag argument as the command
-	var command string
-	for i, arg := range os.Args[1:] {
-		if !strings.HasPrefix(arg, "-") {
-			command = arg
-			// Shift args to remove the command for flag parsing
-			if i > 0 {
-				os.Args = append(os.Args[:1], os.Args[i+1:]...)
-			} else {
-				os.Args = os.Args[1:]
-			}
-			break
-		}
-	}
-
-	// Execute command
 	switch command {
 	case "device-fingerprint", "fingerprint", "device":
-		runDeviceFingerprintCommand()
+		runDeviceFingerprintCommand(args)
 	case "check-config":
-		runCheckConfigCommand()
+		runCheckConfigCommand(args)
 	case "audit-verify":
-		runAuditVerifyCommand()
-	case "server", "":
-		runServerCommand()
-	case "--help", "-h", "help":
-		printUsage()
-	default:
-		runServerCommand()
+		runAuditVerifyCommand(args)
+	case "backup":
+		runBackupCommand(args)
+	case "restore":
+		runRestoreCommand(args)
+	case "migrate":
+		runMigrateCommand(args)
+	default: // "", "server"
+		runServerCommand(args)
 	}
 }
 
 func printUsage() {
-	fmt.Println("Usage:")
-	fmt.Println("  licensing-server server    - Start the license server")
-	fmt.Println("  licensing-server check-config - Validate production configuration without binding HTTP")
-	fmt.Println("  licensing-server audit-verify - Verify the local audit hash chain without binding HTTP")
-	fmt.Println("  licensing-server device-fingerprint - Print local device fingerprint info")
-	fmt.Println()
-	fmt.Println("Server options:")
-	flag.PrintDefaults()
+	fmt.Println("Usage: licensing-server <command> [options]")
+	fmt.Println("  server              Start the license server (default; loopback bind unless configured)")
+	fmt.Println("  check-config        Validate configuration without binding HTTP or migrating a DB")
+	fmt.Println("  audit-verify        Verify the audit hash chain (read-only; missing DB is an error)")
+	fmt.Println("  backup              Back up DB (+audit DB/signing key) with checksums: backup --out <dir>")
+	fmt.Println("  restore             Verify and restore a backup: restore --from <dir> [--force] [--verify-only]")
+	fmt.Println("  migrate             Apply runtime schema migrations: migrate [--db <path>]")
+	fmt.Println("  device-fingerprint  Print local device fingerprint info")
+	fmt.Println("  version             Print version and exit")
+	fmt.Println("  help                This help")
 }
 
-func runDeviceFingerprintCommand() {
-	configDir := flag.String("config-dir", "", fmt.Sprintf("Directory for local licensing data (default $HOME/%s)", licensingclient.DefaultConfigDir))
-	deviceKeyProvider := flag.String("device-key-provider", "software", "Device proof key provider: software, os, tpm, or auto")
-	deviceKeyFile := flag.String("device-key-file", "", "Software device proof key file; use a persistent mounted path for containers")
-	deviceKeyName := flag.String("device-key-name", "", "OS keyring account/key label")
-	tpmDevice := flag.String("tpm-device", "", "TPM device path for device proof")
-	jsonOutput := flag.Bool("json", false, "Print device identity as JSON")
-	flag.Parse()
+func runDeviceFingerprintCommand(args []string) {
+	fs := flag.NewFlagSet("device-fingerprint", flag.ContinueOnError)
+	configDir := fs.String("config-dir", "", fmt.Sprintf("Directory for local licensing data (default $HOME/%s)", licensingclient.DefaultConfigDir))
+	deviceKeyProvider := fs.String("device-key-provider", "software", "Device proof key provider: software, os, tpm, or auto")
+	deviceKeyFile := fs.String("device-key-file", "", "Software device proof key file; use a persistent mounted path for containers")
+	deviceKeyName := fs.String("device-key-name", "", "OS keyring account/key label")
+	tpmDevice := fs.String("tpm-device", "", "TPM device path for device proof")
+	jsonOutput := fs.Bool("json", false, "Print device identity as JSON")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
 
 	client, err := licensingclient.New(licensingclient.Config{
 		ConfigDir:         strings.TrimSpace(*configDir),
@@ -134,13 +145,16 @@ func runDeviceFingerprintCommand() {
 	fmt.Printf("Container:            %t\n", identity.IsContainer)
 }
 
-func runServerCommand() {
-	httpServer := flag.String("http-addr", defaultHTTPAddr(), "HTTP server address")
+func runServerCommand(args []string) {
+	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	httpServer := fs.String("http-addr", defaultHTTPAddr(), "HTTP server address (default loopback)")
 	defaultAllowInsecure := envBool("LICENSE_SERVER_ALLOW_INSECURE_HTTP") || envBool("LICENSE_SERVER_TLS_TERMINATED_BY_PROXY")
-	allowInsecureHTTP := flag.Bool("allow-insecure-http", defaultAllowInsecure, "Allow HTTP without local TLS (development or trusted reverse proxy only)")
-	flag.Parse()
+	allowInsecureHTTP := fs.Bool("allow-insecure-http", defaultAllowInsecure, "Allow HTTP without local TLS (loopback development or trusted reverse proxy only)")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
 	if *httpServer == "" {
-		*httpServer = ":6601"
+		*httpServer = "127.0.0.1:6601"
 	}
 	fmt.Println("╔═══════════════════════════════════════════╗")
 	fmt.Println("║    License Manager Server                 ║")
@@ -154,68 +168,238 @@ func runServerCommand() {
 	})
 }
 
-func runCheckConfigCommand() {
-	httpServer := flag.String("http-addr", defaultHTTPAddr(), "HTTP server address")
+func runCheckConfigCommand(args []string) {
+	fs := flag.NewFlagSet("check-config", flag.ContinueOnError)
+	httpServer := fs.String("http-addr", defaultHTTPAddr(), "HTTP server address (default loopback)")
 	defaultAllowInsecure := envBool("LICENSE_SERVER_ALLOW_INSECURE_HTTP") || envBool("LICENSE_SERVER_TLS_TERMINATED_BY_PROXY")
-	allowInsecureHTTP := flag.Bool("allow-insecure-http", defaultAllowInsecure, "Allow HTTP without local TLS (development or trusted reverse proxy only)")
-	flag.Parse()
+	allowInsecureHTTP := fs.Bool("allow-insecure-http", defaultAllowInsecure, "Allow HTTP without local TLS (loopback development or trusted reverse proxy only)")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
 	apiKeys := legacyAPIKeysFromEnv()
 	cfg := productionConfigFromEnv(*httpServer, *allowInsecureHTTP, apiKeys)
 	if err := validateProductionConfig(cfg); err != nil {
 		log.Fatalf("Configuration check failed: %v", err)
 	}
+	if err := checkConfiguredPaths(cfg); err != nil {
+		log.Fatalf("Configuration check failed: %v", err)
+	}
 	fmt.Println("configuration ok")
 }
 
-func runAuditVerifyCommand() {
-	limit := flag.Int("limit", 50000, "Maximum audit events to verify")
-	auditPath := flag.String("audit-db", defaultAuditDBPath(), "SQLite audit database path")
-	flag.Parse()
-	if strings.TrimSpace(*auditPath) == "" {
-		log.Fatalf("Audit database path is required")
+// checkConfiguredPaths stats configured filesystem locations without
+// creating or migrating anything: parent directories for DB/audit/backup
+// marker paths must already exist (or be "."), and TLS/key files that are
+// configured must be readable regular files.
+func checkConfiguredPaths(cfg productionConfig) error {
+	for label, path := range map[string]string{
+		"sqlite database": cfg.SQLitePath,
+		"audit database":  cfg.AuditPath,
+		"backup marker":   cfg.BackupMarkerPath,
+		"file storage":    cfg.FileStoragePath,
+	} {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			continue
+		}
+		dir := filepath.Dir(path)
+		info, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("%s directory %s is not accessible: %w", label, dir, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s directory %s is not a directory", label, dir)
+		}
+		if existing, err := os.Stat(path); err == nil && existing.IsDir() {
+			return fmt.Errorf("%s path %s is a directory, expected a file", label, path)
+		}
 	}
-	db, err := sql.Open("sqlite", filepath.Clean(*auditPath))
+	for label, path := range map[string]string{
+		"TLS certificate": cfg.TLSCert,
+		"TLS key":         cfg.TLSKey,
+		"signing key":     cfg.KeyFile,
+	} {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("%s %s is not readable: %w", label, path, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("%s %s is a directory, expected a file", label, path)
+		}
+	}
+	return nil
+}
+
+// runAuditVerifyCommand verifies the FULL audit chain read-only. A missing
+// database/table is an error (never "checked=0 valid"), and --limit is
+// explicit: partial verification is reported as partial and fails unless
+// --allow-partial is given.
+func runAuditVerifyCommand(args []string) {
+	fs := flag.NewFlagSet("audit-verify", flag.ContinueOnError)
+	limit := fs.Int("limit", 0, "Verify only the oldest N events (0 = all; partial verification fails unless --allow-partial)")
+	allowPartial := fs.Bool("allow-partial", false, "Accept partial verification when --limit truncates the chain")
+	auditPath := fs.String("audit-db", defaultAuditDBPath(), "SQLite audit database path")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	if strings.TrimSpace(*auditPath) == "" {
+		log.Fatalf("audit-verify: audit database path is required")
+	}
+	if _, err := os.Stat(*auditPath); err != nil {
+		log.Fatalf("audit-verify: audit database not found: %s", *auditPath)
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Clean(*auditPath)+"?mode=ro")
 	if err != nil {
-		log.Fatalf("Failed to open audit database: %v", err)
+		log.Fatalf("audit-verify: open: %v", err)
 	}
 	defer db.Close()
-	storage, err := audit.NewSQLiteStorage(db)
-	if err != nil {
-		log.Fatalf("Failed to initialize audit storage: %v", err)
+	var tableCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='audit_logs'`).Scan(&tableCount); err != nil {
+		log.Fatalf("audit-verify: inspect schema: %v", err)
 	}
-	logger, err := audit.NewAuditLogger(&audit.AuditLoggerConfig{
-		Storage:        storage,
-		Async:          false,
-		EnableChaining: true,
-	})
-	if err != nil {
-		log.Fatalf("Failed to initialize audit verifier: %v", err)
+	if tableCount == 0 {
+		log.Fatalf("audit-verify: no audit_logs table in %s (wrong database?)", *auditPath)
 	}
-	defer logger.Close()
-	filter := &audit.AuditFilter{Limit: *limit}
-	events, err := logger.Query(context.Background(), filter)
-	if err != nil {
-		log.Fatalf("Failed to read audit events: %v", err)
+	var total int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_logs`).Scan(&total); err != nil {
+		log.Fatalf("audit-verify: count: %v", err)
 	}
-	for i, j := 0, len(events)-1; i < j; i, j = i+1, j-1 {
-		events[i], events[j] = events[j], events[i]
+	if total == 0 {
+		log.Fatalf("audit-verify: audit log is empty in %s; refusing to report an empty chain as valid", *auditPath)
 	}
-	valid, errors := logger.VerifyChain(context.Background(), events)
-	if !valid {
-		fmt.Printf("audit chain invalid: checked=%d errors=%d\n", len(events), len(errors))
-		for _, errMsg := range errors {
-			fmt.Printf("- %s\n", errMsg)
+
+	checked := 0
+	prevHash := ""
+	var chainErrors []string
+	const batch = 1000
+	for offset := 0; offset < total; offset += batch {
+		if *limit > 0 && checked >= *limit {
+			break
+		}
+		rows, err := db.Query(`SELECT id, type, severity, timestamp, actor_id, actor_type, actor_ip,
+			resource_id, resource_type, action, result, message, metadata, error_code, error_message,
+			session_id, request_id, user_agent, location, hash, signature, prev_hash
+			FROM audit_logs ORDER BY timestamp ASC, rowid ASC LIMIT ? OFFSET ?`, batch, offset)
+		if err != nil {
+			log.Fatalf("audit-verify: query: %v", err)
+		}
+		var events []*audit.Event
+		for rows.Next() {
+			event, err := scanAuditEvent(rows)
+			if err != nil {
+				rows.Close()
+				log.Fatalf("audit-verify: scan: %v", err)
+			}
+			events = append(events, event)
+			if *limit > 0 && checked+len(events) >= *limit {
+				break
+			}
+		}
+		rows.Close()
+		if len(events) > 0 && checked > 0 && events[0].PrevHash != prevHash {
+			chainErrors = append(chainErrors, fmt.Sprintf("chain broken at event %d (expected prev_hash %s, got %s)", checked, prevHash, events[0].PrevHash))
+		}
+		for i, event := range events {
+			if got := auditEventHash(event); got != event.Hash {
+				chainErrors = append(chainErrors, fmt.Sprintf("event %d (%s): hash mismatch", checked+i, event.ID))
+			}
+			if i > 0 && event.PrevHash != events[i-1].Hash {
+				chainErrors = append(chainErrors, fmt.Sprintf("event %d (%s): chain broken", checked+i, event.ID))
+			}
+		}
+		if len(events) > 0 {
+			prevHash = events[len(events)-1].Hash
+		}
+		checked += len(events)
+	}
+	partial := checked < total
+	if len(chainErrors) > 0 {
+		fmt.Printf("audit chain INVALID: checked=%d total=%d errors=%d\n", checked, total, len(chainErrors))
+		for _, e := range chainErrors {
+			fmt.Printf("- %s\n", e)
 		}
 		os.Exit(1)
 	}
-	fmt.Printf("audit chain valid: checked=%d\n", len(events))
+	if partial && !*allowPartial {
+		fmt.Printf("audit chain PARTIAL: checked=%d of %d events (use --limit 0 for full verification or --allow-partial)\n", checked, total)
+		os.Exit(1)
+	}
+	fmt.Printf("audit chain valid: checked=%d total=%d partial=%t\n", checked, total, partial)
+}
+
+// auditEventHash mirrors pkg/audit calculateEventHash: SHA-256 of the JSON
+// event with hash/signature cleared. Keep in sync with pkg/audit.
+func auditEventHash(event *audit.Event) string {
+	clone := *event
+	clone.Hash = ""
+	clone.Signature = ""
+	data, err := json.Marshal(clone)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func scanAuditEvent(rows *sql.Rows) (*audit.Event, error) {
+	var event audit.Event
+	var actorID, actorType, actorIP, resourceID, resourceType sql.NullString
+	var metadata, errorCode, errorMessage, sessionID, requestID, userAgent, location sql.NullString
+	var hash, signature, prevHash sql.NullString
+	var ts time.Time
+	if err := rows.Scan(&event.ID, &event.Type, &event.Severity, &ts, &actorID, &actorType, &actorIP,
+		&resourceID, &resourceType, &event.Action, &event.Result, &event.Message, &metadata,
+		&errorCode, &errorMessage, &sessionID, &requestID, &userAgent, &location,
+		&hash, &signature, &prevHash); err != nil {
+		return nil, err
+	}
+	event.Timestamp = ts
+	event.ActorID, event.ActorType, event.ActorIP = actorID.String, actorType.String, actorIP.String
+	event.ResourceID, event.ResourceType = resourceID.String, resourceType.String
+	event.ErrorCode, event.ErrorMessage = errorCode.String, errorMessage.String
+	event.SessionID, event.RequestID, event.UserAgent = sessionID.String, requestID.String, userAgent.String
+	event.Hash, event.Signature, event.PrevHash = hash.String, signature.String, prevHash.String
+	if metadata.Valid && strings.TrimSpace(metadata.String) != "" && metadata.String != "null" {
+		_ = json.Unmarshal([]byte(metadata.String), &event.Metadata)
+	}
+	if location.Valid && strings.TrimSpace(location.String) != "" && location.String != "null" {
+		var loc audit.Location
+		if err := json.Unmarshal([]byte(location.String), &loc); err == nil {
+			event.Location = &loc
+		}
+	}
+	return &event, nil
 }
 
 func runLicensedServer(ctx context.Context, httpServer string, allowInsecureHTTP bool) {
-	// Initialize storage + License Manager
+	// Validate configuration BEFORE creating/migrating storage or writing
+	// keys: a refused config must have no side effects.
+	apiKeys := legacyAPIKeysFromEnv()
+	tlsCert := os.Getenv("LICENSE_SERVER_TLS_CERT")
+	tlsKey := os.Getenv("LICENSE_SERVER_TLS_KEY")
+	clientCA := os.Getenv("LICENSE_SERVER_CLIENT_CA")
+	cfg := productionConfigFromEnv(httpServer, allowInsecureHTTP, apiKeys)
+	cfg.TLSCert = tlsCert
+	cfg.TLSKey = tlsKey
+	if err := validateProductionConfig(cfg); err != nil {
+		log.Fatalf("Invalid runtime configuration: %v", err)
+	}
+
 	storage, storageMode, err := licensing.BuildStorageFromEnv()
 	if err != nil {
 		log.Fatalf("Failed to configure storage: %v", err)
+	}
+	// Single-instance lock for SQLite (audit chain / in-process state).
+	if sqliteStorage, ok := storage.(*licensing.SQLiteStorage); ok && !envBool("LICENSE_SERVER_ALLOW_MULTI_PROCESS") {
+		release, err := acquireInstanceLock(sqliteStorage.Path() + ".lock")
+		if err != nil {
+			log.Fatalf("Failed to acquire instance lock: %v", err)
+		}
+		defer release()
 	}
 	lm, err := licensing.NewLicenseManager(storage)
 	if err != nil {
@@ -226,81 +410,124 @@ func runLicensedServer(ctx context.Context, httpServer string, allowInsecureHTTP
 		log.Fatalf("Invalid default check policy: %v", err)
 	}
 	lm.SetDefaultCheckPolicy(mode, interval)
-	defer func() {
-		if err := lm.Close(); err != nil {
-			log.Printf("Error closing license manager: %v", err)
-		}
-	}()
-	log.Printf("📦 Storage backend: %s", storageMode)
+	log.Printf("Storage backend: %s", storageMode)
 	if pubPath := lm.PublicKeyPath(); pubPath != "" {
-		log.Printf("🔑 Public key stored at %s", pubPath)
+		log.Printf("Public key stored at %s", pubPath)
 	}
-	log.Printf("🔏 Signing provider: %s", lm.SigningProviderID())
+	log.Printf("Signing provider: %s", lm.SigningProviderID())
 	adminUsers, err := lm.ListAdminUsers(ctx)
 	if err != nil {
 		log.Fatalf("Failed to inspect admin users: %v", err)
 	}
 	if len(adminUsers) == 0 {
-		log.Printf("🚩 No admin users found. Open the /setup page in your browser to create the first administrator.")
+		log.Printf("No admin users found. Open /setup to create the first administrator.")
 	}
-
-	log.Printf("🔄 Applying default check policy to existing licenses...")
 	if err := lm.BackfillLicenseCheckPolicy(ctx); err != nil {
 		log.Fatalf("Failed to apply default check policy: %v", err)
 	}
-	log.Printf("✅ Default check policy applied")
-
-	apiKeys := legacyAPIKeysFromEnv()
 	if len(apiKeys) > 0 {
-		log.Printf("🔐 Loaded %d legacy admin API key(s) from environment", len(apiKeys))
-	} else {
-		log.Printf("🔐 No legacy API keys configured - relying on stored user API keys")
+		log.Printf("Loaded %d legacy admin API key(s) from environment", len(apiKeys))
 	}
 	rateLimitConfig, err := licensing.RateLimitConfigFromEnv()
 	if err != nil {
 		log.Fatalf("Invalid rate limit configuration: %v", err)
 	}
 	rateLimiter := licensing.NewRateLimiterWithConfig(rateLimitConfig)
-	tlsCert := os.Getenv("LICENSE_SERVER_TLS_CERT")
-	tlsKey := os.Getenv("LICENSE_SERVER_TLS_KEY")
-	clientCA := os.Getenv("LICENSE_SERVER_CLIENT_CA")
-	cfg := productionConfigFromEnv(httpServer, allowInsecureHTTP, apiKeys)
-	cfg.StorageMode = storageMode
-	cfg.SigningProviderID = lm.SigningProviderID()
-	cfg.TLSCert = tlsCert
-	cfg.TLSKey = tlsKey
-	if err := validateProductionConfig(cfg); err != nil {
-		log.Fatalf("Invalid runtime configuration: %v", err)
-	}
 	server, err := licensing.NewServer(lm, httpServer, apiKeys, rateLimiter, tlsCert, tlsKey, clientCA, allowInsecureHTTP)
 	if err != nil {
 		log.Fatalf("Failed to initialize server: %v", err)
 	}
-
-	// Initialize and attach web UI
 	webServer, err := web.NewWebServer(lm)
 	if err != nil {
 		log.Fatalf("Failed to initialize web UI: %v", err)
 	}
 	webServer.SetServer(server)
 	server.SetWebHandler(webServer.Handler())
-	server.SetSessionValidator(webServer) // Enable session-based auth for API endpoints
-	log.Printf("🖥️  Web Admin UI available at %s", httpServer)
+	server.SetSessionValidator(webServer)
+	log.Printf("Web Admin UI available at %s", httpServer)
 
-	// Start HTTP server
-	if err := server.Start(); err != nil {
-		log.Fatalf("Server error: %v", err)
+	// Background scheduler (renewals/retries/reminders/grace/webhook/email).
+	schedCtx, stopScheduler := context.WithCancel(ctx)
+	startScheduler(schedCtx, storage, server)
+
+	// Graceful shutdown: SIGTERM/SIGINT drains HTTP (when the server
+	// exposes Shutdown), stops the scheduler, flushes audit/email (when
+	// exposed), then closes license manager and storage.
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Start() }()
+
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(signals)
+
+	select {
+	case err := <-serverErr:
+		stopScheduler()
+		closeStorageAndManager(lm, storage)
+		if err != nil {
+			log.Fatalf("Server error: %v", err)
+		}
+	case sig := <-signals:
+		log.Printf("Received %s; shutting down gracefully...", sig)
+		stopScheduler()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if shutdowner, ok := any(server).(interface{ Shutdown(context.Context) error }); ok {
+			if err := shutdowner.Shutdown(shutdownCtx); err != nil {
+				log.Printf("HTTP shutdown: %v", err)
+			}
+		} else {
+			// Server does not expose Shutdown yet (integrator wiring):
+			// in-flight requests cannot be drained from cmd.
+			log.Printf("WARNING: server has no Shutdown method; in-flight HTTP requests will be cut on exit")
+		}
+		if flusher, ok := any(server).(interface{ Flush(context.Context) error }); ok {
+			if err := flusher.Flush(shutdownCtx); err != nil {
+				log.Printf("Flush audit/email: %v", err)
+			}
+		}
+		cancel()
+		closeStorageAndManager(lm, storage)
+		log.Printf("Shutdown complete")
 	}
 }
 
+func closeStorageAndManager(lm *licensing.LicenseManager, storage licensing.Storage) {
+	if err := lm.Close(); err != nil {
+		log.Printf("Error closing license manager: %v", err)
+	}
+	if closer, ok := storage.(interface{ Close() error }); ok {
+		if err := closer.Close(); err != nil {
+			log.Printf("Error closing storage: %v", err)
+		}
+	}
+}
+
+// defaultHTTPAddr binds loopback by default. Exposing the server requires
+// an explicit LICENSE_SERVER_HTTP_ADDR (and TLS or proxy termination; see
+// validateProductionConfig).
 func defaultHTTPAddr() string {
 	if raw := strings.TrimSpace(os.Getenv("LICENSE_SERVER_HTTP_ADDR")); raw != "" {
 		return raw
 	}
 	if raw := strings.TrimSpace(os.Getenv("PORT")); raw != "" {
-		return ":" + strings.TrimPrefix(raw, ":")
+		return "127.0.0.1:" + strings.TrimPrefix(raw, ":")
 	}
-	return ":6601"
+	return "127.0.0.1:6601"
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return strings.TrimSpace(addr) == ""
+	}
+	if host == "" {
+		return false // ":6601" binds all interfaces
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func legacyAPIKeysFromEnv() []string {
@@ -370,7 +597,18 @@ func signingProviderIDFromEnv() string {
 func validateProductionConfig(cfg productionConfig) error {
 	env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
 	if len(cfg.LegacyAPIKeys) == 0 {
-		log.Printf("⚠️ No legacy admin API keys in environment; rely on web setup/session auth and stored API keys")
+		log.Printf("No legacy admin API keys in environment; rely on web setup/session auth and stored API keys")
+	}
+	// Always-on guards (not APP_ENV-gated): a non-loopback bind without TLS
+	// or trusted proxy termination is refused in every environment unless
+	// the operator explicitly opts into unsafe HTTP.
+	if !isLoopbackAddr(cfg.HTTPAddr) && !cfg.ProxyTLSTerminated &&
+		(strings.TrimSpace(cfg.TLSCert) == "" || strings.TrimSpace(cfg.TLSKey) == "") &&
+		!envBool("LICENSE_SERVER_ALLOW_UNSAFE_HTTP") {
+		return fmt.Errorf("refusing non-loopback bind %q without TLS: set LICENSE_SERVER_TLS_CERT/KEY, terminate TLS at a trusted proxy (LICENSE_SERVER_TLS_TERMINATED_BY_PROXY=true), bind loopback, or explicitly set LICENSE_SERVER_ALLOW_UNSAFE_HTTP=true", cfg.HTTPAddr)
+	}
+	if cfg.AllowInsecure && !cfg.ProxyTLSTerminated && !isLoopbackAddr(cfg.HTTPAddr) && !envBool("LICENSE_SERVER_ALLOW_UNSAFE_HTTP") {
+		return fmt.Errorf("insecure HTTP on non-loopback bind %q requires LICENSE_SERVER_ALLOW_UNSAFE_HTTP=true (explicit unsafe opt-in)", cfg.HTTPAddr)
 	}
 	if env != "prod" && env != "production" {
 		return nil
@@ -504,19 +742,22 @@ func envBool(key string) bool {
 func resolveDefaultCheckPolicyFromEnv() (licensing.LicenseCheckMode, time.Duration, error) {
 	modeRaw := strings.TrimSpace(os.Getenv("LICENSE_SERVER_DEFAULT_CHECK_MODE"))
 	intervalRaw := strings.TrimSpace(os.Getenv("LICENSE_SERVER_DEFAULT_CHECK_INTERVAL"))
-	mode := licensing.LicenseCheckModeYearly
+	// Default is custom/24h, never yearly: yearly/none only when the
+	// operator explicitly configures them.
+	mode := licensing.LicenseCheckModeCustom
 	if modeRaw != "" {
 		mode = licensing.ParseLicenseCheckMode(modeRaw)
 	}
-	var interval time.Duration
-	if mode == licensing.LicenseCheckModeCustom {
-		if intervalRaw != "" {
-			parsed, err := time.ParseDuration(intervalRaw)
-			if err != nil {
-				return licensing.LicenseCheckModeYearly, 0, fmt.Errorf("invalid LICENSE_SERVER_DEFAULT_CHECK_INTERVAL: %w", err)
-			}
-			interval = parsed
+	interval := 24 * time.Hour
+	if mode == licensing.LicenseCheckModeCustom && intervalRaw != "" {
+		parsed, err := time.ParseDuration(intervalRaw)
+		if err != nil || parsed <= 0 {
+			return licensing.LicenseCheckModeCustom, 0, fmt.Errorf("invalid LICENSE_SERVER_DEFAULT_CHECK_INTERVAL: %q", intervalRaw)
 		}
+		interval = parsed
+	}
+	if mode != licensing.LicenseCheckModeCustom {
+		interval = 0
 	}
 	return mode, interval, nil
 }

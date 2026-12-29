@@ -16,6 +16,7 @@ LICENSE_SERVER_ALLOWED_ORIGINS="http://localhost:5173,http://localhost:3000,http
 
 If no environment variable is set, the following default origins are allowed:
 - `http://localhost:5173` (Vite default port)
+- `http://127.0.0.1:5173` (Vite when opened on its configured host)
 - `http://localhost:3000` (Common React port)
 - `http://localhost:8080` (Common development port)
 
@@ -25,7 +26,7 @@ The backend sets the following CORS headers:
 
 - `Access-Control-Allow-Origin`: The requesting origin (if allowed)
 - `Access-Control-Allow-Methods`: `GET, POST, PUT, DELETE, OPTIONS`
-- `Access-Control-Allow-Headers`: `Content-Type, Authorization, X-API-Key, X-Device-Fingerprint, X-License-Key, X-License-Secure, Cookie`
+- `Access-Control-Allow-Headers`: `Content-Type, Authorization, X-API-Key, X-Device-Fingerprint, X-License-Key, X-License-Secure, X-CSRF-Token, Cookie`
 - `Access-Control-Allow-Credentials`: `true`
 - `Access-Control-Max-Age`: `86400` (24 hours)
 

@@ -1,8 +1,9 @@
-import fetch from "cross-fetch";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { buildDeviceProof, loadOrCreateDeviceIdentity, type DeviceIdentity } from "./device.js";
 import {
+    checkAndAdvanceClockWatermark,
+    decryptStoredLicense,
     loadLicenseFile,
     saveStoredLicense,
     storedLicenseFromActivationResponse,
@@ -28,6 +29,9 @@ export class LicensingClient {
         }
         if (!options.allowInsecureHttp && options.serverUrl.trim().startsWith("http://")) {
             throw new Error("insecure HTTP requires allowInsecureHttp=true");
+        }
+        if (!options.trustedSigningPublicKeysPem?.length) {
+            throw new Error("trustedSigningPublicKeysPem is required: provision the server signing public key with the application");
         }
         this.options = options as Required<Pick<LicensingClientOptions, "serverUrl">> & LicensingClientOptions;
     }
@@ -78,7 +82,10 @@ export class LicensingClient {
         if (!response.success) {
             throw new Error(response.message || "activation failed");
         }
-        const stored = storedLicenseFromActivationResponse(response, identity.fingerprint);
+        const stored = storedLicenseFromActivationResponse(response, identity.fingerprint, this.options.trustedSigningPublicKeysPem);
+        // Decrypt + expiry/revocation/product check before persisting anything.
+        decryptStoredLicense(stored, identity.fingerprint, this.options.trustedSigningPublicKeysPem, false, opts.productId ?? this.options.productId, identity.privateKeyPem);
+        checkAndAdvanceClockWatermark(this.configDir());
         await saveStoredLicense(opts.licenseFile ?? this.licenseFile(), stored);
         return { response, stored };
     }
@@ -89,8 +96,17 @@ export class LicensingClient {
         if (credsOrStored && "email" in credsOrStored) {
             creds = credsOrStored;
         } else {
+            // Local verification from the stored license: trusted-key signature,
+            // expiry, revocation, product, clock watermark, offline grace.
             const stored = credsOrStored ?? await loadLicenseFile(opts.licenseFile ?? this.licenseFile());
-            throw new Error(`verification from stored license requires credentials with email/client_id/license_key; loaded license for ${stored.device_fingerprint}`);
+            checkAndAdvanceClockWatermark(this.configDir());
+            const { license } = decryptStoredLicense(stored, identity.fingerprint, this.options.trustedSigningPublicKeysPem, false, opts.productId ?? this.options.productId, identity.privateKeyPem);
+            const lastCheck = Date.parse(license.last_check_at || "");
+            const grace = this.options.maxOfflineGraceMs ?? 7 * 24 * 3600 * 1000;
+            if (Number.isFinite(lastCheck) && Date.now() - lastCheck > grace && license.check_mode !== "none") {
+                throw new Error("offline grace exceeded; server verification required");
+            }
+            return { response: { success: true, message: "verified locally" }, stored, license } as { response: ActivationResponse; stored: StoredLicenseFile };
         }
         const request: ActivationRequest = {
             email: creds.email,
@@ -107,7 +123,9 @@ export class LicensingClient {
         if (!response.success) {
             throw new Error(response.message || "verification failed");
         }
-        const stored = storedLicenseFromActivationResponse(response, identity.fingerprint);
+        const stored = storedLicenseFromActivationResponse(response, identity.fingerprint, this.options.trustedSigningPublicKeysPem);
+        decryptStoredLicense(stored, identity.fingerprint, this.options.trustedSigningPublicKeysPem, false, opts.productId ?? this.options.productId, identity.privateKeyPem);
+        checkAndAdvanceClockWatermark(this.configDir());
         await saveStoredLicense(opts.licenseFile ?? this.licenseFile(), stored);
         return { response, stored };
     }
@@ -127,12 +145,20 @@ export class LicensingClient {
             product_id: body.product_id,
         };
         body.device_proof = buildDeviceProof(identity, await this.requestDeviceChallenge("trial"), "trial", proofRequest);
-        return this.request<unknown>("/api/trial", { method: "POST", body: JSON.stringify(body) });
+        const response = await this.request<ActivationResponse>("/api/trial", { method: "POST", body: JSON.stringify(body) });
+        if (!response.success || !response.encrypted_license) {
+            throw new Error(response.message || "trial response missing signed license payload; refusing unverified trial");
+        }
+        const stored = storedLicenseFromActivationResponse(response, identity.fingerprint, this.options.trustedSigningPublicKeysPem);
+        decryptStoredLicense(stored, identity.fingerprint, this.options.trustedSigningPublicKeysPem, false, this.options.productId, identity.privateKeyPem);
+        checkAndAdvanceClockWatermark(this.configDir());
+        await saveStoredLicense(this.licenseFile(), stored);
+        return { response, stored };
     }
 
     async checkTrial(deviceFingerprint?: string): Promise<TrialCheckResponse> {
         const fingerprint = deviceFingerprint ?? this.deviceIdentity().fingerprint;
-        return this.request<TrialCheckResponse>(`/api/trial/check?device_fingerprint=${encodeURIComponent(fingerprint)}`, { method: "GET" });
+        return this.request<TrialCheckResponse>("/api/trial/check", { method: "POST", body: JSON.stringify({ device_fingerprint: fingerprint, product_id: this.options.productId }) });
     }
 
     private async request<T>(pathName: string, init: RequestInit, licenseHeaders?: Pick<ActivationRequest, "device_fingerprint" | "license_key">): Promise<T> {
@@ -141,7 +167,7 @@ export class LicensingClient {
         try {
             const headers: Record<string, string> = {
                 "Content-Type": "application/json",
-                "User-Agent": `${this.options.appName ?? "typescript-sdk"}/${this.options.appVersion ?? "0.1.0"}`,
+                "User-Agent": `${this.options.appName ?? "typescript-sdk"}/${this.options.appVersion ?? "0.2.0"}`,
             };
             if (this.options.appVersion) {
                 headers["X-App-Version"] = this.options.appVersion;
@@ -152,7 +178,7 @@ export class LicensingClient {
             if (licenseHeaders?.license_key) {
                 headers["X-License-Key"] = licenseHeaders.license_key.toUpperCase().replace(/[- ]/g, "");
             }
-            const res = await fetch(this.serverUrl() + pathName, { ...init, headers, signal: controller.signal });
+            const res = await fetch(this.serverUrl() + pathName, { ...init, headers, signal: controller.signal, redirect: "error" }); // never follow redirects with license-key headers
             const text = await res.text();
             const json = text ? JSON.parse(text) : {};
             if (!res.ok) {

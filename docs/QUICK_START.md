@@ -1,366 +1,113 @@
-# Quick Start Guide - Enterprise Security for Licensing System
+# Quick start (0.2.0) — clean checkout to activated client
 
-## ✅ What Has Been Implemented
+Prerequisites: Go 1.27.2 toolchain, Node 18+ with pnpm (admin UI build).
+No compliance certification (SOC 2/GDPR/HIPAA/PCI) is claimed; see
+[../SECURITY.md](../SECURITY.md) for limits before any production use.
 
-Your licensing system now has several security controls with the following components:
+## 1. Build the admin UI (one lockfile: pnpm)
 
-### 1. **Cryptographic Security** (backend/pkg/crypto/)
-- ✅ Ed25519 & RSA-PSS digital signatures
-- ✅ AES-256-GCM encryption
-- ✅ Argon2id password hashing
-- ✅ SHA-256 integrity checking
-- ✅ All tests passing
+```sh
+cd licensing
+corepack enable       # provides pnpm@9.0.0 per package.json packageManager
+pnpm install --frozen-lockfile
+pnpm run build        # tsc typecheck + vite build -> dist/
+```
 
-### 2. **Audit Logging** (backend/pkg/audit/)
-- ✅ Immutable audit trails with event chaining
-- ✅ 25+ security event types
-- ✅ SQLite storage with tamper protection
-- ✅ Compliance reporting (SOC2, GDPR, HIPAA)
+> Lockfile status (0.2.0): the root `pnpm-lock.yaml` still contains
+> `lovable-tagger@1.3.0`, which was removed from `package.json`, and
+> `sdks/typescript/pnpm-lock.yaml` still lists the removed
+> cross-fetch/tweetnacl dependencies. `--frozen-lockfile` will fail until
+> both lockfiles are regenerated with `pnpm install --lockfile-only`
+> (pnpm/corepack were unavailable in the release-audit environment, so
+> this regeneration is still owed — do not hand-edit the lockfiles).
 
-### 3. **Integrity Verification** (backend/pkg/integrity/)
-- ✅ Multi-layer verification system
-- ✅ Tamper detection
-- ✅ Debugger detection
-- ✅ Continuous monitoring
+## 2. Start the server (local development, plain HTTP on localhost only)
 
-### 4. **Access Control** (backend/pkg/auth/)
-- ✅ Role-Based Access Control (RBAC)
-- ✅ 5 roles, 20+ permissions
-- ✅ Rate limiting
-- ✅ API key management
+```sh
+go run ./cmd server --allow-insecure-http
+# binds 127.0.0.1:6601 by default (LICENSE_SERVER_HTTP_ADDR overrides);
+# data under ~/.licensing by default. `go run ./cmd --help` lists the
+# subcommands (server, check-config, backup, restore, audit-verify, ...);
+# flags belong after the subcommand.
+```
 
-## 🚀 Quick Integration (3 Steps)
+Production: set `APP_ENV=production`, terminate TLS (server cert/key or a
+trusted reverse proxy per the startup guards), and provision a persistent
+signing key — an ephemeral/dev signing key invalidates every client's pinned
+trust key on restart. Plain HTTP beyond localhost is refused in production.
 
-### Step 1: Initialize Security (5 minutes)
+## 3. First-run setup
 
-Add to your `main.go` or server initialization:
+Create the first administrator through `/setup` (assigned the
+**superadmin** role; password at least 12 characters):
+
+```sh
+curl -s -X POST http://127.0.0.1:6601/api/auth/setup \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"<at-least-12-chars>","confirm_password":"<same>"}'
+```
+
+Setup closes automatically once the first administrator exists. Then, in
+the admin UI (or API):
+create a **product**, a **plan**, a **client**, and a **license** for that
+client/product. Note the license key, client ID, and customer email.
+`max_devices: 0` is normalized to 1 by the server — never unlimited.
+
+## 4. Provision the trust key to clients (out-of-band)
+
+Clients verify licenses only against a server RSA signing **public** key
+provisioned with the application — never a key fetched from the server or
+read from a license file. Export the server's signing public key PEM from
+your key custody (the file/provider you configured for the server) and ship
+it inside your application or deliver it through your normal signed-release
+channel. During rotation, ship current + next keys together, then drop the
+old key in a later release.
+
+## 5. Activate with licensing-go
+
+```sh
+cd ../licensing-go
+go run ./examples/device-proof \
+  --server http://localhost:6601 --allow-insecure-http \
+  --trusted-signing-key /path/to/server_signing_public_key.pem \
+  --action activate \
+  --email user@example.com --client-id <CLIENT_ID> --license-key <LICENSE_KEY> \
+  --product-id <PRODUCT_ID>
+go run ./examples/device-proof \
+  --server http://localhost:6601 --allow-insecure-http \
+  --trusted-signing-key /path/to/server_signing_public_key.pem \
+  --action verify --product-id <PRODUCT_ID>
+```
+
+`--allow-insecure-http` is for localhost development only; it never disables
+TLS verification for `https://` URLs. In your own app:
 
 ```go
-import (
-    "github.com/oarkflow/licensing/pkg/audit"
-    "github.com/oarkflow/licensing/pkg/auth"
-    "github.com/oarkflow/licensing/pkg/crypto"
-    "github.com/oarkflow/licensing/pkg/integrity"
-)
-
-// Initialize once at startup
-func initSecurity(db *sql.DB) error {
-    // 1. Cryptographic signer
-    signer, err := crypto.NewEd25519Signer("primary-key-v1")
-    if err != nil {
-        return err
-    }
-
-    // 2. Audit logger
-    auditStorage, _ := audit.NewSQLiteStorage(db)
-    auditLogger, _ := audit.NewAuditLogger(&audit.AuditLoggerConfig{
-        Storage:        auditStorage,
-        Async:          true,
-        EnableChaining: true, // Tamper-proof
-    })
-
-    // 3. Access control
-    accessControl := auth.NewAccessControl()
-    rateLimiter := auth.NewRateLimiter(100, time.Minute)
-
-    // Store globally or in your server struct
-    server.signer = signer
-    server.auditLogger = auditLogger
-    server.accessControl = accessControl
-    server.rateLimiter = rateLimiter
-
-    return nil
+cfg := licensing.Config{
+    ServerURL:  "https://licensing.example.com",
+    ProductID:  "my-product",
+    TrustedSigningPublicKeysPEM: []string{serverSigningPublicKeyPEM}, // required
+    MaxOfflineGrace: 7 * 24 * time.Hour,
 }
+client, err := licensing.NewClient(cfg) // fails closed without trusted keys
 ```
 
-### Step 2: Secure License Operations (10 minutes)
-
-Wrap your existing license creation:
-
-```go
-func (s *Server) CreateLicense(ctx context.Context, req *CreateLicenseRequest) (*License, error) {
-    // 1. Check permissions
-    if err := s.accessControl.CheckPermission(req.UserID, auth.PermissionLicenseCreate); err != nil {
-        s.auditLogger.Log(ctx, audit.NewEvent(
-            audit.EventSecurityUnauthorized,
-            audit.SeverityWarning,
-            "create_license",
-            "Unauthorized attempt",
-        ).WithActor(req.UserID, "user", req.IP))
-        return nil, err
-    }
-
-    // 2. Rate limit
-    if !s.rateLimiter.Allow(req.UserID) {
-        return nil, errors.New("rate limit exceeded")
-    }
-
-    // 3. Create license (your existing code)
-    license := &License{/* ... */}
-
-    // 4. Sign the license
-    licenseData, _ := json.Marshal(license)
-    signedData, _ := crypto.CreateSignedData(s.signer, licenseData)
-    license.Signature = signedData.Signature
-    license.KeyID = signedData.KeyID
-
-    // 5. Store (your existing code)
-    s.storeLicense(ctx, license)
-
-    // 6. Log to audit
-    s.auditLogger.Log(ctx, audit.LogLicenseCreated(
-        license.ID, req.UserID, req.IP,
-        map[string]interface{}{"product_id": req.ProductID},
-    ))
-
-    return license, nil
-}
-```
-
-### Step 3: Secure Verification (10 minutes)
-
-Add multi-layer verification:
-
-```go
-func (s *Server) VerifyLicense(ctx context.Context, req *VerifyRequest) (*VerifyResponse, error) {
-    // 1. Multi-layer verification
-    verification := integrity.NewMultiLayerVerification()
-
-    // Get license from storage
-    license, err := s.getLicense(ctx, req.LicenseKey)
-    if err != nil {
-        return nil, err
-    }
-
-    // Layer 1: Signature
-    licenseData, _ := json.Marshal(license)
-    err = s.signer.Verify(licenseData, []byte(license.Signature))
-    verification.AddLayer("signature", "Verify signature", err == nil, err)
-
-    // Layer 2: Expiration
-    notExpired := license.ExpiresAt.After(time.Now())
-    verification.AddLayer("expiration", "Check expiry", notExpired, nil)
-
-    // Layer 3: Checksum
-    checksum := crypto.HashData(licenseData)
-    verification.AddLayer("checksum", "Verify integrity", true, nil)
-
-    // 2. Log result
-    if verification.IsValid() {
-        s.auditLogger.Log(ctx, audit.NewEvent(
-            audit.EventVerificationSucceeded,
-            audit.SeverityInfo,
-            "verify_license",
-            "License verified",
-        ).WithResource(license.ID, "license"))
-    } else {
-        s.auditLogger.Log(ctx, audit.LogVerificationFailed(
-            license.ID, "Verification failed", req.ClientIP,
-        ))
-    }
-
-    return &VerifyResponse{
-        Valid: verification.IsValid(),
-        Score: verification.Score,
-    }, nil
-}
-```
-
-## 📋 Pre-Production Checklist
-
-Before deploying to production:
-
-- [ ] **Generate production keys**
-  ```bash
-  # Create keys directory
-  mkdir -p /secure/keys
-  chmod 700 /secure/keys
-
-  # Keys will be generated on first run or use script
-  go run backend/scripts/generate_keys.go
-  ```
-
-- [ ] **Set environment variables**
-  ```bash
-  export SIGNING_KEY_ID="prod-key-v1"
-  export ENCRYPTION_KEY_PATH="/secure/keys/encryption.key"
-  export DATABASE_PATH="/data/licensing.db"
-  ```
-
-- [ ] **Enable audit logging**
-  ```go
-  // Ensure audit logging is configured
-  EnableChaining: true,  // Tamper-proof event chain
-  Async: true,           // Non-blocking
-  BufferSize: 1000,      // Buffer size
-  ```
-
-- [ ] **Configure rate limiting**
-  ```go
-  // Adjust based on your traffic
-  rateLimiter := auth.NewRateLimiter(100, time.Minute)
-  ```
-
-- [ ] **Run tests**
-  ```bash
-  cd backend
-  go test ./pkg/crypto/...
-  go test ./pkg/audit/...
-  go test ./pkg/integrity/...
-  go test ./pkg/auth/...
-  ```
-
-## 📊 Monitoring (Day 1)
-
-View security metrics:
-
-```bash
-# Check audit logs
-sqlite3 /data/licensing.db "SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 10;"
-
-# Count security events
-sqlite3 /data/licensing.db "SELECT type, COUNT(*) FROM audit_logs GROUP BY type;"
-
-# Check for tampering attempts
-sqlite3 /data/licensing.db "SELECT * FROM audit_logs WHERE type LIKE 'security.%';"
-```
-
-Generate compliance report:
-
-```go
-report, err := auditLogger.GenerateComplianceReport(
-    ctx,
-    "SOC2",
-    time.Now().AddDate(0, -1, 0), // Last month
-    time.Now(),
-)
-```
-
-## 🎯 Key Features You Now Have
-
-1. **Tamper-Proof Licenses**
-   - Every license cryptographically signed
-   - Impossible to forge or modify
-   - Multi-layer verification (signature, expiry, checksum)
-
-2. **Complete Audit Trail**
-   - Every action logged
-   - Immutable storage (SQLite triggers prevent deletion)
-   - Event chaining for tamper detection
-   - 7-year retention ready
-
-3. **Enterprise Access Control**
-   - Role-based permissions (Admin, Manager, Support, etc.)
-   - Rate limiting (prevent brute force)
-   - API key management
-
-4. **Compliance Ready**
-   - SOC 2 controls implemented
-   - GDPR data protection
-   - HIPAA healthcare compliance
-   - Automated reporting
-
-## 📚 Documentation
-
-All documentation is in `backend/` directory:
-
-- **SECURITY_SUMMARY.md** - Complete overview (this is your starting point)
-- **SECURITY_IMPLEMENTATION.md** - Code examples and integration guide
-- **SECURITY_ENHANCEMENTS.md** - Architecture and design decisions
-- **DEPLOYMENT_SECURITY_CHECKLIST.md** - 200+ production checklist items
-- **docs/CLIENT_SECURITY.md** - Client-side security guide
-
-## 🧪 Testing Your Implementation
-
-Run this test to verify security is working:
-
-```bash
-# Test 1: Crypto operations
-cd backend && go test -v ./pkg/crypto/
-
-# Test 2: Create a signed license (add this to your test file)
-func TestSecureLicenseFlow(t *testing.T) {
-    signer, _ := crypto.NewEd25519Signer("test-key")
-
-    license := License{ID: "test-123"}
-    data, _ := json.Marshal(license)
-
-    // Sign
-    signedData, err := crypto.CreateSignedData(signer, data)
-    assert.NoError(t, err)
-
-    // Verify
-    err = crypto.VerifySignedData(signer, signedData)
-    assert.NoError(t, err)
-}
-```
-
-## 💡 Tips for Success
-
-1. **Start Small**: Integrate one component at a time
-   - Week 1: Cryptographic signing
-   - Week 2: Audit logging
-   - Week 3: Access control
-   - Week 4: Production hardening
-
-2. **Test Thoroughly**: Use the provided test files as examples
-
-3. **Monitor Early**: Set up audit log monitoring from day 1
-
-4. **Document Changes**: Keep track of your security configuration
-
-5. **Regular Updates**: Schedule quarterly security reviews
-
-## 🆘 Troubleshooting
-
-**Q: Tests failing?**
-```bash
-# Ensure dependencies are installed
-go mod tidy
-go mod download
-```
-
-**Q: Performance concerns?**
-- Use Ed25519 (faster than RSA)
-- Enable async audit logging
-- Adjust rate limiting based on traffic
-
-**Q: How to rotate keys?**
-```go
-// Generate new key with new ID
-newSigner, _ := crypto.NewEd25519Signer("key-v2")
-
-// Keep old key for verification of existing licenses
-// Update server to use new key for new licenses
-```
-
-## ✅ Success Criteria
-
-You're ready for production review when:
-
-- ✅ All tests pass
-- ✅ Audit logging captures all events
-- ✅ Licenses are cryptographically signed
-- ✅ Rate limiting configured
-- ✅ Access control enforced
-- ✅ Security monitoring active
-- ✅ Documentation complete
-- ✅ `docs/PRODUCTION_SQLITE_RUNBOOK.md` completed and rehearsed
-- ✅ Backups, restore drills, audit verification, and monitoring are owned by operators
-
-## 🎉 You Now Have
-
-A licensing system that can be prepared for:
-- ✅ Enterprises
-- ✅ Financial institutions
-- ✅ Healthcare applications
-- ✅ Government contractors
-- ✅ Any high-security environment
-
-**Total Implementation**: ~2000 lines of security code, fully tested and documented.
-
-**Next Steps**: Review `SECURITY_IMPLEMENTATION.md` for detailed code examples, then start with Step 1 above.
-
----
-
-Need help? Check the documentation or review the test files for working examples.
+TypeScript takes the same required option (`trustedSigningPublicKeysPem`),
+decrypts the v2 device envelope, and verifies before persisting. PHP
+takes `trusted_signing_public_keys_pem` and verifies envelope signatures,
+but envelope decryption is not yet implemented there — it fails closed
+with an unsupported-envelope error, so use Go/TypeScript for online
+activation. Legacy v1 licenses are rejected by all 0.2.0 SDKs.
+
+## 6. Offline bundle
+
+1. Issue an offline token/bundle for the license+device from the admin
+   API/UI. The bundle is Ed25519-signed; provision the offline signing
+   **public** keys (key ID → key) with the client out-of-band.
+2. Sync the revocation manifest while online (`syncManifest` /
+   `Offline::syncManifest`); it must be signed, fresh (default ≤24 h), and
+   never older than the last accepted manifest (anti-rollback).
+3. Verify offline with the SDK's offline client. Expiry, device binding,
+   revocation, `issued_at`, and local `max_uses` counting are enforced;
+   revocation only takes effect once a fresh manifest reaches the device —
+   offline revocation delay is inherent (see SECURITY.md).

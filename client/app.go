@@ -70,27 +70,44 @@ func runApplication(ctx context.Context, license *client.LicenseData) error {
 	var licenseState atomic.Value
 	licenseState.Store(license)
 	t, _ := json.MarshalIndent(license, "", "  ")
-	fmt.Println("Current License State:")
-	fmt.Println(string(t))
+	fmt.Printf("Licensed plan: %s (expires %s)\n", license.PlanSlug, license.ExpiresAt.Format("2006-01-02"))
+	_ = t
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	defer bgCancel()
 
+	// The status endpoint is loopback-only, requires a bearer token from
+	// LICENSE_STATUS_TOKEN, and returns a redacted summary — never the
+	// license key, email, or entitlements. Without a token it is disabled.
+	statusToken := os.Getenv("LICENSE_STATUS_TOKEN")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if statusToken == "" {
+			http.Error(w, "status endpoint disabled (set LICENSE_STATUS_TOKEN)", http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+statusToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		current := license
 		if stored := licenseState.Load(); stored != nil {
 			if latest, ok := stored.(*client.LicenseData); ok && latest != nil {
 				current = latest
 			}
 		}
-		ctx := context.WithValue(r.Context(), "license", current)
-		r = r.WithContext(ctx)
-		data, _ := json.Marshal(current)
+		summary := map[string]any{
+			"plan_slug":  current.PlanSlug,
+			"product_id": current.ProductID,
+			"expires_at": current.ExpiresAt,
+			"is_revoked": current.IsRevoked,
+			"is_trial":   current.IsTrial,
+		}
+		data, _ := json.Marshal(summary)
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(data)
 	})
 
-	server := &http.Server{Addr: ":8081", Handler: mux}
+	server := &http.Server{Addr: "127.0.0.1:8081", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 2)
 	go func() {
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -109,7 +126,7 @@ func runApplication(ctx context.Context, license *client.LicenseData) error {
 		}()
 	}
 
-	fmt.Println("\n🌐 HTTP server listening on http://localhost:8081")
+	fmt.Println("\n🌐 Redacted license status on http://127.0.0.1:8081 (loopback only; set LICENSE_STATUS_TOKEN and send Authorization: Bearer <token>)")
 	fmt.Println("\nPress Ctrl+C to exit")
 
 	sigCh := make(chan os.Signal, 1)

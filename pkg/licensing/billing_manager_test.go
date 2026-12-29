@@ -275,13 +275,20 @@ func TestRedactPaymentGatewayMasksSensitiveConfig(t *testing.T) {
 		},
 	}
 	redacted := redactPaymentGateway(gateway)
-	if redacted.Config["api_key"] != "********" || redacted.Config["webhook_secret"] != "********" {
-		t.Fatalf("expected sensitive config to be redacted: %+v", redacted.Config)
+	// v0.2.0 allowlist DTO: secret keys are absent entirely, not masked.
+	if _, present := redacted.Config["api_key"]; present {
+		t.Fatalf("api_key must not be returned: %+v", redacted.Config)
+	}
+	if _, present := redacted.Config["webhook_secret"]; present {
+		t.Fatalf("webhook_secret must not be returned: %+v", redacted.Config)
+	}
+	if !redacted.HasWebhookSecret {
+		t.Fatalf("has_webhook_secret indicator must be set")
 	}
 	if redacted.Config["account_id"] != "acct_123" {
 		t.Fatalf("expected non-sensitive config to remain visible: %+v", redacted.Config)
 	}
-	if gateway.Config["api_key"] == "********" {
+	if gateway.Config["api_key"] != "sk_test_123" {
 		t.Fatalf("redaction mutated original gateway config")
 	}
 }

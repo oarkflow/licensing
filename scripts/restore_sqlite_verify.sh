@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# DEPRECATED (0.2.0): use the built-in CLI instead:
+#   licensing-server backup --db <path> --out <dir>
+#   licensing-server restore --from <backup-dir> [--verify-only] [--force]
+#   licensing-server audit-verify --audit-db <path>
+# Kept only for scripts/production_rehearsal.sh and test_sqlite_restore.sh.
 set -euo pipefail
 
 # Usage:

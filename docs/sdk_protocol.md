@@ -207,8 +207,13 @@ secret as the HMAC-SHA256 key over the AppVault v1 derivation identity, includin
 the license, product, feature, and bundle identity. The endpoint validates that the
 license exists, is not revoked or expired, matches the supplied client/email
 when present, matches the product id or slug, and has the enabled entitlement
-feature. Runtime requests that include a device fingerprint must match an
-activated trusted device.
+feature. Runtime requests must include a fresh consumed-challenge device proof
+(purpose `appvault`: fetch `POST /api/device/challenge`
+`{"purpose":"appvault"}`, sign the canonical payload with the activated
+device key, send as `device_proof`) verified against the device's pinned
+key, plus `device_fingerprint` matching an activated trusted device.
+No SDK in this repo calls this endpoint yet; licensing-go only unwraps
+the sealed response (`OpenAppVaultBundleKey`).
 
 ## 7. Configuration Layering
 
@@ -229,7 +234,7 @@ Containerized clients must place the device proof key file on a persistent mount
 Before publishing a new SDK:
 
 1. Use the golden fixtures (TBD) to prove AES-GCM encryption/decryption matches the Go implementation.
-2. Exercise activation + verification against a local server (`go run cmd/server/main.go`) with TLS disabled via `LICENSE_SERVER_ALLOW_INSECURE_HTTP=1`.
+2. Exercise activation + verification against a local server (`go run ./cmd server --allow-insecure-http`).
 3. Verify tamper detection by editing `.license.dat` and ensuring the SDK refuses to run until re-activated.
 4. Validate background verification for each `check_mode`, particularly `custom` with long-running timers.
 5. Document how host applications receive license data (e.g., exported environment variables or callback hooks).

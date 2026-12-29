@@ -3,6 +3,7 @@ package licensing
 import (
 	"context"
 	"fmt"
+	"html"
 	"math"
 	"strconv"
 	"strings"
@@ -78,42 +79,77 @@ func (bm *BillingManager) ProcessDueInvoices(ctx context.Context, dueBefore time
 		if invoice.Status == InvoiceStatusPaid || invoice.Status == InvoiceStatusVoid {
 			continue
 		}
-		attempt, err := bm.captureInvoice(ctx, invoice)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
-			continue
-		}
-		if err := bm.storage.SavePaymentAttempt(ctx, attempt); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
-			continue
-		}
-		switch attempt.Status {
-		case PaymentAttemptStatusSucceeded:
-			if err := bm.MarkInvoicePaid(ctx, invoice.ID, attempt.GatewayPaymentIntentID); err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
-				continue
-			}
-			result.InvoicesPaid++
-		case PaymentAttemptStatusPending:
-			invoice.Status = InvoiceStatusPendingPayment
-			invoice.AttemptCount++
-			if attempt.NextRetryAt.IsZero() {
-				invoice.NextPaymentAttemptAt = bm.now().Add(24 * time.Hour)
-			} else {
-				invoice.NextPaymentAttemptAt = attempt.NextRetryAt
-			}
-			_ = bm.storage.UpdateBillingInvoice(ctx, invoice)
-			result.InvoicesPending++
-		default:
-			invoice.Status = InvoiceStatusPaymentFailed
-			invoice.AttemptCount++
-			invoice.NextPaymentAttemptAt = bm.nextRetryAt(invoice.AttemptCount)
-			_ = bm.storage.UpdateBillingInvoice(ctx, invoice)
-			_ = bm.markSubscriptionPastDue(ctx, invoice.SubscriptionID)
-			result.InvoicesFailed++
-		}
+		bm.processDueInvoice(ctx, invoice, dueBefore, result)
 	}
 	return result, nil
+}
+
+// processDueInvoice claims the invoice (so two billing runs cannot
+// double-capture), captures, records the attempt, and advances the
+// invoice/subscription state. The claim is always released; a paid
+// invoice's claim is cleared by MarkInvoicePaidAtomic itself.
+func (bm *BillingManager) processDueInvoice(ctx context.Context, invoice *BillingInvoice, dueBefore time.Time, result *BillingRunResult) {
+	atomic, hasAtomic := bm.storage.(AtomicStorage)
+	claimToken := ""
+	if hasAtomic {
+		claimToken = uuid.New().String()
+		claimed, err := atomic.ClaimInvoiceForCapture(ctx, invoice.ID, claimToken, dueBefore, 10*time.Minute)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: claim invoice: %v", invoice.ID, err))
+			return
+		}
+		if !claimed {
+			// Another run holds the lease (or retry time has not
+			// arrived); that run owns the outcome. Not an error.
+			return
+		}
+		defer func() {
+			_ = atomic.ReleaseInvoiceClaim(ctx, invoice.ID, claimToken)
+		}()
+	}
+	attempt, err := bm.captureInvoice(ctx, invoice)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
+		return
+	}
+	if err := bm.storage.SavePaymentAttempt(ctx, attempt); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
+		return
+	}
+	switch attempt.Status {
+	case PaymentAttemptStatusSucceeded:
+		if err := bm.MarkInvoicePaid(ctx, invoice.ID, attempt.GatewayPaymentIntentID); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
+			return
+		}
+		result.InvoicesPaid++
+	case PaymentAttemptStatusPending:
+		invoice.Status = InvoiceStatusPendingPayment
+		invoice.AttemptCount++
+		if attempt.NextRetryAt.IsZero() {
+			invoice.NextPaymentAttemptAt = bm.now().Add(24 * time.Hour)
+		} else {
+			invoice.NextPaymentAttemptAt = attempt.NextRetryAt
+		}
+		if err := bm.storage.UpdateBillingInvoice(ctx, invoice); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
+			return
+		}
+		result.InvoicesPending++
+	default:
+		invoice.Status = InvoiceStatusPaymentFailed
+		invoice.AttemptCount++
+		invoice.NextPaymentAttemptAt = bm.nextRetryAt(invoice.AttemptCount)
+		if err := bm.storage.UpdateBillingInvoice(ctx, invoice); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
+			return
+		}
+		if err := bm.markSubscriptionPastDue(ctx, invoice.SubscriptionID); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", invoice.ID, err))
+			return
+		}
+		result.InvoicesFailed++
+	}
 }
 
 func (bm *BillingManager) QueueBillingReminders(ctx context.Context, dueBefore time.Time) (*BillingRunResult, error) {
@@ -150,7 +186,7 @@ func (bm *BillingManager) QueueBillingReminders(ctx context.Context, dueBefore t
 			To:           client.Email,
 			Subject:      subject,
 			RenderedText: body,
-			RenderedHTML: "<p>" + body + "</p>",
+			RenderedHTML: "<p>" + html.EscapeString(body) + "</p>",
 			Variables: map[string]any{
 				"subscription_id":   sub.ID,
 				"next_billing_date": sub.NextBillingDate,
@@ -253,10 +289,33 @@ func (bm *BillingManager) NewInvoiceFromSubscription(ctx context.Context, sub *S
 	}, nil
 }
 
+// MarkInvoicePaid transitions an open invoice to paid and extends the
+// subscription/license. State machine (v0.2.0, fail-closed):
+//   - already paid: idempotent no-op success (webhook redelivery safe);
+//   - void/draft: rejected — a voided invoice can never be paid back to life;
+//   - a revoked license is NEVER un-revoked by payment; expiry may extend
+//     but reinstatement stays an explicit admin action;
+//   - a cancelled subscription is not resurrected to active by payment.
 func (bm *BillingManager) MarkInvoicePaid(ctx context.Context, invoiceID, gatewayPaymentIntentID string) error {
+	if atomic, ok := bm.storage.(AtomicStorage); ok {
+		// One transaction: invoice -> paid, subscription extension,
+		// license expiry. Same state machine as the fallback below
+		// (draft/void rejected, cancelled never resurrected, revoked
+		// license never un-revoked, already-paid idempotent).
+		_, err := atomic.MarkInvoicePaidAtomic(ctx, invoiceID, gatewayPaymentIntentID, bm.now())
+		return err
+	}
 	invoice, err := bm.storage.GetBillingInvoice(ctx, invoiceID)
 	if err != nil {
 		return err
+	}
+	if invoice.Status == InvoiceStatusPaid {
+		return nil
+	}
+	switch invoice.Status {
+	case InvoiceStatusOpen, InvoiceStatusPendingPayment, InvoiceStatusPaymentFailed:
+	default:
+		return fmt.Errorf("invoice %s in status %q cannot be marked paid", invoice.ID, invoice.Status)
 	}
 	now := bm.now()
 	invoice.Status = InvoiceStatusPaid
@@ -265,6 +324,7 @@ func (bm *BillingManager) MarkInvoicePaid(ctx context.Context, invoiceID, gatewa
 		invoice.GatewayInvoiceID = gatewayPaymentIntentID
 	}
 	invoice.NextPaymentAttemptAt = time.Time{}
+	invoice.UpdatedAt = now
 	if err := bm.storage.UpdateBillingInvoice(ctx, invoice); err != nil {
 		return err
 	}
@@ -272,28 +332,40 @@ func (bm *BillingManager) MarkInvoicePaid(ctx context.Context, invoiceID, gatewa
 	if err != nil {
 		return err
 	}
-	sub.Status = SubscriptionStatusActive
+	if sub.Status != SubscriptionStatusCancelled {
+		sub.Status = SubscriptionStatusActive
+	}
 	sub.FailureCount = 0
-	sub.EndDate = invoice.PeriodEnd
-	sub.NextBillingDate = invoice.PeriodEnd
-	sub.ApprovalStatus = ApprovalStatusApproved
+	if invoice.PeriodEnd.After(sub.EndDate) {
+		sub.EndDate = invoice.PeriodEnd
+	}
+	if invoice.PeriodEnd.After(sub.NextBillingDate) {
+		sub.NextBillingDate = invoice.PeriodEnd
+	}
+	// Payment satisfies a pending approval for this subscription only when
+	// approval was the payment gate; explicit rejection is never overridden.
+	if sub.ApprovalStatus == ApprovalStatusPending {
+		sub.ApprovalStatus = ApprovalStatusApproved
+	}
 	sub.LastReminderAt = time.Time{}
 	sub.NextReminderAt = time.Time{}
+	sub.UpdatedAt = now
 	if err := bm.storage.UpdateSubscription(ctx, sub); err != nil {
 		return err
 	}
-	if sub.LicenseID == "" {
+	if sub.LicenseID == "" || sub.Status == SubscriptionStatusCancelled {
 		return nil
 	}
 	license, err := bm.storage.GetLicense(ctx, sub.LicenseID)
 	if err != nil {
 		return nil
 	}
+	if license.IsRevoked {
+		// Never un-revoke via billing. Admin reinstatement is explicit.
+		return nil
+	}
 	if license.ExpiresAt.Before(invoice.PeriodEnd) {
 		license.ExpiresAt = invoice.PeriodEnd
-		license.IsRevoked = false
-		license.RevokedAt = time.Time{}
-		license.RevokeReason = ""
 		return bm.storage.UpdateLicense(ctx, license)
 	}
 	return nil
@@ -324,17 +396,50 @@ func (bm *BillingManager) CancelSubscription(ctx context.Context, subscriptionID
 	return sub, nil
 }
 
+// ResumeSubscription reactivates a paused subscription. A cancelled
+// subscription cannot be resumed for free: it needs a paid invoice
+// covering the current period (or an admin creating a new subscription).
+// The HTTP layer additionally requires payment/admin for client resume;
+// this guard holds for every caller.
 func (bm *BillingManager) ResumeSubscription(ctx context.Context, subscriptionID string) (*Subscription, error) {
 	sub, err := bm.storage.GetSubscription(ctx, subscriptionID)
 	if err != nil {
 		return nil, err
 	}
-	if sub.Status == SubscriptionStatusCancelled || sub.Status == SubscriptionStatusPaused {
-		sub.Status = SubscriptionStatusActive
+	switch sub.Status {
+	case SubscriptionStatusActive:
+		return sub, nil
+	case SubscriptionStatusPaused:
+		// Paused (not cancelled) may resume if not past its paid period.
+		if bm.now().After(sub.EndDate) && sub.BillingCycle != "lifetime" {
+			return nil, fmt.Errorf("subscription period has ended; payment is required to resume")
+		}
+	case SubscriptionStatusCancelled, SubscriptionStatusExpired:
+		invoices, err := bm.storage.ListBillingInvoicesBySubscription(ctx, sub.ID)
+		if err != nil {
+			return nil, err
+		}
+		paidCurrent := false
+		for _, invoice := range invoices {
+			if invoice.Status == InvoiceStatusPaid && invoice.PeriodEnd.After(bm.now()) {
+				paidCurrent = true
+				break
+			}
+		}
+		if !paidCurrent {
+			return nil, fmt.Errorf("cancelled subscription requires a paid invoice for the current period to resume")
+		}
+	default:
+		return nil, fmt.Errorf("subscription in status %q cannot be resumed", sub.Status)
 	}
+	if sub.ApprovalStatus == ApprovalStatusRejected {
+		return nil, fmt.Errorf("subscription approval was rejected")
+	}
+	sub.Status = SubscriptionStatusActive
 	sub.AutoRenew = true
 	sub.CancelledAt = time.Time{}
 	sub.CancelReason = ""
+	sub.UpdatedAt = bm.now()
 	if err := bm.storage.UpdateSubscription(ctx, sub); err != nil {
 		return nil, err
 	}
@@ -342,7 +447,10 @@ func (bm *BillingManager) ResumeSubscription(ctx context.Context, subscriptionID
 }
 
 func (bm *BillingManager) subscriptionNeedsInvoice(sub *Subscription, dueBefore time.Time) bool {
-	if sub == nil || !sub.AutoRenew || sub.Status == SubscriptionStatusCancelled || sub.Status == SubscriptionStatusExpired || sub.BillingCycle == "lifetime" {
+	if sub == nil || !sub.AutoRenew || sub.Status == SubscriptionStatusCancelled || sub.Status == SubscriptionStatusExpired || sub.Status == SubscriptionStatusPending || sub.BillingCycle == "lifetime" {
+		return false
+	}
+	if sub.ApprovalStatus == ApprovalStatusPending || sub.ApprovalStatus == ApprovalStatusRejected {
 		return false
 	}
 	due := sub.NextBillingDate
@@ -364,25 +472,65 @@ func hasOpenInvoiceForPeriod(invoices []*BillingInvoice, periodStart time.Time) 
 	return false
 }
 
+// captureInvoice attempts one capture. A due invoice that cannot be
+// captured — no gateway configured, gateway missing/disabled, no
+// adapter, or the adapter itself erroring — is a FAILED payment
+// attempt, not an error-only skip: the subscription is past due
+// either way, and dunning (past-due marking, retry schedule, grace
+// expiry) must progress instead of silently leaving the subscription
+// active forever because billing was misconfigured. Nothing is faked
+// as paid; the attempt records the exact failure code. Only a missing
+// subscription (data corruption; there is nothing to mark past due)
+// is returned as an error.
 func (bm *BillingManager) captureInvoice(ctx context.Context, invoice *BillingInvoice) (*PaymentAttempt, error) {
 	now := bm.now()
+	if invoice == nil {
+		return nil, fmt.Errorf("invoice is nil")
+	}
 	sub, err := bm.storage.GetSubscription(ctx, invoice.SubscriptionID)
 	if err != nil {
 		return nil, err
 	}
-	var gateway *PaymentGatewayConfig
-	if invoice.GatewayID != "" {
-		gateway, err = bm.storage.GetPaymentGateway(ctx, invoice.GatewayID)
-		if err != nil {
-			return nil, err
+	failed := func(gatewayID, code, message string) *PaymentAttempt {
+		return &PaymentAttempt{
+			ID:             uuid.New().String(),
+			InvoiceID:      invoice.ID,
+			SubscriptionID: invoice.SubscriptionID,
+			GatewayID:      gatewayID,
+			Status:         PaymentAttemptStatusFailed,
+			Amount:         invoice.TotalAmount,
+			Currency:       invoice.Currency,
+			ErrorCode:      code,
+			ErrorMessage:   message,
+			AttemptedAt:    now,
+			NextRetryAt:    bm.nextRetryAt(invoice.AttemptCount + 1),
+			CreatedAt:      now,
+			UpdatedAt:      now,
 		}
 	}
-	if gateway == nil {
-		gateway = &PaymentGatewayConfig{ID: BillingGatewayManual, Provider: BillingGatewayManual, Enabled: true}
+	gatewayID := invoice.GatewayID
+	if gatewayID == "" {
+		gatewayID = sub.GatewayID
+	}
+	if gatewayID == "" {
+		// Manual-collection subscriptions reach here when the customer
+		// has not paid by the due date and no gateway is configured.
+		return failed("", "no_payment_gateway",
+			fmt.Sprintf("invoice %s has no payment gateway configured", invoice.ID)), nil
+	}
+	gateway, err := bm.storage.GetPaymentGateway(ctx, gatewayID)
+	if err != nil {
+		return failed(gatewayID, "payment_gateway_not_found",
+			fmt.Sprintf("payment gateway %s not found", gatewayID)), nil
+	}
+	if !gateway.Enabled {
+		return failed(gateway.ID, "payment_gateway_disabled",
+			fmt.Sprintf("payment gateway %s is disabled", gateway.ID)), nil
 	}
 	adapter := bm.adapters[gateway.Provider]
 	if adapter == nil {
-		return nil, fmt.Errorf("no billing adapter registered for %s", gateway.Provider)
+		return failed(gateway.ID, "no_billing_adapter",
+			fmt.Sprintf("no billing adapter registered for %s", gateway.Provider)), nil
 	}
 	var method *PaymentMethod
 	if sub.PaymentMethodID != "" {
@@ -390,7 +538,10 @@ func (bm *BillingManager) captureInvoice(ctx context.Context, invoice *BillingIn
 	}
 	result, err := adapter.CapturePayment(ctx, gateway, invoice, method)
 	if err != nil {
-		return nil, err
+		return failed(gateway.ID, "capture_error", err.Error()), nil
+	}
+	if result == nil {
+		return failed(gateway.ID, "capture_error", "billing adapter returned no result"), nil
 	}
 	attempt := &PaymentAttempt{
 		ID:                     uuid.New().String(),

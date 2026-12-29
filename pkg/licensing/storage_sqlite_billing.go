@@ -63,7 +63,7 @@ func (s *SQLiteStorage) SavePaymentGateway(ctx context.Context, gateway *Payment
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO payment_gateways
+	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO payment_gateways
 		(id, name, provider, environment, enabled, is_default, supports_recurring, requires_approval, config, metadata, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		gateway.ID, gateway.Name, gateway.Provider, gateway.Environment, boolToInt(gateway.Enabled), boolToInt(gateway.IsDefault),
@@ -91,7 +91,7 @@ func (s *SQLiteStorage) UpdatePaymentGateway(ctx context.Context, gateway *Payme
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE payment_gateways SET
+	result, err := s.q(ctx).ExecContext(ctx, `UPDATE payment_gateways SET
 		name=?, provider=?, environment=?, enabled=?, is_default=?, supports_recurring=?, requires_approval=?, config=?, metadata=?, updated_at=?
 		WHERE id=?`,
 		gateway.Name, gateway.Provider, gateway.Environment, boolToInt(gateway.Enabled), boolToInt(gateway.IsDefault),
@@ -107,12 +107,12 @@ func (s *SQLiteStorage) UpdatePaymentGateway(ctx context.Context, gateway *Payme
 }
 
 func (s *SQLiteStorage) GetPaymentGateway(ctx context.Context, gatewayID string) (*PaymentGatewayConfig, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, name, provider, environment, enabled, is_default, supports_recurring, requires_approval, config, metadata, created_at, updated_at FROM payment_gateways WHERE id=?`, gatewayID)
+	row := s.q(ctx).QueryRowContext(ctx, `SELECT id, name, provider, environment, enabled, is_default, supports_recurring, requires_approval, config, metadata, created_at, updated_at FROM payment_gateways WHERE id=?`, gatewayID)
 	return s.scanPaymentGateway(row)
 }
 
 func (s *SQLiteStorage) ListPaymentGateways(ctx context.Context) ([]*PaymentGatewayConfig, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, provider, environment, enabled, is_default, supports_recurring, requires_approval, config, metadata, created_at, updated_at FROM payment_gateways ORDER BY name ASC`)
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT id, name, provider, environment, enabled, is_default, supports_recurring, requires_approval, config, metadata, created_at, updated_at FROM payment_gateways ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +165,7 @@ func (s *SQLiteStorage) SavePaymentMethod(ctx context.Context, method *PaymentMe
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO payment_methods
+	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO payment_methods
 		(id, client_id, gateway_id, type, status, display_name, gateway_customer_id, gateway_payment_method_id, is_default, requires_approval, approved_at, expires_at, metadata, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		method.ID, method.ClientID, method.GatewayID, method.Type, method.Status, nullString(method.DisplayName),
@@ -181,7 +181,7 @@ func (s *SQLiteStorage) SavePaymentMethod(ctx context.Context, method *PaymentMe
 }
 
 func (s *SQLiteStorage) GetPaymentMethod(ctx context.Context, methodID string) (*PaymentMethod, error) {
-	row := s.db.QueryRowContext(ctx, paymentMethodSelectSQL()+` WHERE id=?`, methodID)
+	row := s.q(ctx).QueryRowContext(ctx, paymentMethodSelectSQL()+` WHERE id=?`, methodID)
 	return s.scanPaymentMethod(row)
 }
 
@@ -194,7 +194,7 @@ func (s *SQLiteStorage) UpdatePaymentMethod(ctx context.Context, method *Payment
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE payment_methods SET
+	result, err := s.q(ctx).ExecContext(ctx, `UPDATE payment_methods SET
 		client_id=?, gateway_id=?, type=?, status=?, display_name=?, gateway_customer_id=?, gateway_payment_method_id=?, is_default=?, requires_approval=?, approved_at=?, expires_at=?, metadata=?, updated_at=?
 		WHERE id=?`,
 		method.ClientID, method.GatewayID, method.Type, method.Status, nullString(method.DisplayName),
@@ -210,7 +210,7 @@ func (s *SQLiteStorage) UpdatePaymentMethod(ctx context.Context, method *Payment
 }
 
 func (s *SQLiteStorage) ListPaymentMethodsByClient(ctx context.Context, clientID string) ([]*PaymentMethod, error) {
-	rows, err := s.db.QueryContext(ctx, paymentMethodSelectSQL()+` WHERE client_id=? ORDER BY created_at DESC`, clientID)
+	rows, err := s.q(ctx).QueryContext(ctx, paymentMethodSelectSQL()+` WHERE client_id=? ORDER BY created_at DESC`, clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -269,9 +269,9 @@ func (s *SQLiteStorage) SaveBillingInvoice(ctx context.Context, invoice *Billing
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO billing_invoices
-		(id, subscription_id, client_id, product_id, plan_id, status, currency, subtotal_amount, discount_amount, tax_amount, total_amount, period_start, period_end, due_at, paid_at, voided_at, gateway_id, gateway_invoice_id, hosted_invoice_url, attempt_count, next_payment_attempt_at, metadata, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO billing_invoices
+		(id, subscription_id, client_id, product_id, plan_id, status, currency, subtotal_amount, discount_amount, tax_amount, total_amount, period_start, period_end, due_at, paid_at, voided_at, gateway_id, gateway_invoice_id, hosted_invoice_url, attempt_count, next_payment_attempt_at, metadata, created_at, updated_at, version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
 		invoice.ID, invoice.SubscriptionID, invoice.ClientID, invoice.ProductID, invoice.PlanID, invoice.Status, invoice.Currency,
 		invoice.SubtotalAmount, invoice.DiscountAmount, invoice.TaxAmount, invoice.TotalAmount, invoice.PeriodStart, invoice.PeriodEnd, invoice.DueAt,
 		nullTime(invoice.PaidAt), nullTime(invoice.VoidedAt), nullString(invoice.GatewayID), nullString(invoice.GatewayInvoiceID),
@@ -286,7 +286,7 @@ func (s *SQLiteStorage) SaveBillingInvoice(ctx context.Context, invoice *Billing
 }
 
 func (s *SQLiteStorage) GetBillingInvoice(ctx context.Context, invoiceID string) (*BillingInvoice, error) {
-	row := s.db.QueryRowContext(ctx, billingInvoiceSelectSQL()+` WHERE id=?`, invoiceID)
+	row := s.q(ctx).QueryRowContext(ctx, billingInvoiceSelectSQL()+` WHERE id=?`, invoiceID)
 	return s.scanBillingInvoice(row)
 }
 
@@ -299,8 +299,8 @@ func (s *SQLiteStorage) UpdateBillingInvoice(ctx context.Context, invoice *Billi
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_invoices SET
-		subscription_id=?, client_id=?, product_id=?, plan_id=?, status=?, currency=?, subtotal_amount=?, discount_amount=?, tax_amount=?, total_amount=?, period_start=?, period_end=?, due_at=?, paid_at=?, voided_at=?, gateway_id=?, gateway_invoice_id=?, hosted_invoice_url=?, attempt_count=?, next_payment_attempt_at=?, metadata=?, updated_at=?
+	result, err := s.q(ctx).ExecContext(ctx, `UPDATE billing_invoices SET
+		subscription_id=?, client_id=?, product_id=?, plan_id=?, status=?, currency=?, subtotal_amount=?, discount_amount=?, tax_amount=?, total_amount=?, period_start=?, period_end=?, due_at=?, paid_at=?, voided_at=?, gateway_id=?, gateway_invoice_id=?, hosted_invoice_url=?, attempt_count=?, next_payment_attempt_at=?, metadata=?, updated_at=?, version=version+1
 		WHERE id=?`,
 		invoice.SubscriptionID, invoice.ClientID, invoice.ProductID, invoice.PlanID, invoice.Status, invoice.Currency,
 		invoice.SubtotalAmount, invoice.DiscountAmount, invoice.TaxAmount, invoice.TotalAmount, invoice.PeriodStart, invoice.PeriodEnd, invoice.DueAt,
@@ -316,7 +316,7 @@ func (s *SQLiteStorage) UpdateBillingInvoice(ctx context.Context, invoice *Billi
 }
 
 func (s *SQLiteStorage) ListBillingInvoicesBySubscription(ctx context.Context, subscriptionID string) ([]*BillingInvoice, error) {
-	rows, err := s.db.QueryContext(ctx, billingInvoiceSelectSQL()+` WHERE subscription_id=? ORDER BY due_at DESC`, subscriptionID)
+	rows, err := s.q(ctx).QueryContext(ctx, billingInvoiceSelectSQL()+` WHERE subscription_id=? ORDER BY due_at DESC`, subscriptionID)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +333,7 @@ func (s *SQLiteStorage) ListBillingInvoicesBySubscription(ctx context.Context, s
 }
 
 func (s *SQLiteStorage) ListBillingInvoicesByClient(ctx context.Context, clientID string) ([]*BillingInvoice, error) {
-	rows, err := s.db.QueryContext(ctx, billingInvoiceSelectSQL()+` WHERE client_id=? ORDER BY due_at DESC`, clientID)
+	rows, err := s.q(ctx).QueryContext(ctx, billingInvoiceSelectSQL()+` WHERE client_id=? ORDER BY due_at DESC`, clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -350,8 +350,10 @@ func (s *SQLiteStorage) ListBillingInvoicesByClient(ctx context.Context, clientI
 }
 
 func (s *SQLiteStorage) ListDueBillingInvoices(ctx context.Context, dueBefore time.Time) ([]*BillingInvoice, error) {
-	rows, err := s.db.QueryContext(ctx, billingInvoiceSelectSQL()+` WHERE status IN (?, ?, ?) AND due_at<=? ORDER BY due_at ASC`,
-		InvoiceStatusOpen, InvoiceStatusPaymentFailed, InvoiceStatusPendingPayment, dueBefore)
+	// Honor retry backoff: an invoice is due only when its next payment
+	// attempt time has arrived (or was never scheduled).
+	rows, err := s.q(ctx).QueryContext(ctx, billingInvoiceSelectSQL()+` WHERE status IN (?, ?, ?) AND due_at<=? AND (next_payment_attempt_at IS NULL OR next_payment_attempt_at<=?) AND attempt_count < 10 ORDER BY due_at ASC LIMIT 500`,
+		InvoiceStatusOpen, InvoiceStatusPaymentFailed, InvoiceStatusPendingPayment, dueBefore, dueBefore)
 	if err != nil {
 		return nil, err
 	}
@@ -416,7 +418,7 @@ func (s *SQLiteStorage) SavePaymentAttempt(ctx context.Context, attempt *Payment
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO payment_attempts
+	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO payment_attempts
 		(id, invoice_id, subscription_id, gateway_id, payment_method_id, status, amount, currency, gateway_payment_intent_id, error_code, error_message, attempted_at, next_retry_at, metadata, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		attempt.ID, attempt.InvoiceID, attempt.SubscriptionID, attempt.GatewayID, nullString(attempt.PaymentMethodID), attempt.Status,
@@ -432,7 +434,7 @@ func (s *SQLiteStorage) SavePaymentAttempt(ctx context.Context, attempt *Payment
 }
 
 func (s *SQLiteStorage) ListPaymentAttemptsByInvoice(ctx context.Context, invoiceID string) ([]*PaymentAttempt, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, invoice_id, subscription_id, gateway_id, payment_method_id, status, amount, currency, gateway_payment_intent_id, error_code, error_message, attempted_at, next_retry_at, metadata, created_at, updated_at FROM payment_attempts WHERE invoice_id=? ORDER BY attempted_at DESC`, invoiceID)
+	rows, err := s.q(ctx).QueryContext(ctx, `SELECT id, invoice_id, subscription_id, gateway_id, payment_method_id, status, amount, currency, gateway_payment_intent_id, error_code, error_message, attempted_at, next_retry_at, metadata, created_at, updated_at FROM payment_attempts WHERE invoice_id=? ORDER BY attempted_at DESC`, invoiceID)
 	if err != nil {
 		return nil, err
 	}
@@ -489,7 +491,7 @@ func (s *SQLiteStorage) SaveBillingApprovalRequest(ctx context.Context, approval
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO billing_approval_requests
+	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO billing_approval_requests
 		(id, subject_type, subject_id, client_id, status, reason, requested_by, decided_by, requested_at, decided_at, expires_at, metadata, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		approval.ID, approval.SubjectType, approval.SubjectID, nullString(approval.ClientID), approval.Status, nullString(approval.Reason),
@@ -505,7 +507,7 @@ func (s *SQLiteStorage) SaveBillingApprovalRequest(ctx context.Context, approval
 }
 
 func (s *SQLiteStorage) GetBillingApprovalRequest(ctx context.Context, approvalID string) (*BillingApprovalRequest, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, subject_type, subject_id, client_id, status, reason, requested_by, decided_by, requested_at, decided_at, expires_at, metadata, created_at, updated_at FROM billing_approval_requests WHERE id=?`, approvalID)
+	row := s.q(ctx).QueryRowContext(ctx, `SELECT id, subject_type, subject_id, client_id, status, reason, requested_by, decided_by, requested_at, decided_at, expires_at, metadata, created_at, updated_at FROM billing_approval_requests WHERE id=?`, approvalID)
 	return s.scanBillingApprovalRequest(row)
 }
 
@@ -518,7 +520,7 @@ func (s *SQLiteStorage) UpdateBillingApprovalRequest(ctx context.Context, approv
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_approval_requests SET
+	result, err := s.q(ctx).ExecContext(ctx, `UPDATE billing_approval_requests SET
 		subject_type=?, subject_id=?, client_id=?, status=?, reason=?, requested_by=?, decided_by=?, requested_at=?, decided_at=?, expires_at=?, metadata=?, updated_at=?
 		WHERE id=?`,
 		approval.SubjectType, approval.SubjectID, nullString(approval.ClientID), approval.Status, nullString(approval.Reason),
@@ -541,7 +543,7 @@ func (s *SQLiteStorage) ListBillingApprovalRequests(ctx context.Context, status 
 		args = append(args, status)
 	}
 	query += ` ORDER BY requested_at ASC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.q(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +575,7 @@ func (s *SQLiteStorage) SaveBillingWebhookEvent(ctx context.Context, event *Bill
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO billing_webhook_events
+	_, err = s.q(ctx).ExecContext(ctx, `INSERT INTO billing_webhook_events
 		(id, gateway_id, provider, event_id, event_type, status, payload, signature, processed_at, error_message, correlation_id, metadata, received_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		event.ID, event.GatewayID, event.Provider, event.EventID, event.EventType, event.Status, nullString(event.Payload), nullString(event.Signature),
@@ -596,7 +598,7 @@ func (s *SQLiteStorage) UpdateBillingWebhookEvent(ctx context.Context, event *Bi
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_webhook_events SET
+	result, err := s.q(ctx).ExecContext(ctx, `UPDATE billing_webhook_events SET
 		gateway_id=?, provider=?, event_id=?, event_type=?, status=?, payload=?, signature=?, processed_at=?, error_message=?, correlation_id=?, metadata=?, received_at=?, updated_at=?
 		WHERE id=?`,
 		event.GatewayID, event.Provider, event.EventID, event.EventType, event.Status, nullString(event.Payload), nullString(event.Signature),
@@ -614,7 +616,7 @@ func (s *SQLiteStorage) UpdateBillingWebhookEvent(ctx context.Context, event *Bi
 }
 
 func (s *SQLiteStorage) GetBillingWebhookEventByProviderEvent(ctx context.Context, gatewayID, eventID string) (*BillingWebhookEvent, error) {
-	row := s.db.QueryRowContext(ctx, billingWebhookSelectSQL()+` WHERE gateway_id=? AND event_id=?`, gatewayID, eventID)
+	row := s.q(ctx).QueryRowContext(ctx, billingWebhookSelectSQL()+` WHERE gateway_id=? AND event_id=?`, gatewayID, eventID)
 	return s.scanBillingWebhookEvent(row)
 }
 

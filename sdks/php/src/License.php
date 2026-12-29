@@ -67,66 +67,100 @@ final class License
      * } $stored
      * @return array{sessionKey:string, license:array<string,mixed>}
      */
-    public static function decrypt(array $stored, string $currentFingerprint, array $trustedSigningPublicKeysPem, bool $allowExpired = false): array
+    /**
+     * Verify a stored license's v2 envelope signature, then fail closed.
+     *
+     * The 0.2.0 payload is sealed to the enrolled device key
+     * (x25519-hkdf-sha256-aes256gcm). This PHP SDK does not yet implement
+     * Ed25519->X25519 envelope decryption, so after signature verification
+     * it throws an unsupported-envelope error rather than falling back to
+     * the legacy fingerprint-derived key (computable from public data).
+     * Legacy v1 stored licenses are rejected outright. Use the Go or
+     * TypeScript SDK for online activation until PHP envelope support lands.
+     *
+     * @param array<string,mixed> $stored
+     * @param string[] $trustedSigningPublicKeysPem
+     * @return array{sessionKey:string, license:array<string,mixed>}
+     */
+    public static function decrypt(array $stored, string $currentFingerprint, array $trustedSigningPublicKeysPem, bool $allowExpired = false, ?string $expectedProductId = null): array
     {
         if ($currentFingerprint === '' || $currentFingerprint !== ($stored['device_fingerprint'] ?? null)) {
             throw new RuntimeException('device fingerprint mismatch - license is tied to different device');
         }
-        $encrypted = base64_decode($stored['encrypted_data'], true);
-        $nonce = base64_decode($stored['nonce'], true);
-        $signature = base64_decode($stored['signature'], true);
-        $publicKeyDer = base64_decode($stored['public_key'], true);
-        if ($encrypted === false || $nonce === false || $signature === false || $publicKeyDer === false) {
+        if (empty($stored['envelope']) || !is_string($stored['envelope'])) {
+            throw new RuntimeException('legacy license format rejected; re-activate against a 0.2.0 server');
+        }
+        $envelopeRaw = base64_decode($stored['envelope'], true);
+        $signature = isset($stored['signature']) ? base64_decode((string)$stored['signature'], true) : false;
+        $publicKeyDer = isset($stored['public_key']) ? base64_decode((string)$stored['public_key'], true) : false;
+        if ($envelopeRaw === false || $signature === false || $publicKeyDer === false) {
             throw new RuntimeException('Failed to decode stored license blobs');
         }
+        $envelope = json_decode($envelopeRaw, true);
+        if (!is_array($envelope) || ($envelope['v'] ?? null) !== 2 || ($envelope['alg'] ?? null) !== 'x25519-hkdf-sha256-aes256gcm') {
+            throw new RuntimeException('unsupported license envelope; this SDK supports v2 x25519-hkdf-sha256-aes256gcm signatures only');
+        }
+        if (($envelope['fingerprint'] ?? null) !== $stored['device_fingerprint']) {
+            throw new RuntimeException('stored license fingerprint mismatch - license may be tampered');
+        }
+        if (($envelope['signing_key_id'] ?? null) !== ($stored['signing_key_id'] ?? null)
+            || (int)($envelope['serial'] ?? 0) !== (int)($stored['serial'] ?? 0)) {
+            throw new RuntimeException('stored license metadata mismatch - license may be tampered');
+        }
+        self::assertTrustedKey($publicKeyDer, $trustedSigningPublicKeysPem);
+        if (!hash_equals(hash('sha256', $publicKeyDer), (string)$envelope['signing_key_id'])) {
+            throw new RuntimeException('stored license signing key mismatch');
+        }
+        $publicKeyPem = self::derToPem($publicKeyDer, 'PUBLIC KEY');
+        $preimage = "licensing/license-envelope/v2\n" . $envelopeRaw . "\x00" . trim((string)$stored['device_fingerprint']);
+        if (!Crypto::verifySignature($preimage, $signature, $publicKeyPem)) {
+            throw new RuntimeException('Stored license signature invalid');
+        }
+        throw new RuntimeException('unsupported envelope: PHP SDK cannot yet decrypt v2 device-sealed licenses (signature verified); use the Go or TypeScript SDK');
+    }
 
-        $trusted = false;
+    /** @param string[] $trustedSigningPublicKeysPem */
+    public static function assertTrustedKey(string $publicKeyDer, array $trustedSigningPublicKeysPem): void
+    {
+        if ($trustedSigningPublicKeysPem === []) {
+            throw new RuntimeException('trusted signing public keys are required');
+        }
         foreach ($trustedSigningPublicKeysPem as $trustedPem) {
-            $key = openssl_pkey_get_public($trustedPem);
+            $key = openssl_pkey_get_public((string)$trustedPem);
             if ($key === false) {
                 continue;
             }
             $details = openssl_pkey_get_details($key);
-            if ($details !== false && self::pemToDer($details['key']) === $publicKeyDer) {
-                $trusted = true;
-                break;
+            if ($details !== false && hash_equals(self::pemToDer($details['key']), $publicKeyDer)) {
+                return;
             }
         }
-        if (!$trusted) {
-            throw new RuntimeException('stored license signing key is not trusted');
-        }
+        throw new RuntimeException('license signing key is not in the trusted key set');
+    }
 
-        $publicKeyPem = self::derToPem($publicKeyDer, 'PUBLIC KEY');
-        $combined = $encrypted . ($stored['device_fingerprint'] ?? '');
-        if (!Crypto::verifySignature($combined, $signature, $publicKeyPem)) {
-            throw new RuntimeException('Stored license signature invalid');
+    /** Clock-rollback watermark (tamper-evidence; see SECURITY.md limits). */
+    public static function checkAndAdvanceClockWatermark(string $configDir, ?int $now = null): void
+    {
+        $now ??= time();
+        if (!is_dir($configDir)) {
+            mkdir($configDir, 0700, true);
         }
-
-        $transportKey = Crypto::deriveTransportKey($currentFingerprint, bin2hex($nonce));
-        $decrypted = Crypto::decryptAesGcm($encrypted, $nonce, $transportKey);
-        if (strlen($decrypted) <= 32) {
-            throw new RuntimeException('Decrypted payload missing session key');
+        $file = rtrim($configDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . '.clock-watermark.json';
+        $last = 0;
+        $raw = @file_get_contents($file);
+        if ($raw !== false) {
+            $data = json_decode($raw, true);
+            $last = is_array($data) ? (int)($data['last_seen'] ?? 0) : 0;
         }
-        $sessionKey = substr($decrypted, 0, 32);
-        $licensePayload = substr($decrypted, 32);
-        /** @var array<string,mixed> $decoded */
-        $decoded = json_decode($licensePayload, true, flags: JSON_THROW_ON_ERROR);
-        $expires = isset($decoded['expires_at']) ? strtotime((string)$decoded['expires_at']) : false;
-        $storedExpires = isset($stored['expires_at']) ? strtotime((string)$stored['expires_at']) : false;
-        if ($expires === false || $storedExpires !== $expires) {
-            throw new RuntimeException('stored expiry does not match signed license expiry');
+        if ($now + 300 < $last) {
+            throw new RuntimeException('system clock is before last verified time; refusing (possible clock rollback)');
         }
-        if (!$allowExpired && $expires <= time()) {
-            throw new RuntimeException('license expired');
+        if ($now > $last) {
+            $tmp = $file . '.tmp';
+            file_put_contents($tmp, json_encode(['last_seen' => $now], JSON_THROW_ON_ERROR), LOCK_EX);
+            chmod($tmp, 0600);
+            rename($tmp, $file);
         }
-        if (!$allowExpired && !empty($decoded['is_revoked'])) {
-            throw new RuntimeException('license revoked');
-        }
-        $decoded['device_fingerprint'] = $stored['device_fingerprint'];
-        return [
-            'sessionKey' => $sessionKey,
-            'license' => $decoded,
-        ];
     }
 
     private static function derToPem(string $der, string $label): string

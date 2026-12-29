@@ -1,3 +1,5 @@
+> **Design document — NOT IMPLEMENTED.** MFA/WebAuthn/OIDC described here do not exist in the shipped code and must not be claimed to customers or auditors.
+
 # Enhanced Licensing Server: Authentication & CRM System Design
 
 ## Overview

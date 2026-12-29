@@ -48,21 +48,24 @@ type ClientSession struct {
 }
 
 type License struct {
-	ID                     string                      `json:"id"`
-	ClientID               string                      `json:"client_id"`
-	Email                  string                      `json:"email"`
-	ProductID              string                      `json:"product_id,omitempty"`
-	PlanSlug               string                      `json:"plan_slug"`
-	PlanID                 string                      `json:"plan_id,omitempty"`
-	LicenseKey             string                      `json:"license_key"`
-	IsRevoked              bool                        `json:"is_revoked"`
-	RevokedAt              time.Time                   `json:"revoked_at,omitempty"`
-	RevokeReason           string                      `json:"revoke_reason,omitempty"`
-	IsActivated            bool                        `json:"is_activated"`
-	IssuedAt               time.Time                   `json:"issued_at"`
-	LastActivatedAt        time.Time                   `json:"last_activated_at,omitempty"`
-	ExpiresAt              time.Time                   `json:"expires_at"`
-	CurrentActivations     int                         `json:"current_activations"`
+	ID                 string    `json:"id"`
+	ClientID           string    `json:"client_id"`
+	Email              string    `json:"email"`
+	ProductID          string    `json:"product_id,omitempty"`
+	PlanSlug           string    `json:"plan_slug"`
+	PlanID             string    `json:"plan_id,omitempty"`
+	LicenseKey         string    `json:"license_key"`
+	IsRevoked          bool      `json:"is_revoked"`
+	RevokedAt          time.Time `json:"revoked_at,omitempty"`
+	RevokeReason       string    `json:"revoke_reason,omitempty"`
+	IsActivated        bool      `json:"is_activated"`
+	IssuedAt           time.Time `json:"issued_at"`
+	LastActivatedAt    time.Time `json:"last_activated_at,omitempty"`
+	ExpiresAt          time.Time `json:"expires_at"`
+	CurrentActivations int       `json:"current_activations"`
+	// MaxDevices is the seat limit. 0 (or negative, legacy rows) means the
+	// default of 1 seat — never unlimited (0.2.0). Storage/manager paths
+	// normalize it to >= 1; see effectiveMaxDevices.
 	MaxDevices             int                         `json:"max_devices"`
 	DeviceCount            int                         `json:"device_count"`
 	Devices                map[string]*LicenseDevice   `json:"devices"`
@@ -75,6 +78,10 @@ type License struct {
 	IsTrial                bool                        `json:"is_trial"`
 	TrialStartedAt         time.Time                   `json:"trial_started_at,omitempty"`
 	TrialDeviceFingerprint string                      `json:"trial_device_fingerprint,omitempty"`
+	// Version is the optimistic-concurrency (CAS) token. Storage populates it
+	// on read and increments it on every write; Update* with Version>0 fails
+	// with ErrVersionConflict if the row changed since it was read.
+	Version int64 `json:"version,omitempty"`
 }
 
 type LicenseCheckMode string
@@ -87,10 +94,17 @@ const (
 	LicenseCheckModeCustom  LicenseCheckMode = "custom"
 )
 
+// ParseLicenseCheckMode canonicalizes a check mode. Unset/unknown values
+// map to the safe default (custom, 24h interval — see
+// normalizeCheckMode), never to yearly: before 0.2.0 an unset mode
+// silently meant a revoked license could go unchecked for a year.
+// Yearly/none remain available only when explicitly configured.
 func ParseLicenseCheckMode(input string) LicenseCheckMode {
 	switch strings.ToLower(strings.TrimSpace(input)) {
 	case string(LicenseCheckModeNone):
 		return LicenseCheckModeNone
+	case string(LicenseCheckModeEachRun), "each-run", "each_run":
+		return LicenseCheckModeEachRun
 	case string(LicenseCheckModeMonthly):
 		return LicenseCheckModeMonthly
 	case string(LicenseCheckModeYearly):
@@ -98,15 +112,23 @@ func ParseLicenseCheckMode(input string) LicenseCheckMode {
 	case string(LicenseCheckModeCustom):
 		return LicenseCheckModeCustom
 	default:
-		return LicenseCheckModeYearly
+		return LicenseCheckModeCustom
 	}
 }
 
 func (m LicenseCheckMode) String() string {
-	if m == "" {
-		return string(LicenseCheckModeYearly)
+	return string(ParseLicenseCheckMode(string(m)))
+}
+
+// effectiveMaxDevices applies the 0.2.0 seat semantics everywhere:
+// a license/plan MaxDevices of 0 (or negative) means the default of
+// 1 seat, NOT unlimited. Unlimited seats must be expressed as an
+// explicit large number by the operator.
+func effectiveMaxDevices(maxDevices int) int {
+	if maxDevices <= 0 {
+		return 1
 	}
-	return string(m)
+	return maxDevices
 }
 
 func (m LicenseCheckMode) RequiresSchedule() bool {
@@ -389,17 +411,22 @@ func refreshLicenseDeviceStats(license *License) {
 	}
 	license.DeviceCount = deviceCount
 	license.CurrentActivations = deviceCount
-	if license.MaxDevices <= 0 {
-		license.MaxDevices = 1
-	}
+	license.MaxDevices = effectiveMaxDevices(license.MaxDevices)
 }
 
+// normalizeDeviceStatus canonicalizes a stored device status.
+// Empty is legacy data from before statuses existed and means trusted.
+// Any other unknown value fails closed as suspicious (not counted as a
+// seat, cannot verify/activate) — before 0.2.0 unknown statuses were
+// silently promoted to trusted.
 func normalizeDeviceStatus(status string) string {
-	switch strings.TrimSpace(status) {
-	case DeviceStatusTrusted, DeviceStatusRevoked, DeviceStatusReplacementPending, DeviceStatusReplaced, DeviceStatusSuspicious:
-		return strings.TrimSpace(status)
-	default:
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "":
 		return DeviceStatusTrusted
+	case DeviceStatusTrusted, DeviceStatusRevoked, DeviceStatusReplacementPending, DeviceStatusReplaced, DeviceStatusSuspicious:
+		return strings.ToLower(strings.TrimSpace(status))
+	default:
+		return DeviceStatusSuspicious
 	}
 }
 
@@ -538,6 +565,7 @@ type CouponCode struct {
 	Features                []CouponFeaturePatch `json:"features,omitempty"`
 	CreatedAt               time.Time            `json:"created_at"`
 	UpdatedAt               time.Time            `json:"updated_at"`
+	Version                 int64                `json:"version,omitempty"`
 }
 
 type CouponFeaturePatch struct {

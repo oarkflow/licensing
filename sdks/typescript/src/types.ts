@@ -1,5 +1,11 @@
 export interface LicensingClientOptions {
     serverUrl: string;
+    /** REQUIRED: server RSA signing public key(s), PEM "PUBLIC KEY", provisioned
+     * with the application — never fetched from the server or license file.
+     * Include current + next key during rotation overlap. */
+    trustedSigningPublicKeysPem: string[];
+    /** Cap on cached-license use after last successful server check (ms). Default 7 days. */
+    maxOfflineGraceMs?: number;
     allowInsecureHttp?: boolean;
     httpTimeoutMs?: number;
     appName?: string;

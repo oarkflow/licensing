@@ -63,9 +63,12 @@ func TestOfflineSigningAndValidation(t *testing.T) {
 		t.Fatalf("validation of signed bundle failed: %v", err)
 	}
 
-	// Validate using token id
-	if _, _, err := lm.ValidateOfflineToken(ctx, token.Token, "dev-1"); err != nil {
-		t.Fatalf("validation of token id failed: %v", err)
+	// Bare token IDs are rejected: only the signed bundle is a credential.
+	if _, _, err := lm.ValidateOfflineToken(ctx, token.Token, "dev-1"); err == nil {
+		t.Fatalf("bare token validation must fail")
+	}
+	if token.Token == "" || token.Token[:7] != "sha256:" {
+		t.Fatalf("stored token must be hashed, got %q", token.Token)
 	}
 
 	// Ensure public key can be fetched from storage
@@ -139,7 +142,10 @@ func TestOfflineSigningWithEnvProvider(t *testing.T) {
 		t.Fatalf("failed to generate ed25519 key: %v", err)
 	}
 	keys := map[string][]byte{"envkey1": priv}
-	envProv := newEnvOfflineProvider(keys, "envkey1")
+	envProv, err := newEnvOfflineProvider(keys, "envkey1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	lm.offlineSigner = envProv
 
 	token, signedBundle, err := lm.GenerateOfflineValidationToken(ctx, "LIC-ENV-1", "d1", 3, 14)

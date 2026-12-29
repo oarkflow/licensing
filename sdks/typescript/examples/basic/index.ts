@@ -185,14 +185,16 @@ async function main(): Promise<void> {
             const creds = await loadCredentialsFile(credPath);
 
             if (values.activate || values.verify) {
+                const trustedKey = readFileSync(values["trusted-signing-key"] ?? "", "utf8"); // REQUIRED, provisioned with the app
                 const client = new LicensingClient({
+                    trustedSigningPublicKeysPem: [trustedKey],
                     serverUrl: values["server-url"] ?? "https://localhost:6601",
                     allowInsecureHttp: values["allow-insecure-http"],
                     configDir: values["config-dir"],
                     licenseFile: values["license-file"],
                     productId: values["product-id"],
                     appName: "typescript-basic-example",
-                    appVersion: "0.1.0",
+                    appVersion: "0.2.0",
                 });
                 const result = values.activate
                     ? await client.activate(creds, { productId: values["product-id"], licenseFile: values["license-file"] })
@@ -200,7 +202,6 @@ async function main(): Promise<void> {
                 const storedPath = values["license-file"] ?? client.licenseFile();
                 console.log(`\n✅ ${values.activate ? "Activation" : "Verification"} succeeded`);
                 console.log(`Saved license: ${storedPath}`);
-                const trustedKey = readFileSync(values["trusted-signing-key"] ?? "", "utf8");
                 const { license } = decryptStoredLicense(result.stored, client.deviceIdentity().fingerprint, [trustedKey]);
                 printLicenseInfo(license);
                 printEntitlements(license);
@@ -236,7 +237,7 @@ async function main(): Promise<void> {
             console.log("🔍 Verifying signature...");
             console.log("🔓 Decrypting license...");
             const trustedKey = readFileSync(values["trusted-signing-key"] ?? "", "utf8");
-            const deviceClient = new LicensingClient({ serverUrl: values["server-url"] ?? "https://localhost:6601", configDir: values["config-dir"], licenseFile: values["license-file"] });
+            const deviceClient = new LicensingClient({ trustedSigningPublicKeysPem: [trustedKey], serverUrl: values["server-url"] ?? "https://localhost:6601", configDir: values["config-dir"], licenseFile: values["license-file"] });
             const { license } = decryptStoredLicense(stored, deviceClient.deviceIdentity().fingerprint, [trustedKey]);
 
             console.log("✅ License verified and decrypted!");

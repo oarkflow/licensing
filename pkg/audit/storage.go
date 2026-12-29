@@ -175,10 +175,16 @@ func (s *SQLiteStorage) Retrieve(ctx context.Context, filter *AuditFilter) ([]*E
 	// timestamps can be assigned before an async event reaches storage.
 	query += " ORDER BY rowid DESC"
 
-	if filter.Limit > 0 {
-		query += " LIMIT ?"
-		args = append(args, filter.Limit)
+	// Bounded always: an unbounded audit read is a memory DoS.
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 1000
 	}
+	if limit > 50000 {
+		limit = 50000
+	}
+	query += " LIMIT ?"
+	args = append(args, limit)
 
 	if filter.Offset > 0 {
 		query += " OFFSET ?"

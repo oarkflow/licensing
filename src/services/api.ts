@@ -32,6 +32,7 @@ import type {
     License,
     LicenseEntitlements,
     LoginRequest,
+    SetupRequest,
     OfflineValidationToken,
     PaymentAttempt,
     PaymentGatewayConfig,
@@ -51,17 +52,28 @@ import type {
     User,
 } from '@/types/api';
 
-const DEFAULT_DEV_API = 'http://localhost:6601';
-
 const resolveAPIBaseURL = (): string => {
     const configured = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
     if (configured) {
-        return configured;
+        // Build-time value, but never silently send cookie credentials to a
+        // plain-http non-localhost origin.
+        try {
+            const u = new URL(configured);
+            const local = ['localhost', '127.0.0.1', '::1'].includes(u.hostname);
+            if (u.protocol === 'https:' || (u.protocol === 'http:' && local)) return configured;
+            console.error('VITE_API_URL must be https (or http on localhost); ignoring it');
+        } catch {
+            console.error('VITE_API_URL is not a valid URL; ignoring it');
+        }
     }
 
     if (typeof window !== 'undefined') {
         if (import.meta.env.DEV) {
-            return DEFAULT_DEV_API;
+            // Keep the API on the same host as Vite so session cookies remain
+            // same-site (localhost and 127.0.0.1 are different cookie sites).
+            const apiURL = new URL(window.location.origin);
+            apiURL.port = '6601';
+            return apiURL.origin;
         }
         return window.location.origin;
     }
@@ -71,79 +83,13 @@ const resolveAPIBaseURL = (): string => {
 
 const API_BASE_URL = resolveAPIBaseURL();
 
-// Request queue for intelligent rate limiting
-interface QueuedRequest {
-    execute: () => Promise<unknown>;
-    resolve: (value: unknown) => void;
-    reject: (error: unknown) => void;
-}
-
-class RequestQueue {
-    private queue: QueuedRequest[] = [];
-    private processing = false;
-    private lastRequestTime = 0;
-    private minInterval = 100; // Minimum 100ms between requests
-    private retryDelay = 1000; // 1 second retry delay on 429
-
-    async add<T>(execute: () => Promise<T>): Promise<T> {
-        return new Promise((resolve, reject) => {
-            this.queue.push({
-                execute,
-                resolve: resolve as (value: unknown) => void,
-                reject,
-            });
-            this.processQueue();
-        });
-    }
-
-    private async processQueue() {
-        if (this.processing || this.queue.length === 0) return;
-
-        this.processing = true;
-
-        while (this.queue.length > 0) {
-            const timeSinceLastRequest = Date.now() - this.lastRequestTime;
-            if (timeSinceLastRequest < this.minInterval) {
-                await this.sleep(this.minInterval - timeSinceLastRequest);
-            }
-
-            const request = this.queue.shift();
-            if (!request) continue;
-
-            try {
-                this.lastRequestTime = Date.now();
-                const result = await request.execute();
-                request.resolve(result);
-            } catch (error) {
-                request.reject(error);
-            }
-        }
-
-        this.processing = false;
-    }
-
-    private sleep(ms: number): Promise<void> {
-        return new Promise(resolve => setTimeout(resolve, ms));
-    }
-
-    setRetryDelay(delay: number) {
-        this.retryDelay = delay;
-    }
-
-    getRetryDelay() {
-        return this.retryDelay;
-    }
-}
-
-const requestQueue = new RequestQueue();
-
 class ApiService {
     private pendingRequests = new Map<string, Promise<ApiResponse<unknown>>>();
 
     private async request<T>(
         endpoint: string,
         options: RequestInit = {}
-    ): Promise<ApiResponse<T>> {
+    , attempt = 0): Promise<ApiResponse<T>> {
         // Create a cache key for GET requests to deduplicate
         const method = options.method || 'GET';
         const cacheKey = method === 'GET' ? `${method}:${endpoint}` : null;
@@ -160,29 +106,33 @@ class ApiService {
                 ...((options.headers as Record<string, string>) || {}),
             };
 
+            // CSRF: echo the server-set token cookie when present (double-submit).
+            const csrf = document.cookie.split('; ').find(c => c.startsWith('csrf_token=') || c.startsWith('XSRF-TOKEN='));
+            if (csrf && method !== 'GET') headers['X-CSRF-Token'] = decodeURIComponent(csrf.split('=')[1] || '');
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 30000);
             try {
                 const response = await fetch(url, {
                     ...options,
                     headers,
                     credentials: 'include',
-                    redirect: 'follow',
+                    redirect: 'error',
+                    signal: controller.signal,
                 });
                 if (response.status === 401) {
                     const currentPath = window.location.pathname;
                     if (currentPath !== '/login' && currentPath !== '/setup') {
-                        window.location.href = '/login';
+                        window.location.href = '/login?next=' + encodeURIComponent(currentPath + window.location.search);
                     }
                     return { success: false, error: 'Unauthorized' };
                 }
 
                 // Handle rate limiting gracefully
-                if (response.status === 429) {
-                    const retryAfter = response.headers.get('Retry-After');
-                    const delay = retryAfter ? parseInt(retryAfter) * 1000 : requestQueue.getRetryDelay();
-                    console.warn(`Rate limited, retrying after ${delay}ms`);
+                if (response.status === 429 && attempt < 2) {
+                    const retryAfter = Number(response.headers.get('Retry-After'));
+                    const delay = Math.min(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000, 10000);
                     await new Promise(resolve => setTimeout(resolve, delay));
-                    // Retry the request
-                    return this.request<T>(endpoint, options);
+                    return this.request<T>(endpoint, options, attempt + 1);
                 }
 
                 const text = await response.text();
@@ -215,11 +165,12 @@ class ApiService {
                     success: false,
                     error: error instanceof Error ? error.message : 'Network error',
                 };
+            } finally {
+                clearTimeout(timer);
             }
         };
 
-        // Queue the request for rate limiting
-        const promise = requestQueue.add(executeRequest);
+        const promise = executeRequest();
 
         // Store pending GET requests for deduplication
         if (cacheKey) {
@@ -248,7 +199,7 @@ class ApiService {
         return this.request<User>('/api/auth/session');
     }
 
-    async setup(credentials: LoginRequest): Promise<ApiResponse<User>> {
+    async setup(credentials: SetupRequest): Promise<ApiResponse<User>> {
         return this.request<User>('/api/auth/setup', {
             method: 'POST',
             body: JSON.stringify(credentials),
@@ -266,12 +217,12 @@ class ApiService {
 
     // Licenses
     async listLicenses(filter?: string): Promise<ApiResponse<License[]>> {
-        const query = filter ? `?filter=${filter}` : '';
+        const query = filter ? `?filter=${encodeURIComponent(filter)}` : '';
         return this.request<License[]>(`/api/licenses${query}`);
     }
 
     async getLicense(id: string): Promise<ApiResponse<License>> {
-        return this.request<License>(`/api/licenses/${id}`);
+        return this.request<License>(`/api/licenses/${encodeURIComponent(id)}`);
     }
 
     async createLicense(data: CreateLicenseRequest): Promise<ApiResponse<License>> {
@@ -282,27 +233,27 @@ class ApiService {
     }
 
     async revokeLicense(id: string, reason: string): Promise<ApiResponse<License>> {
-        return this.request<License>(`/api/licenses/${id}/revoke`, {
+        return this.request<License>(`/api/licenses/${encodeURIComponent(id)}/revoke`, {
             method: 'POST',
             body: JSON.stringify({ reason }),
         });
     }
 
     async reinstateLicense(id: string): Promise<ApiResponse<License>> {
-        return this.request<License>(`/api/licenses/${id}/reinstate`, {
+        return this.request<License>(`/api/licenses/${encodeURIComponent(id)}/reinstate`, {
             method: 'POST',
         });
     }
 
     async upgradeLicense(id: string, data: UpgradeLicenseRequest): Promise<ApiResponse<UpgradeLicenseResponse>> {
-        return this.request<UpgradeLicenseResponse>(`/api/licenses/${id}/upgrade`, {
+        return this.request<UpgradeLicenseResponse>(`/api/licenses/${encodeURIComponent(id)}/upgrade`, {
             method: 'POST',
             body: JSON.stringify(data),
         });
     }
 
     async upgradeSubscription(id: string, data: UpgradeLicenseRequest): Promise<ApiResponse<UpgradeLicenseResponse>> {
-        return this.request<UpgradeLicenseResponse>(`/api/subscriptions/${id}/upgrade`, {
+        return this.request<UpgradeLicenseResponse>(`/api/subscriptions/${encodeURIComponent(id)}/upgrade`, {
             method: 'POST',
             body: JSON.stringify(data),
         });
@@ -316,18 +267,18 @@ class ApiService {
     }
 
     async getSubscription(id: string): Promise<ApiResponse<{ subscription: Subscription; invoices: BillingInvoice[] }>> {
-        return this.request<{ subscription: Subscription; invoices: BillingInvoice[] }>(`/api/subscriptions/${id}`);
+        return this.request<{ subscription: Subscription; invoices: BillingInvoice[] }>(`/api/subscriptions/${encodeURIComponent(id)}`);
     }
 
     async cancelSubscription(id: string, reason?: string, atPeriodEnd = false): Promise<ApiResponse<Subscription>> {
-        return this.request<Subscription>(`/api/subscriptions/${id}/cancel`, {
+        return this.request<Subscription>(`/api/subscriptions/${encodeURIComponent(id)}/cancel`, {
             method: 'POST',
             body: JSON.stringify({ reason, at_period_end: atPeriodEnd }),
         });
     }
 
     async resumeSubscription(id: string): Promise<ApiResponse<Subscription>> {
-        return this.request<Subscription>(`/api/subscriptions/${id}/resume`, {
+        return this.request<Subscription>(`/api/subscriptions/${encodeURIComponent(id)}/resume`, {
             method: 'POST',
         });
     }
@@ -350,7 +301,7 @@ class ApiService {
         id: string,
         kind: 'renewal_reminder' | 'payment_retry' = 'renewal_reminder'
     ): Promise<ApiResponse<SubscriptionNotificationResponse>> {
-        return this.request<SubscriptionNotificationResponse>(`/api/subscriptions/${id}/notify`, {
+        return this.request<SubscriptionNotificationResponse>(`/api/subscriptions/${encodeURIComponent(id)}/notify`, {
             method: 'POST',
             body: JSON.stringify({ kind }),
         });
@@ -360,7 +311,7 @@ class ApiService {
         licenseId: string,
         fingerprint: string
     ): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/licenses/${licenseId}/delete-device`, {
+        return this.request<void>(`/api/licenses/${encodeURIComponent(licenseId)}/delete-device`, {
             method: 'POST',
             body: JSON.stringify({ fingerprint }),
         });
@@ -371,7 +322,7 @@ class ApiService {
         fingerprint: string,
         reason?: string
     ): Promise<ApiResponse<License>> {
-        return this.request<License>(`/api/licenses/${licenseId}/devices/${encodeURIComponent(fingerprint)}/revoke`, {
+        return this.request<License>(`/api/licenses/${encodeURIComponent(licenseId)}/devices/${encodeURIComponent(fingerprint)}/revoke`, {
             method: 'POST',
             body: JSON.stringify({ reason }),
         });
@@ -381,7 +332,7 @@ class ApiService {
         licenseId: string,
         fingerprint: string
     ): Promise<ApiResponse<License>> {
-        return this.request<License>(`/api/licenses/${licenseId}/devices/${encodeURIComponent(fingerprint)}/reinstate`, {
+        return this.request<License>(`/api/licenses/${encodeURIComponent(licenseId)}/devices/${encodeURIComponent(fingerprint)}/reinstate`, {
             method: 'POST',
         });
     }
@@ -391,28 +342,28 @@ class ApiService {
         fingerprint: string,
         ttlHours?: number
     ): Promise<ApiResponse<{ token: string; token_record: DeviceReplacementToken }>> {
-        return this.request(`/api/licenses/${licenseId}/devices/${encodeURIComponent(fingerprint)}/replacement-token`, {
+        return this.request(`/api/licenses/${encodeURIComponent(licenseId)}/devices/${encodeURIComponent(fingerprint)}/replacement-token`, {
             method: 'POST',
             body: JSON.stringify({ ttl_hours: ttlHours }),
         });
     }
 
     async listDeviceReplacementTokens(licenseId: string): Promise<ApiResponse<DeviceReplacementToken[]>> {
-        return this.request(`/api/licenses/${licenseId}/device-replacement-tokens`);
+        return this.request(`/api/licenses/${encodeURIComponent(licenseId)}/device-replacement-tokens`);
     }
 
     async updateLicenseEntitlements(
         licenseId: string,
         featureScopes: FeatureScopeSelection[]
     ): Promise<ApiResponse<License>> {
-        return this.request<License>(`/api/licenses/${licenseId}/entitlements`, {
+        return this.request<License>(`/api/licenses/${encodeURIComponent(licenseId)}/entitlements`, {
             method: 'PUT',
             body: JSON.stringify({ feature_scopes: featureScopes }),
         });
     }
 
     async getLicenseActivations(licenseId: string): Promise<ApiResponse<Activation[]>> {
-        return this.request<Activation[]>(`/api/licenses/${licenseId}/activations`);
+        return this.request<Activation[]>(`/api/licenses/${encodeURIComponent(licenseId)}/activations`);
     }
 
     // Offline tokens
@@ -453,17 +404,17 @@ class ApiService {
     }
 
     async activateSigningKey(id: string): Promise<ApiResponse<any>> {
-        return this.request(`/api/admin/signing-keys/${id}?action=activate`, { method: 'POST' });
+        return this.request(`/api/admin/signing-keys/${encodeURIComponent(id)}?action=activate`, { method: 'POST' });
     }
 
     // Clients
     async listClients(filter?: string): Promise<ApiResponse<Client[]>> {
-        const query = filter ? `?filter=${filter}` : '';
+        const query = filter ? `?filter=${encodeURIComponent(filter)}` : '';
         return this.request<Client[]>(`/api/clients${query}`);
     }
 
     async getClient(id: string): Promise<ApiResponse<Client>> {
-        return this.request<Client>(`/api/clients/${id}`);
+        return this.request<Client>(`/api/clients/${encodeURIComponent(id)}`);
     }
 
     async createClient(data: CreateClientRequest): Promise<ApiResponse<Client>> {
@@ -474,28 +425,28 @@ class ApiService {
     }
 
     async banClient(id: string, reason: string): Promise<ApiResponse<Client>> {
-        return this.request<Client>(`/api/clients/${id}/ban`, {
+        return this.request<Client>(`/api/clients/${encodeURIComponent(id)}/ban`, {
             method: 'POST',
             body: JSON.stringify({ reason }),
         });
     }
 
     async unbanClient(id: string): Promise<ApiResponse<Client>> {
-        return this.request<Client>(`/api/clients/${id}/unban`, {
+        return this.request<Client>(`/api/clients/${encodeURIComponent(id)}/unban`, {
             method: 'POST',
         });
     }
 
     async getClientLicenses(clientId: string): Promise<ApiResponse<License[]>> {
-        return this.request<License[]>(`/api/clients/${clientId}/licenses`);
+        return this.request<License[]>(`/api/clients/${encodeURIComponent(clientId)}/licenses`);
     }
 
     async listClientAPIKeys(clientId: string): Promise<ApiResponse<APIKey[]>> {
-        return this.request<APIKey[]>(`/api/clients/${clientId}/keys`);
+        return this.request<APIKey[]>(`/api/clients/${encodeURIComponent(clientId)}/keys`);
     }
 
     async createClientAPIKey(clientId: string): Promise<ApiResponse<{ token: string; metadata: APIKey }>> {
-        return this.request(`/api/clients/${clientId}/keys`, { method: 'POST' }) as Promise<ApiResponse<{ token: string; metadata: APIKey }>>;
+        return this.request(`/api/clients/${encodeURIComponent(clientId)}/keys`, { method: 'POST' }) as Promise<ApiResponse<{ token: string; metadata: APIKey }>>;
     }
 
     // Products
@@ -504,7 +455,7 @@ class ApiService {
     }
 
     async getProduct(id: string): Promise<ApiResponse<Product>> {
-        return this.request<Product>(`/api/products/${id}`);
+        return this.request<Product>(`/api/products/${encodeURIComponent(id)}`);
     }
 
     async createProduct(data: CreateProductRequest): Promise<ApiResponse<Product>> {
@@ -518,33 +469,33 @@ class ApiService {
         id: string,
         data: Partial<CreateProductRequest>
     ): Promise<ApiResponse<Product>> {
-        return this.request<Product>(`/api/products/${id}`, {
+        return this.request<Product>(`/api/products/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     }
 
     async deleteProduct(id: string): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/products/${id}`, {
+        return this.request<void>(`/api/products/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     }
 
     async getProductStats(id: string): Promise<ApiResponse<ProductStats>> {
-        return this.request<ProductStats>(`/api/products/${id}/stats`);
+        return this.request<ProductStats>(`/api/products/${encodeURIComponent(id)}/stats`);
     }
 
     // Plans
     async listPlans(productId: string): Promise<ApiResponse<Plan[]>> {
-        return this.request<Plan[]>(`/api/products/${productId}/plans`);
+        return this.request<Plan[]>(`/api/products/${encodeURIComponent(productId)}/plans`);
     }
 
     async getPlan(productId: string, planId: string): Promise<ApiResponse<Plan>> {
-        return this.request<Plan>(`/api/products/${productId}/plans/${planId}`);
+        return this.request<Plan>(`/api/products/${encodeURIComponent(productId)}/plans/${encodeURIComponent(planId)}`);
     }
 
     async createPlan(productId: string, data: Omit<CreatePlanRequest, 'product_id'>): Promise<ApiResponse<Plan>> {
-        return this.request<Plan>(`/api/products/${productId}/plans`, {
+        return this.request<Plan>(`/api/products/${encodeURIComponent(productId)}/plans`, {
             method: 'POST',
             body: JSON.stringify(data),
         });
@@ -555,27 +506,27 @@ class ApiService {
         planId: string,
         data: Partial<CreatePlanRequest>
     ): Promise<ApiResponse<Plan>> {
-        return this.request<Plan>(`/api/products/${productId}/plans/${planId}`, {
+        return this.request<Plan>(`/api/products/${encodeURIComponent(productId)}/plans/${encodeURIComponent(planId)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     }
 
     async deletePlan(productId: string, planId: string): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/products/${productId}/plans/${planId}`, {
+        return this.request<void>(`/api/products/${encodeURIComponent(productId)}/plans/${encodeURIComponent(planId)}`, {
             method: 'DELETE',
         });
     }
 
     async getPlanFeatures(productId: string, planId: string): Promise<ApiResponse<PlanFeature[]>> {
-        return this.request<PlanFeature[]>(`/api/products/${productId}/plans/${planId}/features`);
+        return this.request<PlanFeature[]>(`/api/products/${encodeURIComponent(productId)}/plans/${encodeURIComponent(planId)}/features`);
     }
 
     async getPlanEntitlements(
         productId: string,
         planId: string
     ): Promise<ApiResponse<LicenseEntitlements>> {
-        const query = `?product_id=${productId}&plan_id=${planId}`;
+        const query = `?product_id=${encodeURIComponent(productId)}&plan_id=${encodeURIComponent(planId)}`;
         return this.request<LicenseEntitlements>(`/api/entitlements${query}`);
     }
 
@@ -585,7 +536,7 @@ class ApiService {
         featureId: string,
         options?: { enabled?: boolean; scope_overrides?: Record<string, { permission: string; limit?: number }> }
     ): Promise<ApiResponse<PlanFeature>> {
-        return this.request<PlanFeature>(`/api/products/${productId}/plans/${planId}/features`, {
+        return this.request<PlanFeature>(`/api/products/${encodeURIComponent(productId)}/plans/${encodeURIComponent(planId)}/features`, {
             method: 'POST',
             body: JSON.stringify({ feature_id: featureId, enabled: options?.enabled ?? true, scope_overrides: options?.scope_overrides }),
         });
@@ -597,7 +548,7 @@ class ApiService {
         featureId: string,
         data: { enabled?: boolean; scope_overrides?: Record<string, { permission: string; limit?: number }> }
     ): Promise<ApiResponse<PlanFeature>> {
-        return this.request<PlanFeature>(`/api/products/${productId}/plans/${planId}/features/${featureId}`, {
+        return this.request<PlanFeature>(`/api/products/${encodeURIComponent(productId)}/plans/${encodeURIComponent(planId)}/features/${encodeURIComponent(featureId)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
@@ -609,25 +560,25 @@ class ApiService {
         featureId: string
     ): Promise<ApiResponse<void>> {
         return this.request<void>(
-            `/api/products/${productId}/plans/${planId}/features/${featureId}`,
+            `/api/products/${encodeURIComponent(productId)}/plans/${encodeURIComponent(planId)}/features/${encodeURIComponent(featureId)}`,
             { method: 'DELETE' }
         );
     }
 
     // Features
     async listFeatures(productId: string): Promise<ApiResponse<Feature[]>> {
-        return this.request<Feature[]>(`/api/products/${productId}/features`);
+        return this.request<Feature[]>(`/api/products/${encodeURIComponent(productId)}/features`);
     }
 
     async getFeature(productId: string, featureId: string): Promise<ApiResponse<Feature>> {
-        return this.request<Feature>(`/api/products/${productId}/features/${featureId}`);
+        return this.request<Feature>(`/api/products/${encodeURIComponent(productId)}/features/${encodeURIComponent(featureId)}`);
     }
 
     async createFeature(
         productId: string,
         data: Omit<CreateFeatureRequest, 'product_id'>
     ): Promise<ApiResponse<Feature>> {
-        return this.request<Feature>(`/api/products/${productId}/features`, {
+        return this.request<Feature>(`/api/products/${encodeURIComponent(productId)}/features`, {
             method: 'POST',
             body: JSON.stringify(data),
         });
@@ -638,14 +589,14 @@ class ApiService {
         featureId: string,
         data: Partial<CreateFeatureRequest>
     ): Promise<ApiResponse<Feature>> {
-        return this.request<Feature>(`/api/products/${productId}/features/${featureId}`, {
+        return this.request<Feature>(`/api/products/${encodeURIComponent(productId)}/features/${encodeURIComponent(featureId)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     }
 
     async deleteFeature(productId: string, featureId: string): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/products/${productId}/features/${featureId}`, {
+        return this.request<void>(`/api/products/${encodeURIComponent(productId)}/features/${encodeURIComponent(featureId)}`, {
             method: 'DELETE',
         });
     }
@@ -653,7 +604,7 @@ class ApiService {
     // Scopes
     async listScopes(productId: string, featureId: string): Promise<ApiResponse<FeatureScope[]>> {
         return this.request<FeatureScope[]>(
-            `/api/products/${productId}/features/${featureId}/scopes`
+            `/api/products/${encodeURIComponent(productId)}/features/${encodeURIComponent(featureId)}/scopes`
         );
     }
 
@@ -663,7 +614,7 @@ class ApiService {
         data: Omit<CreateScopeRequest, 'feature_id'>
     ): Promise<ApiResponse<FeatureScope>> {
         return this.request<FeatureScope>(
-            `/api/products/${productId}/features/${featureId}/scopes`,
+            `/api/products/${encodeURIComponent(productId)}/features/${encodeURIComponent(featureId)}/scopes`,
             {
                 method: 'POST',
                 body: JSON.stringify(data),
@@ -678,7 +629,7 @@ class ApiService {
         data: Partial<CreateScopeRequest>
     ): Promise<ApiResponse<FeatureScope>> {
         return this.request<FeatureScope>(
-            `/api/products/${productId}/features/${featureId}/scopes/${scopeId}`,
+            `/api/products/${encodeURIComponent(productId)}/features/${encodeURIComponent(featureId)}/scopes/${encodeURIComponent(scopeId)}`,
             {
                 method: 'PUT',
                 body: JSON.stringify(data),
@@ -692,7 +643,7 @@ class ApiService {
         scopeId: string
     ): Promise<ApiResponse<void>> {
         return this.request<void>(
-            `/api/products/${productId}/features/${featureId}/scopes/${scopeId}`,
+            `/api/products/${encodeURIComponent(productId)}/features/${encodeURIComponent(featureId)}/scopes/${encodeURIComponent(scopeId)}`,
             { method: 'DELETE' }
         );
     }
@@ -703,7 +654,7 @@ class ApiService {
     }
 
     async getAdminUser(id: string): Promise<ApiResponse<AdminUser>> {
-        return this.request<AdminUser>(`/api/admin/users/${id}`);
+        return this.request<AdminUser>(`/api/admin/users/${encodeURIComponent(id)}`);
     }
 
     async createAdminUser(data: CreateAdminUserRequest): Promise<ApiResponse<AdminUser>> {
@@ -717,14 +668,14 @@ class ApiService {
         id: string,
         data: { username: string }
     ): Promise<ApiResponse<AdminUser>> {
-        return this.request<AdminUser>(`/api/admin/users/${id}`, {
+        return this.request<AdminUser>(`/api/admin/users/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     }
 
     async deleteAdminUser(id: string): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/admin/users/${id}`, {
+        return this.request<void>(`/api/admin/users/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     }
@@ -734,7 +685,7 @@ class ApiService {
         currentPassword: string,
         newPassword: string
     ): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/admin/users/${id}/password`, {
+        return this.request<void>(`/api/admin/users/${encodeURIComponent(id)}/password`, {
             method: 'POST',
             body: JSON.stringify({ currentPassword, newPassword }),
         });
@@ -742,7 +693,7 @@ class ApiService {
 
     // API Keys
     async listAPIKeys(userId: string): Promise<ApiResponse<APIKey[]>> {
-        return this.request<APIKey[]>(`/api/admin/api-keys?user_id=${userId}`);
+        return this.request<APIKey[]>(`/api/admin/api-keys?user_id=${encodeURIComponent(userId)}`);
     }
 
     async createAPIKey(
@@ -762,7 +713,7 @@ class ApiService {
     }
 
     async deleteAPIKey(id: string): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/admin/api-keys/${id}`, {
+        return this.request<void>(`/api/admin/api-keys/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     }
@@ -772,7 +723,7 @@ class ApiService {
     }
 
     async getCoupon(id: string): Promise<ApiResponse<CouponCode>> {
-        return this.request<CouponCode>(`/api/coupons/${id}`);
+        return this.request<CouponCode>(`/api/coupons/${encodeURIComponent(id)}`);
     }
 
     async createCoupon(data: SaveCouponRequest): Promise<ApiResponse<CouponCode>> {
@@ -783,18 +734,18 @@ class ApiService {
     }
 
     async updateCoupon(id: string, data: SaveCouponRequest): Promise<ApiResponse<CouponCode>> {
-        return this.request<CouponCode>(`/api/coupons/${id}`, {
+        return this.request<CouponCode>(`/api/coupons/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     }
 
     async listLicenseCoupons(licenseId: string): Promise<ApiResponse<CouponRedemption[]>> {
-        return this.request<CouponRedemption[]>(`/api/licenses/${licenseId}/coupons`);
+        return this.request<CouponRedemption[]>(`/api/licenses/${encodeURIComponent(licenseId)}/coupons`);
     }
 
     async redeemLicenseCoupon(licenseId: string, code: string, redeemedBy?: string): Promise<ApiResponse<{ license: License; redemption: CouponRedemption }>> {
-        return this.request<{ license: License; redemption: CouponRedemption }>(`/api/licenses/${licenseId}/coupons`, {
+        return this.request<{ license: License; redemption: CouponRedemption }>(`/api/licenses/${encodeURIComponent(licenseId)}/coupons`, {
             method: 'POST',
             body: JSON.stringify({ code, redeemed_by: redeemedBy }),
         });
@@ -832,7 +783,7 @@ class ApiService {
     }
 
     async getEmailProvider(id: string): Promise<ApiResponse<EmailProvider>> {
-        return this.request<EmailProvider>(`/api/email/providers/${id}`);
+        return this.request<EmailProvider>(`/api/email/providers/${encodeURIComponent(id)}`);
     }
 
     async createEmailProvider(data: SaveEmailProviderRequest): Promise<ApiResponse<EmailProvider>> {
@@ -843,14 +794,14 @@ class ApiService {
     }
 
     async updateEmailProvider(id: string, data: SaveEmailProviderRequest): Promise<ApiResponse<EmailProvider>> {
-        return this.request<EmailProvider>(`/api/email/providers/${id}`, {
+        return this.request<EmailProvider>(`/api/email/providers/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     }
 
     async deleteEmailProvider(id: string): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/email/providers/${id}`, {
+        return this.request<void>(`/api/email/providers/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     }
@@ -863,13 +814,13 @@ class ApiService {
     }
 
     async setDefaultEmailProvider(id: string): Promise<ApiResponse<EmailProvider>> {
-        return this.request<EmailProvider>(`/api/email/providers/${id}/default`, {
+        return this.request<EmailProvider>(`/api/email/providers/${encodeURIComponent(id)}/default`, {
             method: 'POST',
         });
     }
 
     async toggleEmailProvider(id: string, enabled: boolean): Promise<ApiResponse<EmailProvider>> {
-        return this.request<EmailProvider>(`/api/email/providers/${id}/toggle`, {
+        return this.request<EmailProvider>(`/api/email/providers/${encodeURIComponent(id)}/toggle`, {
             method: 'POST',
             body: JSON.stringify({ enabled }),
         });
@@ -881,7 +832,7 @@ class ApiService {
     }
 
     async getEmailTemplate(id: string): Promise<ApiResponse<EmailTemplate>> {
-        return this.request<EmailTemplate>(`/api/email/templates/${id}`);
+        return this.request<EmailTemplate>(`/api/email/templates/${encodeURIComponent(id)}`);
     }
 
     async createEmailTemplate(data: SaveEmailTemplateRequest): Promise<ApiResponse<EmailTemplate>> {
@@ -892,14 +843,14 @@ class ApiService {
     }
 
     async updateEmailTemplate(id: string, data: SaveEmailTemplateRequest): Promise<ApiResponse<EmailTemplate>> {
-        return this.request<EmailTemplate>(`/api/email/templates/${id}`, {
+        return this.request<EmailTemplate>(`/api/email/templates/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     }
 
     async deleteEmailTemplate(id: string): Promise<ApiResponse<void>> {
-        return this.request<void>(`/api/email/templates/${id}`, {
+        return this.request<void>(`/api/email/templates/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     }
@@ -939,7 +890,7 @@ class ApiService {
     }
 
     async getBillingInvoice(id: string): Promise<ApiResponse<{ invoice: BillingInvoice; attempts: PaymentAttempt[] }>> {
-        return this.request<{ invoice: BillingInvoice; attempts: PaymentAttempt[] }>(`/api/billing/invoices/${id}`);
+        return this.request<{ invoice: BillingInvoice; attempts: PaymentAttempt[] }>(`/api/billing/invoices/${encodeURIComponent(id)}`);
     }
 
     async listPaymentMethods(clientId: string): Promise<ApiResponse<PaymentMethod[]>> {
@@ -947,13 +898,13 @@ class ApiService {
     }
 
     async updatePaymentMethod(id: string, action: 'enable' | 'disable' | 'default'): Promise<ApiResponse<PaymentMethod>> {
-        return this.request<PaymentMethod>(`/api/billing/payment-methods/${id}/${action}`, {
+        return this.request<PaymentMethod>(`/api/billing/payment-methods/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, {
             method: 'POST',
         });
     }
 
     async markBillingInvoicePaid(id: string, gatewayPaymentIntentID?: string): Promise<ApiResponse<BillingInvoice>> {
-        return this.request<BillingInvoice>(`/api/billing/invoices/${id}/pay`, {
+        return this.request<BillingInvoice>(`/api/billing/invoices/${encodeURIComponent(id)}/pay`, {
             method: 'POST',
             body: JSON.stringify({ gateway_payment_intent_id: gatewayPaymentIntentID }),
         });
@@ -965,7 +916,7 @@ class ApiService {
     }
 
     async decideBillingApproval(id: string, action: 'approve' | 'reject', reason?: string): Promise<ApiResponse<BillingApprovalRequest>> {
-        return this.request<BillingApprovalRequest>(`/api/billing/approvals/${id}/${action}`, {
+        return this.request<BillingApprovalRequest>(`/api/billing/approvals/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, {
             method: 'POST',
             body: JSON.stringify({ reason }),
         });

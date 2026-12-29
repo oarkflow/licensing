@@ -171,6 +171,9 @@ func LoadRSAPSSSigner(keyID string, privateKeyPEM []byte) (*RSAPSSSigner, error)
 	if !ok {
 		return nil, errors.New("not an RSA private key")
 	}
+	if rsaKey.N.BitLen() < minRSADeviceKeyBits {
+		return nil, fmt.Errorf("rsa private key too small: %d bits (minimum %d)", rsaKey.N.BitLen(), minRSADeviceKeyBits)
+	}
 
 	return &RSAPSSSigner{
 		privateKey: rsaKey,
@@ -249,9 +252,19 @@ type SignedData struct {
 	Timestamp time.Time        `json:"timestamp"`
 }
 
+// signedDataPayload is the canonical byte string covered by a SignedData
+// signature. It binds the data to the algorithm, key ID and timestamp so
+// none of them can be altered after signing. (Before 0.2.0 only the data
+// was signed; old packages will not verify.)
+func signedDataPayload(algorithm SigningAlgorithm, keyID string, timestamp time.Time, data []byte) []byte {
+	return canonicalFields("licensing/signed-data/v2",
+		string(algorithm), keyID, timestamp.UTC().Format(time.RFC3339Nano), string(data))
+}
+
 // CreateSignedData creates a signed data package
 func CreateSignedData(signer Signer, data []byte) (*SignedData, error) {
-	signature, err := signer.Sign(data)
+	timestamp := time.Now().UTC()
+	signature, err := signer.Sign(signedDataPayload(signer.Algorithm(), signer.KeyID(), timestamp, data))
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign data: %w", err)
 	}
@@ -261,7 +274,7 @@ func CreateSignedData(signer Signer, data []byte) (*SignedData, error) {
 		Signature: base64.StdEncoding.EncodeToString(signature),
 		Algorithm: signer.Algorithm(),
 		KeyID:     signer.KeyID(),
-		Timestamp: time.Now().UTC(),
+		Timestamp: timestamp,
 	}, nil
 }
 
@@ -280,7 +293,7 @@ func VerifySignedData(signer Signer, signedData *SignedData) error {
 		return fmt.Errorf("failed to decode signature: %w", err)
 	}
 
-	return signer.Verify(signedData.Data, signature)
+	return signer.Verify(signedDataPayload(signedData.Algorithm, signedData.KeyID, signedData.Timestamp, signedData.Data), signature)
 }
 
 // Verifier for public key only verification
@@ -349,6 +362,9 @@ func LoadRSAPSSVerifier(publicKeyPEM []byte) (*RSAPSSVerifier, error) {
 	rsaKey, ok := publicKey.(*rsa.PublicKey)
 	if !ok {
 		return nil, errors.New("not an RSA public key")
+	}
+	if rsaKey.N.BitLen() < minRSADeviceKeyBits {
+		return nil, fmt.Errorf("rsa public key too small: %d bits (minimum %d)", rsaKey.N.BitLen(), minRSADeviceKeyBits)
 	}
 
 	return &RSAPSSVerifier{

@@ -30,7 +30,16 @@ func TestCommittedFixturesRoundTrip(t *testing.T) {
 		t.Fatalf("license.dat and stored_license.json diverge")
 	}
 
-	clientCfg := Config{ConfigDir: t.TempDir(), LicenseFile: "license.dat", TrustedSigningPublicKeysPEM: []string{activationResp.PublicKey}}
+	// The committed fixtures are the legacy v1 format: rejected by
+	// default, accepted only behind the explicit migration flag.
+	defaultCli, err := New(Config{ConfigDir: t.TempDir(), LicenseFile: "license.dat", TrustedSigningPublicKeysPEM: []string{activationResp.PublicKey}})
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+	if _, err := defaultCli.buildStoredLicenseFromResponse(&activationResp, activationReq.DeviceFingerprint); err == nil {
+		t.Fatal("legacy v1 fixture accepted without AllowLegacyLicenseFormat")
+	}
+	clientCfg := Config{ConfigDir: t.TempDir(), LicenseFile: "license.dat", TrustedSigningPublicKeysPEM: []string{activationResp.PublicKey}, AllowLegacyLicenseFormat: true}
 	cli, err := New(clientCfg)
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)

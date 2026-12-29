@@ -1,8 +1,13 @@
 // API Types for Licensing Server
 
+export type UserRole = 'superadmin' | 'admin' | 'billing' | 'support' | 'readonly';
+
 export interface User {
     id: string;
     username: string;
+    /** Server-assigned role; absent/unknown = least privilege in the UI.
+     * The server remains the enforcement point for every API call. */
+    role?: UserRole | string;
 }
 
 export interface Session {
@@ -517,6 +522,12 @@ export interface LoginRequest {
     email?: string;
     username?: string;
     password: string;
+}
+
+export interface SetupRequest {
+    username: string;
+    password: string;
+    confirm_password?: string;
 }
 
 export interface LoginResponse {

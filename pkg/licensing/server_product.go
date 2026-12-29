@@ -112,9 +112,29 @@ func (s *Server) handleProducts(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		products, err := s.lm.storage.ListProducts(r.Context())
+		page, paginated, pageErr := parseAdminPage(r)
+		if pageErr != nil {
+			s.respondError(w, http.StatusBadRequest, pageErr.Error())
+			return
+		}
+		var products []*Product
+		var err error
+		if paginated {
+			if atomic, ok := s.lm.storage.(AtomicStorage); ok {
+				products, err = atomic.ListProductsPage(r.Context(), Page{Limit: page.Limit + 1, Offset: page.Offset})
+			} else if all, listErr := s.lm.storage.ListProducts(r.Context()); listErr != nil {
+				err = listErr
+			} else {
+				products = slicePage(page, all)
+			}
+			if err == nil {
+				products = setPageHeaders(w, page, products)
+			}
+		} else {
+			products, err = s.lm.storage.ListProducts(r.Context())
+		}
 		if err != nil {
-			s.respondError(w, http.StatusInternalServerError, err.Error())
+			s.respondInternalError(w, "request failed", err)
 			return
 		}
 		if products == nil {
